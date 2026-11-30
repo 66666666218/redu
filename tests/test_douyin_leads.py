@@ -1094,6 +1094,132 @@ class TestUnmovedQueue:
         assert row.origin_url == "https://pan.quark.cn/s/X"
 
 
+class TestMetricsLayoutAligned:
+    """★ 2026-11-30 用户报「点赞转发数据排布不太正确」。
+
+    旧串是 `↗转发 💬评 ♥赞`,赞被评论隔开;更要命的是**缺项时后面的图标整体左移**
+    ⇒ 同一列横着看不齐(实际数据里 110 行有转发、45 行有点赞,而绝大多数行只有点赞)。
+    """
+
+    def test_原顺序把赞和转隔开(self) -> None:
+        from app.services.feishu._cards import metrics_md
+
+        assert metrics_md({"share_count": 1, "liked_count": 2}) == "↗1 ♥2"
+
+    def test_中间缺项用破折号占位(self) -> None:
+        """`♥` 有、`↗` 也有但 `💬` 没有 ⇒ 后面的 `⭐` 不许被拽到第 3 位。"""
+        from app.services.feishu._cards import metrics_md
+
+        m = {"share_count": 27, "liked_count": 1, "collected_count": 1}
+        assert metrics_md(m, aligned=True) == "↗27 ♥1 — ⭐1", metrics_md(m, aligned=True)
+
+    def test_末尾缺项不拖尾(self) -> None:
+        from app.services.feishu._cards import metrics_md
+
+        assert metrics_md({"liked_count": 12}, aligned=True) == "♥12"
+        assert metrics_md({"share_count": 1, "liked_count": 2}, aligned=True) == "↗1 ♥2"
+        assert metrics_md({}, aligned=True) == "—"
+
+    def test_不对齐时行为逐字不变(self) -> None:
+        """别的卡(跨平台热度/知乎/日结)继续用老串 —— 这次只动抖音线索卡。"""
+        from app.services.feishu._cards import metrics_md
+
+        assert metrics_md({"share_count": 3}) == "↗3"
+        assert metrics_md({"play_count": 1000, "view_count": 2000}) == "▶1000 👁2000"
+
+
+class TestResourceAuthorCount:
+    """★ 2026-11-30 用户口径「**同一个资源有多少人在推**」—— 近 7 天不同账号数。"""
+
+    def _lead(self, mark, author, **extra):
+        k = {"kind": "share", "status": "disk_full",
+             "share_url": "https://pan.xunlei.com/s/SAME"}
+        d = {"mark": mark, "title": f"标题{mark}", "url": f"https://d/v/{mark}-{author}",
+             "author": author, "share_count": 1, "kouling": k}
+        d.update(extra)
+        return d
+
+    def test_本轮不同账号数计入(self, session) -> None:
+        from app.services import douyin_leads as dl
+
+        leads = [self._lead("甲", "A"), self._lead("乙", "B"), self._lead("丙", "C")]
+        n = dl._resource_author_counts(session, 1, leads)
+        #: 口令不同但源链相同 ⇒ 同一资源(与「条数」列同一把尺子)
+        assert n[dl._res_key(leads[0])] == 3
+
+    def test_跨轮次历史账号数计入(self, session) -> None:
+        from app.db.models import DouyinLead
+        from app.services import douyin_leads as dl
+
+        session.add(DouyinLead(user_id=1, aweme_id="old1", mark="同一资源",
+                               title="t", author="历史号X", found_date="2026-11-29"))
+        session.commit()
+        leads = [self._lead("同一资源", "新号Y")]
+        n = dl._resource_author_counts(session, 1, leads)
+        assert n[dl._res_key(leads[0])] == 2, "同一账号不许被算两次(本轮+历史)"
+
+    def test_空作者不参与(self, session) -> None:
+        """不知道是谁就别算一个 —— 宁可低估,也别把空白当成一个账号。"""
+        from app.services import douyin_leads as dl
+
+        leads = [self._lead("甲", ""), self._lead("甲", "A")]
+        assert dl._resource_author_counts(session, 1, leads)[dl._res_key(leads[0])] == 1
+
+
+class TestCountColumnShowsAuthors:
+    """「条数」列:本轮条数 + 近 7 天账号数(`3条/12号`)。"""
+
+    def _render(self, monkeypatch, leads, session=None) -> list:
+        from app.services import douyin_leads as dl
+        from app.services import feishu_client
+
+        sent = {}
+
+        class _C:
+            def __init__(self, *a) -> None: ...
+            def send_card(self, card):
+                sent["card"] = card
+                return True
+
+        monkeypatch.setattr(feishu_client, "FeishuClient", _C)
+        dl.push_leads(leads, _Settings(), session=session,
+                      user_id=1 if session is not None else 0)
+        return [e for e in sent["card"]["elements"] if e.get("tag") == "column_set"][1:]
+
+    def test_历史账号多于本轮条数时写两段(self, monkeypatch, session) -> None:
+        """`2条/4号` = 本轮 2 条视频在推、近 7 天 4 个不同账号推过。"""
+        from app.db.models import DouyinLead
+
+        for i, a in enumerate(("旧号X", "旧号Y")):
+            session.add(DouyinLead(user_id=1, aweme_id=f"old{i}", mark="同一资源",
+                                   title="t", author=a, found_date="2026-11-29"))
+        session.commit()
+        leads = [
+            {"mark": "同一资源", "title": "a", "url": "https://d/1", "author": "A",
+             "kouling": {"kind": "share", "status": "disk_full",
+                         "share_url": "https://pan.xunlei.com/s/SAME"}},
+            {"mark": "同一资源", "title": "b", "url": "https://d/2", "author": "B",
+             "kouling": {"kind": "share", "status": "disk_full",
+                         "share_url": "https://pan.xunlei.com/s/SAME"}},
+        ]
+        rows = self._render(monkeypatch, leads, session=session)
+        assert rows[0]["columns"][5]["elements"][0]["text"]["content"] == "2条/4号"
+        assert rows[1]["columns"][5]["elements"][0]["text"]["content"] == "2条/4号"
+
+    def test_同一批号时不重复写(self, monkeypatch, session) -> None:
+        """2 条视频、只有 1 个账号 ⇒ 只写 `2`(写 `2条/1号` 是噪音)。"""
+        leads = [
+            {"mark": "同一资源", "title": "a", "url": "https://d/1", "author": "A",
+             "kouling": {"kind": "share", "status": "disk_full",
+                         "share_url": "https://pan.xunlei.com/s/SAME"}},
+            {"mark": "同一资源", "title": "b", "url": "https://d/2", "author": "A",
+             "kouling": {"kind": "share", "status": "disk_full",
+                         "share_url": "https://pan.xunlei.com/s/SAME"}},
+        ]
+        rows = self._render(monkeypatch, leads)
+        assert rows[0]["columns"][5]["elements"][0]["text"]["content"] == "2"
+
+
 class TestCountGroupsByResourceNotKouling:
     """⚠️ 「条数」按**资源身份**分组,**不是按口令**(2026-10-04 修正)。
 

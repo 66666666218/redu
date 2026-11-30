@@ -371,6 +371,28 @@ _GRAB_JS = """() => {
 
 _RE_AUTHOR_LINE = re.compile(r"^@.*$", flags=re.M)
 
+#: 搜索卡文字被拼成一行后,开头常常是一段**时长 + 点赞数**(`00:15 12 …` / `合集 01:01 108 …`)。
+#: ★ 2026-11-30 用户报「点赞转发数据排布不太正确」:这段是**卡片元信息**,不是标题 ——
+#: 留在 `snippet` 里会原样进推送卡的「作品」列(`00:15 12 花房《徐徐时光》…`),
+#: 而点赞数**已经**由 `_likes_of` 单独解析进 `metrics` 了 ⇒ 同一列里既看到"12"
+#: 又看到「转发数」列的 `♥12`,读起来像两个不同的数。
+#: ⚠️ 只在开头同时出现**时长**与**点赞/置顶**两个 token 时才剥(实测 7 天 247 条里
+#: 221 条是这个形状);只有时长没有点赞数的照旧留下(剥了反而可能吃掉真标题)。
+_RE_CARD_PREFIX = re.compile(
+    r"^(?:合集\s*)?\d{1,2}:\d{2}(?::\d{2})?\s+(?:置顶|\d[\d.]*\s*[万wWkK]?)\s*")
+
+#: 卡尾的相对时间(`1天前`)—— `_publish_at` 用它算时间,但它不是标题的一部分。
+_RE_CARD_SUFFIX = re.compile(r"\s+\d+\s*(?:分钟|小时|天|周|月|年)前\s*$")
+
+
+def _strip_card_noise(text: str) -> str:
+    """把拼成一行的卡片文字里**不属于标题**的首尾元信息剥掉(见上面两条正则)。
+
+    ⚠️ 只剥首尾、不动中间:标题里可能真的出现数字(「杀手3合集」),中间一个字都不碰。
+    """
+    s = _RE_CARD_PREFIX.sub("", (text or "").strip())
+    return _RE_CARD_SUFFIX.sub("", s).strip()
+
 
 def _publish_at(text: str) -> int:
     """从搜索卡片文字里取**发布时间**(epoch 秒);判不出返回 0。
@@ -454,7 +476,9 @@ def _rows_of(raw: dict, keyword: str) -> list[dict]:
             "url": f"https://www.douyin.com/video/{vid}",
             #: 抖音搜索卡里那串文字**同时**含时长/点赞/标题 ⇒ 整段当 snippet 交给上层
             #: (`《…》` 口令就在里面,而判据本来就是"标题里有没有《》")。
-            "snippet": " ".join(text.split()),
+            #: ★ 但**首尾的元信息要剥掉**(2026-11-30):时长/点赞/相对时间会原样进
+            #: 推送卡的「作品」列,看着像标题的一部分(见 `_strip_card_noise`)。
+            "snippet": " ".join(_strip_card_noise(" ".join(text.split())).split()),
             "pan_link": "",
             "keyword": keyword,
             #: ★ 缺了它,`collect_leads` 会把整条当"判不出发布时间"丢掉(见 `_publish_at`)。

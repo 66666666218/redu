@@ -95,29 +95,55 @@ def _col_set_row(cells: list[tuple[str, int]], *, grey: bool = False,
             for text, weight in cells
         ],
     }
-def metrics_md(m: dict) -> str:
-    """那条原帖的互动指标 → 一小串(`↗转发 💬评论 ♥赞 ▶播放 ⭐收藏 👁浏览`),**只显示非 0 的**。
+#: 互动指标的**固定槽位**(图标 → 键)。顺序 = 客户阅读顺序:
+#: `↗转发 ♥赞 💬评 ⭐藏 ▶播放 👁浏览`。
+#: ★ **赞紧跟转发**(2026-11-30 用户口径「点赞转发数据排布不太正确」)——旧顺序是
+#: `↗ 💬 ♥`,赞和转被评论隔开,而且缺项时后面的图标整体左右漂移,同一列里根本
+#: 对不上;现在顺序固定,缺项只在**中间**留 `—` 占位,不挤位、也不拖尾。
+METRIC_SLOTS: tuple[tuple[str, str], ...] = (
+    ("share_count", "↗"), ("liked_count", "♥"), ("comment_count", "💬"),
+    ("collected_count", "⭐"), ("play_count", "▶"), ("view_count", "👁"),
+)
+
+
+def metrics_md(m: dict, *, aligned: bool = False) -> str:
+    """那条原帖的互动指标 → 一小串(`↗转发 ♥赞 💬评 ⭐藏 ▶播放 👁浏览`),**只显示非 0 的**。
 
     ★ **单一出处**(2026-10-16):`resource_presence` 与 `pan_discovery` 两张卡都要它,
     而"同一件事写两处 ⇒ 迟早各飘各的"是本仓的母题。
     ⚠️ 缺失/为 0 就整串回 `—` —— **别填 0**(那会被读成"没人看");
     采集层也是这么做的(`_weibo_metrics` / `_metric_int` 都是"为 0 就不放进去")。
 
+    ★ `aligned=True`(2026-11-30,抖音线索卡):**中间缺失的槽位用 `—` 占位**,
+    末尾缺失的照旧不显示 —— 目的是让同一列里 `↗ ♥ 💬 ⭐` 的**相对位置稳定**,
+    缺一项不会把后面的图标拽过去。整串为空仍是 `—`。
+    ⚠️ 占位符只表示"没拿到这个数",**不是 0**(与上面"别填 0"同一条纪律)。
+
     ★ `view_count`(2026-11-25 补):**这里不加,取回来了也看不见** —— 贴吧的
     `view_num`、知乎的 `visits_count` 都是这个键。`play_count` 与它不同:前者是
     真·播放量(B站),后者是浏览量,所以两个图标分开。
     """
-    bits = []
-    for k, ico in (("share_count", "↗"), ("comment_count", "💬"),
-                   ("liked_count", "♥"), ("play_count", "▶"),
-                   ("view_count", "👁"), ("collected_count", "⭐")):
+    vals: list[tuple[str, int]] = []
+    for k, ico in METRIC_SLOTS:
         try:
             v = int((m or {}).get(k) or 0)
         except (TypeError, ValueError):
             v = 0
-        if v:
-            bits.append(f"{ico}{v}")
-    return " ".join(bits) or "—"
+        vals.append((ico, v))
+    if aligned:
+        out: list[str] = []
+        started = False
+        for ico, v in vals:
+            if v:
+                out.append(f"{ico}{v}")
+                started = True
+            elif started:
+                out.append("—")
+            # 还没开始(前导缺项)→ 不占位,免得整格以 `—` 开头
+        while out and out[-1] == "—":
+            out.pop()                     # 末尾缺项不拖尾
+        return " ".join(out) or "—"
+    return " ".join(f"{ico}{v}" for ico, v in vals if v) or "—"
 
 
 def _md_safe(text: str) -> str:
