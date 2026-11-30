@@ -65,3 +65,51 @@ def test_review_leads_with_one_line_conclusion(session) -> None:
     assert lines[1].startswith("👉"), f"第二行应该是结论,实际是:{lines[1][:40]!r}"
     # 样本少时也要给出**可执行的下一步**,而不是空着
     assert "样本" in lines[1] or "扩散" in lines[1] or "同行" in lines[1]
+
+
+def test_全零但全网在涨_周报要喊归因疑似失真(session) -> None:
+    """★ 与 `settle_suggestions` 的 `label_health` **同一判据**(2026-11-30)。
+
+    周报把「扩散为 0」当"下周降权"的行动依据 —— 若这个零其实来自**归因坏了**
+    (旧文章/基线错位,11 月实测过:291 条全 0 而同期全网盘链新增 12,079 条),
+    就会把好选题一起降权。全零 + 全网在涨 ⇒ 必须先喊出来、且**不许据此降权**。
+    """
+    from app.services.weekly_review import build_weekly_review
+
+    now = datetime.now()
+    for i in range(6):
+        session.add(HotspotSuggestion(
+            user_id=1, keyword=f"全零词{i}", kind="llm", growth=0, acted=True,
+            acted_at=now - timedelta(days=3), settled_at=now - timedelta(days=2),
+            repost_gain=0, created_at=now - timedelta(days=4)))
+    a = WechatArticle(user_id=1, title="同行文", author="号A",
+                      url="https://mp.weixin.qq.com/s/zz",
+                      pan_urls="https://pan.quark.cn/s/x", created_at=now - timedelta(days=1))
+    session.add(a)
+    session.flush()
+    # 近 7 天全网确实在新增盘链(≥50 条门槛:这里给 60 条)
+    for _ in range(60):
+        session.add(WechatPanLink(user_id=1, article_id=a.id,
+                                  pan_url="https://pan.quark.cn/s/x", created_at=now))
+    session.commit()
+
+    text = build_weekly_review(session, 1, days=7)
+    assert "先查归因" in text, f"全零+全网在涨必须提示归因失真:{text}"
+    assert "暂不据此降权" in text, f"这种零不能变成降权依据:{text}"
+
+
+def test_真的没扩散时_照常提示降权(session) -> None:
+    """反向对照:全零且全网**也没在涨** ⇒ 就是真没扩散,照常给降权提示,别一律喊故障。"""
+    from app.services.weekly_review import build_weekly_review
+
+    now = datetime.now()
+    for i in range(6):
+        session.add(HotspotSuggestion(
+            user_id=1, keyword=f"没扩散{i}", kind="llm", growth=0, acted=True,
+            acted_at=now - timedelta(days=3), settled_at=now - timedelta(days=2),
+            repost_gain=0, created_at=now - timedelta(days=4)))
+    session.commit()
+
+    text = build_weekly_review(session, 1, days=7)
+    assert "同形态下次降权观察" in text, text
+    assert "先查归因" not in text, text

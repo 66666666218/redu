@@ -369,11 +369,22 @@ def _agent_learn_all() -> None:
     db = get_session_local()()
     try:
         from app.db.models import User
+        from app.services.tenant_base import _record_run
         for uid in db.scalars(select(User.id).where(User.enabled.is_(True))).all():
             try:
-                backtest_and_learn(db, uid, settings)
+                out = backtest_and_learn(db, uid, settings)
+                # ★ 学习有没有真的在动必须能从 runs 里看出来(2026-11-30):
+                # 只写 logger 的话,"样本有了但归因 0 ⇒ 权重冻结"与"没样本"长得一样。
+                no_attr = bool(out.get("backtested")) and not out.get("attributed")
+                _record_run(
+                    db, uid, "agent_learn", "partial" if no_attr else "success",
+                    f"回测={out.get('backtested')} 命中={out.get('hits')} "
+                    f"归因={out.get('attributed')} 标签(结算/热度)={out.get('labels')}"
+                    + (" ⚠️有样本无归因 ⇒ 权重不会动,查 agent_pushes.signals" if no_attr else ""))
+                db.commit()
             except Exception:  # noqa: BLE001
                 db.rollback()
+                logger.exception("Agent 回测失败 user=%s", uid)
     finally:
         db.close()
 

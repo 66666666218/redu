@@ -17,7 +17,7 @@ from __future__ import annotations
 from collections import Counter
 from datetime import datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.db.models import HotspotSuggestion, WechatArticle
@@ -52,6 +52,24 @@ def build_weekly_review(session: Session, user_id: int, days: int = 7) -> str:
     settled = [s for s in acted if s.settled_at is not None]
     gains = [int(s.repost_gain or 0) for s in settled]
     lines.append("【执行概况】")
+    #: ⚠️ **全零要说清是哪种零**(2026-11-30,与 `settle_suggestions` 的 label_health 同判据):
+    #: ① 真的没扩散;② **归因坏了**(旧文章/基线错位)—— 11 月实测过后者:
+    #: 291 条全 0 而同期全网盘链新增 12,079 条。周报拿它当"扩散为 0 降权"的行动依据,
+    #: 判错方向就会把好选题一起降权 ⇒ 先核实、再降权。
+    _zero = bool(len(settled) >= 5 and all(g == 0 for g in gains))
+    if _zero:
+        try:
+            from app.db.models import WechatPanLink
+
+            _links7 = session.scalar(select(func.count(WechatPanLink.id)).where(
+                WechatPanLink.user_id == user_id,
+                WechatPanLink.created_at >= datetime.now() - timedelta(days=7))) or 0
+        except Exception:  # noqa: BLE001 - 数不出来就只说"全零",别让周报整体失败
+            _links7 = 0
+        if _links7 >= 50:
+            lines.append(f"⚠️ 本周 {len(settled)} 条已结算**全为 0**,"
+                         f"但近 7 天全网新增盘链 {_links7} 条 ⇒ 先查归因(旧文章/基线),"
+                         "别把「归因坏了」当成「没有扩散」")
     avg = f",平均扩散 +{sum(gains)/len(gains):.1f}" if gains else ""
     lines.append(f"建议 {len(sugs)} 条 · 已发 {len(acted)} 条 · 已结算 {len(settled)} 条{avg}")
 
@@ -97,7 +115,11 @@ def build_weekly_review(session: Session, user_id: int, days: int = 7) -> str:
             lines.append(f"  · {len(unt)} 条金矿尚未转存——建议尽快转存,跟上扩散")
     zero = [s for s in settled if int(s.repost_gain or 0) == 0]
     if zero:
-        lines.append(f"  · {len(zero)} 条已发建议扩散为 0——同形态下次降权观察")
+        # 全零且全网在涨 = 更可能是归因坏了 ⇒ 不许据此降权(见上面执行概况的告警)
+        if _zero and _links7 >= 50:
+            lines.append("  · 扩散全零疑似归因失真(见上方告警)——**暂不据此降权**,先排除旧文章/基线问题")
+        else:
+            lines.append(f"  · {len(zero)} 条已发建议扩散为 0——同形态下次降权观察")
     if not hot and not settled:
         lines.append("  · 本周样本少:先按「热点建议」页执行几条,系统自会积累复盘数据")
     lines.append(nl + "(口径:扩散=盘链全网转存增量;金矿=多号同发验证;全自动,无需人工录入)")

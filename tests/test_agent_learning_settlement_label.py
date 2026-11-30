@@ -144,6 +144,32 @@ class TestSettlementLabelWins:
         assert out["labels"] == {"结算": 0, "热度": 1}, out
 
 
+def test_同词多条结算取离推送最近的一条(session, monkeypatch) -> None:
+    """★ 同一个词可能被推过多次、每条都有自己的结算 —— 标签必须取**离这次推送最近**的那条。
+
+    老实现 `settled[kw] = gain`:后写入的覆盖前面的,标签由**查询顺序**决定,
+    同一份数据换个排序就翻盘。这里钉住"与推送同为 0 条 / 早 60 天那条 9 条扩散"
+    ⇒ 该记 **miss**,而不是靠 60 天前那次扩散给自己记 hit。
+    """
+    from app.services.hotspot_agent import _norm as _norm_kw
+
+    now = datetime.now()
+    session.add(AgentPush(user_id=1, board="weibo", norm=_norm_kw(KW), kw=KW,
+                          stage="苗头", signals="共振", score=80,
+                          pushed_at=now - timedelta(days=3)))
+    # 故意**先**写"离推送近的"(0 条),后写"很早的那条"(9 条):
+    # 若实现按后写入/查询顺序覆盖,这里会变成 hit —— 缺陷会真的被抓出来。
+    session.add(HotspotSuggestion(user_id=1, keyword=KW, growth=0, kind="llm",
+                                  repost_gain=0, settled_at=now - timedelta(days=2)))
+    session.add(HotspotSuggestion(user_id=1, keyword=KW, growth=0, kind="llm",
+                                  repost_gain=9, settled_at=now - timedelta(days=60)))
+    session.commit()
+
+    out = al.backtest_and_learn(session, 1)
+    assert out["labels"] == {"结算": 1, "热度": 0}, out
+    assert out["hits"] == 0, f"60 天前那次扩散不能给这次推送记命中:{out}"
+
+
 def test_样本来自推送_不依赖阶段表(session, monkeypatch) -> None:
     """★ 样本源是**推送记录** `AgentPush`,与 `AgentStage` 的当前状态无关。
 

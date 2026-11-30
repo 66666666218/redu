@@ -153,7 +153,10 @@ def backtest_and_learn(db: Session, user_id: int, settings=None) -> dict:
     # ⚠️ 懒导入:模块级 import hotspot_agent 会成环(它反过来调本模块)。
     from app.services.hotspot_agent import _norm as _norm_kw
 
-    settled: dict[str, int] = {}
+    #: ⚠️ **一个词可以有多条已结算建议**(不同日子各推过一次) ⇒ 存**列表**,不存单值。
+    #: 老实现是 `settled[kw] = ...`(后一条覆盖前一条)—— 标签由**查询顺序**决定,
+    #: 同一份数据换个排序就翻盘。取哪条见下面:离这次推送**最近**的那条。
+    settled: dict[str, list[tuple[datetime, int]]] = {}
     try:
         from app.db.models import HotspotSuggestion
 
@@ -162,7 +165,8 @@ def backtest_and_learn(db: Session, user_id: int, settings=None) -> dict:
                 HotspotSuggestion.settled_at.isnot(None))).all():
             _k = _norm_kw(str(sug.keyword or ""))
             if _k:
-                settled[_k] = int(sug.repost_gain or 0)
+                settled.setdefault(_k, []).append(
+                    (sug.settled_at, int(sug.repost_gain or 0)))
     except Exception:  # noqa: BLE001 - 读不到结算就退回热度标签,别让整轮回测停摆
         logger.exception("读结算结果失败(本轮退回热度标签)")
     label_counts = {"结算": 0, "热度": 0}
@@ -231,8 +235,12 @@ def backtest_and_learn(db: Session, user_id: int, settings=None) -> dict:
         if seen.get(row_sig):
             continue
         if kw in settled:
-            # 结算口径:`repost_gain` = 发文后**全网新增的该文盘链数** ⇒ "真被传播开了没有"
-            hit = settled[kw] > 0
+            # 结算口径:`repost_gain` = 发文后**全网新增的该文盘链数** ⇒ "真被传播开了没有"。
+            # 多条时取**离这次推送最近的那条结算**(它才在回答"这次推送之后有没有扩散");
+            # 都晚于推送则取最早的(时间差同号,`abs` 统一处理,避免依赖查询顺序)。
+            _at = p.pushed_at or two_days_ago
+            _gain = min(settled[kw], key=lambda s: abs((s[0] - _at).total_seconds()))[1]
+            hit = _gain > 0
             label = "结算"
         else:
             # 退路:热度涨了 ≥50%。板块取推送时的 board。
