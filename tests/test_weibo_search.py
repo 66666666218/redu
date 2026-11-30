@@ -99,7 +99,11 @@ class TestSearch:
         assert e.value.kind == "login_expired", e.value.kind
         msg = str(e.value)
         assert "登录态已失效" in msg and "登录页" in msg, msg
-        assert "weibo_export_cookie" in msg, f"要给**走得通**的那一步:{msg}"
+        # ★ 2026-11-30 换掉「一手命令」:`weibo_export_cookie` **只从档案导出、不扫码**,
+        #   档案没登录时它只会报「不写库」—— 今天实测就卡在这一步。要走通必须用
+        #   会**自己开窗扫码 + 服务端验活 + 写库**的那条(`scripts/weibo_login.py`)。
+        assert "scripts/weibo_login.py" in msg, f"要给**走得通**的那一步:{msg}"
+        assert "weibo_export_cookie" not in msg, f"别再指向那条走不通的路:{msg}"
 
     def test_ok为负但没有登录页跳转_说疑似风控(self, monkeypatch) -> None:
         """反例:同样 `ok != 1`,但没有登录页跳转 ⇒ **不能说成登录态失效**(否则又是白跑)。"""

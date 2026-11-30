@@ -147,8 +147,9 @@ def search(keywords: list[str], settings=None, session=None, user_id: int = 1,
                 if "passport.weibo.com" in url or "signin" in url:
                     raise WeiboSearchError(
                         "微博**登录态已失效** —— 接口把我们重定向到登录页"
-                        f"({url[:70]})。修法:重新登录 `https://m.weibo.cn` 后更新"
-                        "**我们 cookie 库**里 weibo 那一份(一键:`python tools/weibo_export_cookie.py`)",
+                        f"({url[:70]})。修法:跑 `python scripts/weibo_login.py`"
+                        "(开窗扫码 → 服务端验活 → 写库,一条命令;"
+                        "只看档案的导出脚本在档案没登录时只会报「不写库」)",
                         kind="login_expired")
                 msg = str(d.get("msg") or "").strip()
                 raise WeiboSearchError(
