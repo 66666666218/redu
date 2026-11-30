@@ -35,7 +35,7 @@ from datetime import datetime, timedelta
 
 import re
 import requests
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from config.settings import Settings, get_settings
