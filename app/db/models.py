@@ -548,7 +548,9 @@ class AiFilterDecision(Base):
     keep: Mapped[bool] = mapped_column(Boolean, default=False)
     why: Mapped[str] = mapped_column(String(64), default="")
     decided_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, index=True)
-    #: 结果标签(`moved` / `""` 未判定)—— 由校准作业按来源表回填。
+    #: 结果标签(`moved` 搬成 / `hot` 放行且热 / `missed` 被挡掉却热(=假阴) /
+    #: `quiet` 没搬成也不热;`""` = 未回验)—— 由 `ai_calibration.backfill_outcomes`
+    #: 按来源表回填,写过就不再改。
     outcome: Mapped[str] = mapped_column(String(16), default="")
     outcome_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
