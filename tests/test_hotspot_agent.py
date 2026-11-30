@@ -1204,3 +1204,146 @@ def test_模板话术不许当资源名() -> None:
     assert hotspot_agent._clean_name(
         "【超级会员V1】通过百度网盘分享的文件：【嫁金钗】全集资源") == "嫁金钗"
     assert hotspot_agent._clean_name("《小青好漫》孤渔后劲太大了") == "小青好漫"
+
+
+# ------------------------------------------------ 学习段与交付解耦(2026-11-30)
+def test_同资源的源链也算执行_链族归因(session) -> None:
+    """★★ match 的 acted 原先只认**盘链字符串相同**。
+
+    真实断档场景(决策依据见 `doc/跨平台统筹策略-2026-11-30.md`):
+    建议给的是**我方链 A**,员工转存时平台发了**新链 B**,发文里贴的是 `源链 + B` ——
+    三串字符串两两不同,旧实现判成「没执行」,学习样本凭空少一批。
+    判据:同一篇文章里**源链与我方链并存** = 两链是同一份资源的证据(`_link_aliases`);
+    发文命中链族任一成员即算 acted。
+    """
+    from datetime import datetime, timedelta
+
+    from app.services.hotspot_agent import settle_suggestions
+
+    now = datetime.now()
+    src = "https://pan.quark.cn/s/src99"
+    mine_a = "https://pan.quark.cn/s/mineA"
+    mine_b = "https://pan.quark.cn/s/mineB"
+    #: 建议给出的链是**我方链 A**;员工转存时平台发了**新链 B**,发文里贴的是 `源链 + B`
+    sug = HotspotSuggestion(user_id=1, keyword="某剧", kind="match", growth=0,
+                            resource_title="某剧全集", link=mine_a,
+                            created_at=now - timedelta(days=2))
+    #: 桥接行:早先那篇文把「源链 ↔ 我方链 A」并存写清楚了(链族的证据来源)
+    bridge = WechatArticle(user_id=1, title="早先那篇", author="号A",
+                           url="https://mp.weixin.qq.com/s/bridge",
+                           pan_urls=src, my_pan_urls=mine_a,
+                           created_at=now - timedelta(days=30))
+    art = WechatArticle(user_id=1, title="刚转存好的某剧", author="号A",
+                        url="https://mp.weixin.qq.com/s/x99",
+                        pan_urls=src, my_pan_urls=mine_b,
+                        created_at=now - timedelta(days=1))
+    session.add_all([sug, bridge, art])
+    session.commit()
+
+    out = settle_suggestions(session, 1)
+    session.refresh(sug)
+    assert sug.acted is True, "同资源的另一条链必须认成执行,否则学习样本结构性缺失"
+    assert out["auto_acted"] == 1
+    assert sug.article_id == art.id, "归因要落到员工那篇,不是桥接行"
+
+
+def test_链路归因仍按链级_标题级不许脏结算(session) -> None:
+    """⚠️ `settle_suggestions` 的**归因**只开链级(`title_level=False`)。
+
+    结算样本宁少不脏(docstring 原有纪律)—— 标题级模糊可能挂到同名不同资源,
+    那会把别人的扩散记成我们的战绩。"""
+    from datetime import datetime, timedelta
+
+    from app.services.hotspot_agent import settle_suggestions
+
+    now = datetime.now()
+    sug = HotspotSuggestion(user_id=1, keyword="某剧", kind="match", growth=0,
+                            resource_title="某剧全集", link="https://pan.quark.cn/s/A",
+                            acted=True, acted_at=now - timedelta(hours=3),
+                            created_at=now - timedelta(days=2))
+    #: 标题近似、但**链完全无关** ⇒ 结算不许把它归因过来
+    art = WechatArticle(user_id=1, title="某剧全集 高清资源", author="号B",
+                        url="https://mp.weixin.qq.com/s/other",
+                        pan_urls="https://pan.quark.cn/s/UNRELATED",
+                        created_at=now - timedelta(days=1))
+    session.add_all([sug, art])
+    session.commit()
+
+    settle_suggestions(session, 1)
+    session.refresh(sug)
+    assert sug.article_id is None, "链对不上就不许结算(标题近似也不行)"
+    assert sug.settled_at is None
+
+
+def test_报表按kind分开_无链的不许读成效果0(session) -> None:
+    """★★ 远程实测 1,153 条 acted 建议里一半以上是 `llm`/`fallback`(结构性无 link)。
+
+    `rows` 只取 `link != ""`,它们**从来不进 repost 结算分母** ——
+    只看「结算 N 条、零扩散 M 条」会把「没结算」读成「结算了但全零」。
+    ⇒ `by_kind` 分开记,llm/fallback 显式「无链不计」。
+    """
+    from datetime import datetime, timedelta
+
+    from app.services.hotspot_agent import settle_suggestions
+
+    now = datetime.now()
+    link = "https://pan.quark.cn/s/k1"
+    session.add_all([
+        HotspotSuggestion(user_id=1, keyword="带链的", kind="match", link=link,
+                          acted=True, acted_at=now - timedelta(hours=2),
+                          created_at=now - timedelta(days=2)),
+        HotspotSuggestion(user_id=1, keyword="拉新的", kind="llm",
+                          acted=True, acted_at=now - timedelta(hours=2),
+                          created_at=now - timedelta(days=2)),
+        HotspotSuggestion(user_id=1, keyword="保底的", kind="fallback",
+                          acted=True, acted_at=now - timedelta(hours=2),
+                          created_at=now - timedelta(days=2)),
+    ])
+    session.add(WechatArticle(user_id=1, title="发了", author="我",
+                              url="https://mp.weixin.qq.com/s/k1", my_pan_urls=link,
+                              created_at=now - timedelta(days=1)))
+    session.commit()
+
+    out = settle_suggestions(session, 1)
+    bk = out["by_kind"]
+    assert bk["match"]["acted"] == 1 and bk["match"]["settled"] == 1
+    assert bk["llm"]["acted"] == 1 and bk["llm"]["settled"] == 0
+    assert bk["fallback"]["acted"] == 1 and bk["fallback"]["settled"] == 0
+    h = out["label_health"]
+    assert h["acted_all"] == 3 and h["acted_no_link"] == 2, \
+        "无链那两条必须被显式数出来,不能静默消失"
+
+
+def test_品类为空时按标题落库不许全堆未分类(session, monkeypatch, agent_env) -> None:
+    """★★ 远程实测 **511/550 条已结算建议是「未分类」** ⇒ `category_weight` 学不到东西。
+
+    建议的 `category` 原先直接抄热点候选的 `h["category"]`(常为空)。
+    现在为空时走 `category_topics.niche_of`(与卡片赛道分组**同一把尺子**),
+    认不出给「其他」—— 认不出 ≠ 出错,别硬塞进某个类目。
+    """
+    _snap(session, "狂飙番外篇", growth=180)
+    _supply(session, 31, "狂飙番外篇全集合集(更至26集)")
+    out = _run(session, monkeypatch)
+    assert out["matched"] == 1, out
+
+    row = session.scalars(select(HotspotSuggestion)).one()
+    assert row.category and row.category != "未分类", \
+        "热点候选没给品类时,必须按标题/关键字兜底算一个赛道再落库"
+    from app.services.category_topics import niche_of
+
+    assert row.category == niche_of("狂飙番外篇 狂飙番外篇全集合集(更至26集)")
+
+
+def test_热点候选自带品类时不覆盖(session, monkeypatch, agent_env) -> None:
+    """热点候选已经给了 `category` ⇒ 原样落库,兜底不许抢值。"""
+    from app.services import hotspot_agent as ha
+
+    orig = ha._hotspots
+    monkeypatch.setattr(ha, "_hotspots", lambda db, uid, mg, hours=24: [
+        dict(x, category="影视") for x in orig(db, uid, mg, hours)])
+    _snap(session, "狂飙番外篇", growth=180)
+    _supply(session, 41, "狂飙番外篇全集合集(更至26集)")
+    _run(session, monkeypatch)
+
+    row = session.scalars(select(HotspotSuggestion)).one()
+    assert row.category == "影视"

@@ -780,13 +780,16 @@ def build_jobs(scheduler: BackgroundScheduler) -> None:
         # ★ **预判命中回验**(2026-11-25):用户问「大瓜和预测什么时候能投客户群」。
         # ⚠️ 三条预判链在此之前**没有任何一处算过自己准不准**(`ai_filter_decisions`
         #    的 outcome 两列建了 40 天、0 行写入)⇒ 「再观察两周」观察不出结论。
-        # ⚠️ 角色 **both**:三张证据表(`push_ledger`/`douyin_leads`/`discovered_pan_links`)
-        #    两端各有一份(本机台账更全、远端线索更全),各算各的才都准;
-        #    写的是**各自库里的** `forecast_reviews`,不会互相覆盖。
+        # ⚠️ 角色 **wechat**(2026-11-30 从 `both` 改来)。原注释写「三张证据表两端各有一份,
+        #    各算各的才都准」—— **实测不成立**:远程 `push_ledger` **0 行**、
+        #    `feishu_alerts` 里没有任何一条预判链的 section;远程 `forecast_reviews` 0 行。
+        #    ⇒ 远程每轮只会写下「到期 0」,在 runs 里长得和「全命中」一样(假绿)。
+        #    证据表是**本机的更全**(台账/文章/线索都在本机,`hot_forecast`/`hot_breakout`
+        #    也在 wechat 侧跑),回验只读 write 侧数据,两份只会多一份噪声。
         # ⚠️ 时刻 **09:15** —— 在 `board_digest` 周结(09:03)与 `remote_sync`(09:09)之后、
         #    `douyin_peer`(09:20)之前;不落 `:00/:30` 网格。
         (forecast_review_tick, _get_settings().forecast_review_cron,
-         {"minute": 15, "hour": 9}, "forecast_review", "both"),
+         {"minute": 15, "hour": 9}, "forecast_review", "wechat"),
         # **链接体检**(2026-10-16):抽样探活我方分享链 + 判"货不对版/空分享"。
         # ⚠️ 为什么要有它:首轮实测 75 条里 **货不对版 14 / 空分享 10** —— 这两种**都会打到
         #   客户脸上**(点开拿到别的资源 / 点开是空的),而在此之前**没有任何一行报告看它们**

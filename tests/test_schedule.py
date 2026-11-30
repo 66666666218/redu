@@ -515,3 +515,26 @@ def test_wechat_digest_runs_on_monday_morning_per_wechat_role(monkeypatch) -> No
     fields = {f.name: str(f) for f in job.trigger.fields}
     assert fields["hour"] == "9" and fields["minute"] == "50"
     assert fields["day_of_week"] in ("mon", "0"), fields          # 周一(不是周日)
+
+def test_预判回验只在wechat侧登记(monkeypatch) -> None:
+    """★ 2026-11-30: `forecast_review` 的角色从 `both` 收窄成 `wechat`。
+
+    原口径「三张证据表两端各有一份、各算各的才都准」**实测不成立**:
+    远程 `push_ledger` **0 行**、`feishu_alerts` 里没有任何一条预判链的 section,
+    远程 `forecast_reviews` 也是 0 行 ⇒ 远程每轮只写下「到期 0」的 success,
+    在 runs 里与「全命中」同形(假绿)。证据表本机更全 ⇒ 只留一台回验。
+    """
+    from apscheduler.schedulers.background import BackgroundScheduler
+
+    from app.services import scheduler as sch
+
+    def _ids(role: str) -> set:
+        monkeypatch.setattr(sch, "get_settings",
+                            lambda: type("S", (), {"scheduler_role": role})())
+        s = BackgroundScheduler(timezone="Asia/Shanghai")
+        sch.build_jobs(s)
+        return {j.id for j in s.get_jobs()}
+
+    assert "forecast_review" in _ids("wechat")
+    assert "forecast_review" not in _ids("hotspot"), \
+        "远程 push_ledger 0 行 ⇒ 它跑只会产出「到期 0」的假绿"

@@ -35,7 +35,7 @@ from datetime import datetime, timedelta
 
 import re
 import requests
-from sqlalchemy import func, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
 
 from config.settings import Settings, get_settings
@@ -1662,6 +1662,20 @@ def run_hotspot_agent(db: Session, user_id: int, settings: Settings | None = Non
     from app.services.resource_library import dead_links
 
     _dead = dead_links(db, user_id)
+    #: ★★ **品类兜底落库**(2026-11-30):热点候选的 `category` 常为空 ——
+    #: 远程实测 **511/550 条已结算建议是「未分类」** ⇒ `category_weight` 的
+    #: 「哪类真赚」永远调不动(样本全堆在一个假类目里)。
+    #: 判据走 `category_topics.niche_of`(与卡片赛道分组**同一把尺子**),
+    #: 认不出给 `其他` —— 认不出 ≠ 出错,别硬塞进某个类目。
+    from app.services.category_topics import niche_of
+
+    def _cat_of(h: dict, *texts: str) -> str:
+        got = str(h.get("category") or "").strip()
+        if got:
+            return got[:16]
+        blob = " ".join(str(t or "") for t in texts if t)
+        return niche_of(blob)[:16]
+
     row_ids: dict[str, int] = {}
     for h, art, why in matched:
         row = HotspotSuggestion(
@@ -1671,7 +1685,7 @@ def run_hotspot_agent(db: Session, user_id: int, settings: Settings | None = Non
                        if x.strip() and not _dead.is_dead(x.strip())), "")
             or art.pan_urls or "",
             plan=f"{why}·匹配自 {art.author}", platforms=str(h.get("platforms") or "douyin"),
-            category=str(h.get("category") or "")[:16],
+            category=_cat_of(h, h["keyword"], art.title),
             opportunity=float(h.get("opportunity") or 0))
         db.add(row)
         db.flush()
@@ -1685,7 +1699,7 @@ def run_hotspot_agent(db: Session, user_id: int, settings: Settings | None = Non
             kind=str(plan.get("kind") or "llm"),
             resource_title="", link="", plan=_plan_text(plan),
             platforms=str(h.get("platforms") or "douyin"),
-            category=str(h.get("category") or "")[:16],
+            category=_cat_of(h, kw, plan.get("why_doable") or _plan_text(plan)),
             opportunity=float(h.get("opportunity") or 0))
         db.add(row)
         db.flush()
@@ -1827,12 +1841,79 @@ def _article_covers_link(art: WechatArticle, link: str) -> bool:
     return link in links
 
 
+def _link_aliases(db: Session, user_id: int, link: str, days: int = 180) -> set[str]:
+    """同一条资源在我们库里的**链族**:凡包含 `link` 的发文,其 `pan_urls ∪ my_pan_urls`
+    全收进来(源链与我方链在同一行上并存,那一行就是它们"是同一份资源"的证据)。
+
+    只用于「算不算同一份资源」(自动归因/是否再搬),**不用于给客户出链**。
+    查库失败返回空集 —— 归因退化成旧口径(精确匹配),不许让归因失败把结算整轮打挂。
+    """
+    if not link:
+        return set()
+    try:
+        rows = db.scalars(select(WechatArticle).where(
+            WechatArticle.user_id == user_id,
+            WechatArticle.created_at >= datetime.now() - timedelta(days=days),
+            or_(WechatArticle.my_pan_urls.like(f"%{link}%"),
+                WechatArticle.pan_urls.like(f"%{link}%")))).all()
+    except Exception:  # noqa: BLE001 - 归因是旁路,查不成不许炸结算
+        logger.warning("链族查询失败 user=%s link=%s", user_id, link[:48], exc_info=True)
+        return set()
+    out: set[str] = set()
+    for a in rows:
+        for x in ((a.my_pan_urls or "") + "\n" + (a.pan_urls or "")).splitlines():
+            x = x.strip()
+            if x:
+                out.add(x)
+    return out
+
+
+def _article_has_same_resource(art: WechatArticle, sug: HotspotSuggestion,
+                               aliases: set[str] | None = None, *,
+                               title_level: bool = True) -> bool:
+    """发文的**资源**与建议里的资源是不是同一份(即使盘链字符串不同)。
+
+    ## 它补的是哪个盲区(2026-11-30,学习段与交付解耦)
+
+    acted 的 match 类原先只认**盘链字符串精确相同**。两个场景会因此判成"没执行":
+      ① 建议给的是**我方链**,员工发文时贴的是**同资源的源链**(或反过来);
+      ② 转存断档期,建议的 link 是源链,发文时转存完贴的是**我方链**。
+    实测依据:近 7 天台账 `wechat` 无盘 440 行里 **405 行文章本身有源盘链**
+    —— 这些文在用同一份资源,只是链的形态不一样。
+
+    ## 判据
+
+    · **链族**(`aliases`,由 `_link_aliases` 传来):发文任一链 ∈ 链族 ⇒ 同一份资源。
+      这是**链级**证据,与"给客户出链"同源,最硬;
+    · **标题**(`title_level=True` 时才查):发文标题 vs 建议的 `resource_title` 走
+      `resource_library.same_resource`(繁简/多音字/个别字不同的同一资源)。
+      ⚠️ 只给 **acted 归因**用;`settle_suggestions` 归因**不开**这一档 ——
+      结算样本宁少不脏(docstring 原有纪律),标题级匹配可能挂到同名不同资源。
+
+    ⚠️ 本函数**只回答"算不算同一份资源"**,不产出展示链。
+    """
+    if aliases:
+        for x in ((art.my_pan_urls or "") + "\n" + (art.pan_urls or "")).splitlines():
+            if x.strip() and x.strip() in aliases:
+                return True
+    if not title_level:
+        return False
+    sug_title = str(sug.resource_title or "").strip()
+    art_title = str(art.title or "").strip()
+    if not sug_title or not art_title:
+        return False
+    from app.services.resource_library import same_resource
+
+    return same_resource(art_title, sug_title)
+
+
 def _auto_mark_acted(db: Session, user_id: int) -> int:
     """从监听数据自动推断"建议已被执行",替代人工标记(2026-09-30)。
 
     运营者把建议下发后,实际发文的是员工——运营者不知道员工发没发,人工 acted
     标记必然断链(2026-09-30 用户明确)。发文会留下客观数据,据此反推:
-    - match 类(带盘链):新文章覆盖同一条盘链 = 有人用它发了文 → acted;
+    - match 类(带盘链):新文章覆盖**同一条盘链**、或**同一份资源的另一条链/标题** ⇒ acted
+      (2026-11-30:转存断档期链形态不同,只认字符串会把"员工发了"判成"没发");
     - llm 类(拉新选题,无链接):建议之后入库的文章标题命中热点词 → acted(标题级宽松)。
     acted_at 取命中文章的入库时间,即结算的扩散基线。只回看近 14 天,返回自动标记数。
     """
@@ -1847,13 +1928,18 @@ def _auto_mark_acted(db: Session, user_id: int) -> int:
         WechatArticle.user_id == user_id,
         WechatArticle.created_at >= cutoff)).all()
     marked = 0
+    _alias_cache: dict[str, set[str]] = {}
     for sug in pending:
         made_at = sug.created_at
         hit = None
         if sug.link:
+            if sug.link not in _alias_cache:
+                _alias_cache[sug.link] = _link_aliases(db, user_id, sug.link)
+            aliases = _alias_cache[sug.link]
             hit = next((a for a in articles if a.created_at and made_at
                         and a.created_at >= made_at
-                        and _article_covers_link(a, sug.link)), None)
+                        and (_article_covers_link(a, sug.link)
+                             or _article_has_same_resource(a, sug, aliases))), None)
         elif sug.keyword and sug.keyword.strip():
             kw = sug.keyword.strip()
             hit = next((a for a in articles if a.created_at and made_at
@@ -1869,7 +1955,10 @@ def settle_suggestions(db: Session, user_id: int) -> dict:
     """结算已发建议的效果(v5 结算端,2026-09-29 去 dajiala 版)。
 
     信号体系(全部免费/自有):
-    - 归因: acted 建议 → 按盘链精确匹配发文(不做标题模糊,宁少样本不脏样本);
+    - 归因: acted 建议 → 按盘链匹配发文。**链级**允许「同一份资源的另一条链」
+      (2026-11-30:转存断档期建议是源链、发文贴的是我方链,只认字符串会把真归因判丢;
+      `_link_aliases` 以"同一篇文章里两链并存"为证据)。
+      ⚠️ **标题级模糊不做** —— 结算样本宁少不脏(可能挂到同名不同资源)。
     - repost_gain = 发文后(acted_at 起)全网新增的该文盘链记录数(wechat_pan_links
       随时间增长 = 资源被疯转 = 需求被反复验证)——**结算主信号**;
     - **reads_gain 已复活**(2026-10-04):当初停用是因为"dajiala 放弃后无免费阅读数源",
@@ -1897,8 +1986,14 @@ def settle_suggestions(db: Session, user_id: int) -> dict:
         WechatArticle.created_at >= datetime.now() - timedelta(days=30))).all()
     settled, attributed, zero_settled = 0, 0, 0
     now = datetime.now()
+    _alias_cache: dict[str, set[str]] = {}
     for sug in rows:
-        cands = [a for a in articles if _article_covers_link(a, sug.link)]
+        if sug.link not in _alias_cache:
+            _alias_cache[sug.link] = _link_aliases(db, user_id, sug.link)
+        aliases = _alias_cache[sug.link]
+        cands = [a for a in articles
+                 if _article_covers_link(a, sug.link)
+                 or _article_has_same_resource(a, sug, aliases, title_level=False)]
         if not cands:
             continue          # 还没归因到发文,等下一轮(发文后录入即自动接上)
         baseline = sug.acted_at or sug.created_at
@@ -1945,14 +2040,28 @@ def settle_suggestions(db: Session, user_id: int) -> dict:
         logger.warning("建议结算疑似失真 user=%s:本轮 %d 条已结算的 repost_gain **全为 0**,"
                        "而近 7 天全网新增盘链 %d 条 ⇒ 先查归因(旧文章/基线),"
                        "别把'归因坏了'当成'没有扩散'", user_id, settled, links_7d)
+    #: ★★ **按 kind 分开统计**(2026-11-30,学习段与交付解耦):
+    #: 上面那批 `rows` 只取了 `link != ""` 的 —— 也就是只有 **match** 类参与 repost 结算。
+    #: `llm`/`fallback` 结构性无 link,它们**从来就不进结算分母**,不是"效果 0"。
+    #: 远程实测 1,153 条 acted 建议里有一半以上是 llm/fallback ⇒ 只看上面那个数字
+    #: 会把"没结算"读成"结算了但全零"。这里把两类**分开写清各自的尺子**。
+    acted_all = db.scalar(select(func.count(HotspotSuggestion.id)).where(
+        HotspotSuggestion.user_id == user_id,
+        HotspotSuggestion.acted.is_(True))) or 0
+    no_link = int(acted_all) - len(rows)
     label_health = {"settled": settled, "zero": zero_settled,
-                    "links_7d": int(links_7d), "suspicious": suspicious}
+                    "links_7d": int(links_7d), "suspicious": suspicious,
+                    "acted_all": int(acted_all), "acted_no_link": max(0, no_link)}
 
     # 按品类聚合"哪类真赚"(P1 转化回流,2026-10-01):repost_gain 是盘链扩散的代理指标,
     # 聚合后给运营看"该往哪个品类加码",也是未来自动调 PROVEN_CATEGORIES 权重的数据源。
     # 2026-10-04 起再加一列 **reads_gain**(阅读数×30% 的预估拉新量)—— 与 repost_gain
     # **并列**而不是替代:一个是"资源配置被疯转",一个是"预估触达",口径不同、互相印证。
+    #: ⚠️ `by_cat` 只含**带链**的 match 行(有结算信号才有"哪类真赚");无链那批进 `by_kind`。
     by_cat: dict[str, dict] = {}
+    by_kind: dict[str, dict] = {"match": {"acted": 0, "settled": 0},
+                                "llm": {"acted": 0, "settled": 0},
+                                "fallback": {"acted": 0, "settled": 0}}
     for sug in rows:
         if sug.article_id is None:
             continue
@@ -1961,9 +2070,17 @@ def settle_suggestions(db: Session, user_id: int) -> dict:
         e["n"] += 1
         e["repost_gain"] += int(sug.repost_gain or 0)
         e["reads_gain"] += int(sug.reads_gain or 0)
+    for sug in db.scalars(select(HotspotSuggestion).where(
+            HotspotSuggestion.user_id == user_id,
+            HotspotSuggestion.acted.is_(True))).all():
+        k = str(sug.kind or "llm")
+        e = by_kind.setdefault(k, {"acted": 0, "settled": 0})
+        e["acted"] += 1
+        if sug.settled_at is not None:
+            e["settled"] += 1
     return {"status": "ok", "acted_with_link": len(rows), "settled": settled,
             "attributed": attributed, "auto_acted": auto, "by_category": by_cat,
-            "label_health": label_health}
+            "by_kind": by_kind, "label_health": label_health}
 
 
 def settle_suggestions_all_users(settings: Settings | None = None) -> int:
@@ -1983,12 +2100,19 @@ def settle_suggestions_all_users(settings: Settings | None = None) -> int:
                 #: ★ 体检结果必须进运行记录:全 0 若是归因坏了,只写日志没人看得见
                 #: (本仓母题:只写不读等于没有)。`partial` 让它在 runs 里一眼可见。
                 h = out.get("label_health") or {}
+                bk = out.get("by_kind") or {}
                 _record_run(
                     db, uid, "suggestion_settle",
                     "partial" if h.get("suspicious") else "success",
                     f"acted带链={out.get('acted_with_link')} 自动归因={out.get('auto_acted')} "
                     f"结算={h.get('settled')} 零扩散={h.get('zero')} "
-                    f"近7天全网链={h.get('links_7d')}"
+                    f"近7天全网链={h.get('links_7d')} "
+                    #: ★ 2026-11-30:两类建议的**尺子不同**,数字必须分栏写。
+                    #: llm/fallback 无 link ⇒ 结构性不进 repost 结算,不是"效果 0"。
+                    f"| match {bk.get('match', {}).get('acted', 0)}发/"
+                    f"{bk.get('match', {}).get('settled', 0)}结算 "
+                    f"· llm {bk.get('llm', {}).get('acted', 0)}发/无链不计 "
+                    f"· fallback {bk.get('fallback', {}).get('acted', 0)}发/无链不计"
                     + (" ⚠️全零疑似归因失真,先查旧文章/基线" if h.get("suspicious") else ""))
                 db.commit()
             except Exception:  # noqa: BLE001 - 单用户失败不影响其余
