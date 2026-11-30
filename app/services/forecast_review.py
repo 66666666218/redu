@@ -74,7 +74,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.utils import get_logger
@@ -239,6 +239,83 @@ class _Probe:
                 return "pan"
         return ""
 
+    def hit_hot(self, title: str) -> str:
+        """**热榜专用**的专名判据 —— 比 `hit()` 严,防泛词撞名。
+
+        ## 为什么热榜档要另立一把尺子(2026-11-30 实测)
+
+        热榜档要证明的是「这个名字**还在榜上**」。通用包含判在这里会出事:
+        预警名 `科学` 是 **2 字**,热榜里命中 **113 条**新闻稿(「卡内基梅隆免费
+        公开计算机科学课程」「AI 对齐应成公共科学」…)。中文没有词边界,2 字的
+        通用词走包含判等于"匹配一切" —— 那么**每一条**预警都会判成 miss,
+        `miss` 就从"一条证据"退化成"默认值"。
+
+        ⇒ 规则:**2 字的名字只认完全相等**(含书名号 `《科学》` 里相等);
+          **≥3 字**才允许包含(「大主宰」⊂「大主宰年番」是常态写法)。
+        与 `_matches` 里「2~3 字反向包含危险」是同一条纪律的两面。
+
+        再加一条**数字续写**判据(同样实测):预警名 `赛博朋克2` 命中
+        `《赛博朋克 2077》` —— 名字后面紧跟数字,那是**另一个作品**
+        (2077 ≠ 2)。所以包含后还要看**紧邻的那个字符**是不是数字:
+        · 名字尾是数字 ⇒ 后一个字符**不许**是数字(`2` vs `2077`);
+        · 名字尾不是数字 ⇒ 前一个字符不许是数字(`4` vs `巫师 40`)。
+        只有**整串相等**时跳过这条检查。
+
+        ⚠️ 这条判据只该用在**热榜档**。别的三张表是台账/文章/线索,它们的标题
+        本身就是内容标题,包含判是对的(见 `_matches` 头注)。
+        """
+        ct = str(title or "")
+        keys = _keys(ct)
+        for s in self.names:
+            if len(s) >= 3:
+                for c in keys:
+                    if s == c:
+                        return "name"
+                    for pos in _find_all(c, s):
+                        if not _digit_join(c, pos, len(s)):
+                            return "name"
+            elif any(s == c for c in keys):
+                #: 2 字:只认完全相等(见头注),**不走包含**
+                return "name"
+        #: 热榜里作品名常写成 `《逐玉》定档` —— 书名号里相等也算(2 字也放行,
+        #: 因为书名号本身就是一条**边界**,不存在「撞到长新闻稿」的问题)。
+        bracket_keys: set[str] = set()
+        for m in _BRACKET_RE.findall(ct):
+            bracket_keys |= _keys(m)
+        for s in self.names:
+            if s in bracket_keys:
+                return "name"
+        return ""
+
+
+def _find_all(haystack: str, needle: str) -> list[int]:
+    """`needle` 在 `haystack` 里**所有**出现位置(不只第一处)。
+
+    为什么不用 `str.find` 一次:`赛博朋克2 …《赛博朋克 2077》…` 这种标题里
+    同一段可能出现多次,**任何一处**是正常包含就够(`any` 语义,不是 `all`)。
+    """
+    out: list[int] = []
+    i = haystack.find(needle)
+    while i >= 0:
+        out.append(i)
+        i = haystack.find(needle, i + 1)
+    return out
+
+
+def _digit_join(hay: str, pos: int, n: int) -> str:
+    """名字后面紧邻的数字续写(`赛博朋克2` vs `赛博朋克 2077`)。
+
+    规则(见 `_Probe.hit_hot` 头注):名字尾是数字 ⇒ 后一个字符不许是数字;
+    名字尾不是数字 ⇒ 前一个字符不许是数字。返回 `"tail"` / `"head"` / `""`。
+    """
+    end = pos + n
+    if hay[pos:end][-1:].isdigit():
+        if end < len(hay) and hay[end].isdigit():
+            return "tail"
+    elif pos > 0 and hay[pos - 1].isdigit():
+        return "head"
+    return ""
+
 
 _NO_LINK_RE = re.compile(r"^(?:⚠️|\[)?\s*(?:源分享已被封|原文失效|未转存|已失效)")
 
@@ -359,7 +436,8 @@ def _scan_pan(session: Session, user_id: int, probe: _Probe,
 
 
 def _scan_mention(session: Session, user_id: int, probe: _Probe,
-                  since: datetime, until: datetime | None = None
+                  since: datetime, until: datetime | None = None, *,
+                  hot_src: str = "", hot_lag_hours: float = 24
                   ) -> list[tuple[datetime, str]]:
     """**同名内容出现过、但没有带盘** → `[(时刻, 引用)]`。这是 `miss` 的证据。
 
@@ -368,15 +446,22 @@ def _scan_mention(session: Session, user_id: int, probe: _Probe,
     三条预判问的都是「**后来会不会变成带盘资源**」。如果预警之后库里出现了这个名字,
     却始终没有一条新的带盘推送,那这条预判就是没兑现 —— 不是"我们没看见"。
 
-    ## 三种提及的边界(都按"宁可漏判,不许把我们的故障算成世界的错")
+    ## 四种提及的边界(都按"宁可漏判,不许把我们的故障算成世界的错")
 
     · 台账/公众号:`author` 非空才算(自己的无盘卡片不能拿来自证失败);
     · 公众号:只有标题匹配、且 `my_pan_urls`/`pan_urls` **都不是可用链**才算提及
       (失败标注 `⚠️源分享已被封` 属于"试过但没成" ⇒ 是 miss,不是 hit);
     · 抖音:只认 `kind='none'`(明确没有口令)。`error` 是我们解析失败、
       `group` 是群口令(本身也是一种资源交付)—— 都不许当成"没兑现"。
+    · **热榜(2026-11-30 补)**:`hot_source_items` 里同名条目**仍在榜**
+      ⇒ 它是"我们看见了、但它没变成网盘资源"的最直接证据。⚠️ 必须**反续榜**:
+      `hot_breakout` 的预警本身就是"某源榜上第 N 名",若同一个源下一轮快照还挂着
+      同一条,那只是它没掉榜,不是新消息。所以热榜档要求二选一:
+      ① 出现在**别的源**上(真的传开了),或 ② **`hot_lag_hours` 之后仍在同源榜上**
+      (真的火了,不是一闪而过)。`hot_src` 传空 = 不启用这一档
+      (老调用方/别的链的测试行为不变)。
     """
-    from app.db.models import DouyinLead, PushLedger, WechatArticle
+    from app.db.models import DouyinLead, HotSourceItem, PushLedger, WechatArticle
 
     hits: list[tuple[datetime, str]] = []
     for author, title, pan, ts in session.execute(
@@ -410,6 +495,43 @@ def _scan_mention(session: Session, user_id: int, probe: _Probe,
             continue
         if probe.hit(str(title or "")) or probe.hit(str(mark or "")):
             hits.append((found, f"抖音(无口令) · {str(mark or title or '')[:36]}"))
+    #: ★ 热榜档(2026-11-30):`hot_src` 空 = 不启用(老调用方行为不变)。
+    #: ⚠️ **反续榜**:同源没掉榜 ≠ 出现了新消息 —— 见函数头注的 ①② 两条。
+    #: ⚠️ 必须**按源归一**再比:`reason` 里是中文名(`IT之家#15`),表里是源 id
+    #: (`ithome`) —— 拿中文名直接比会**恒不相等**,于是"续榜"全被当"异源出现",
+    #: 这一档会静默变成"只要在榜就算 miss"(比不加更糟)。
+    if str(hot_src or "").strip():
+        from app.services.hot_sources import _PLAT_LABEL
+
+        lag = timedelta(hours=max(0.0, float(hot_lag_hours or 0)))
+        src_id = ""
+        for sid, label in _PLAT_LABEL.items():
+            if str(label) == str(hot_src).strip():
+                src_id = str(sid)
+                break
+        #: ⚠️ **按 `(源, 标题)` 聚合,不许 `.limit(N)` 硬截**(2026-11-30 实测):
+        #: 14 天窗口有 29.5 万行快照(72h 窗口也有 7.6 万)。加 `.limit(50000)`
+        #: 截掉的是**最新**那批 —— 而这档要证明的恰恰是"预警后**后来**还在榜",
+        #: 截断会把证据静默删掉(那 84% 的整轮结果会无声变回 unknown),
+        #: 且**没有任何报错**(又一个"截断埋掉整类样本"的静默失败)。
+        #: 去重后 72h 只剩 9,626 行、14 天 46,506 行,查询 0.36s,不比截断慢。
+        #: ① `max(captured_at)` = 最近一次上榜时刻(判②"仍在榜满 lag");
+        #: ② `min(captured_at)` = 最早一次(记为命中时刻,与别的档同口径"最早证据")。
+        for source, title, last_ts, first_ts in session.execute(
+                select(HotSourceItem.source, HotSourceItem.title,
+                       func.max(HotSourceItem.captured_at),
+                       func.min(HotSourceItem.captured_at))
+                .where(HotSourceItem.user_id == user_id,
+                       *_window(HotSourceItem.captured_at, since, until))
+                .group_by(HotSourceItem.source, HotSourceItem.title)).all():
+            #: ⚠️ 热榜档用 `hit_hot`,**不是** `hit()` —— 2 字泛词走通用包含判
+            #: 会命中上百条新闻稿(「科学」实测 113 条),把每条预警都判成 miss。
+            #: 见 `_Probe.hit_hot` 头注。
+            if probe.hit_hot(str(title or "")) != "name":
+                continue
+            other_src = bool(src_id) and str(source or "") != src_id
+            if other_src or last_ts >= since + lag:
+                hits.append((first_ts, f"热榜 {str(source or '')[:16]} · {str(title or '')[:36]}"))
     return hits
 
 
@@ -440,11 +562,20 @@ def _baseline_authors(session: Session, user_id: int, probe: _Probe,
 
 def review_one(session: Session, user_id: int, section: str, key: str,
                title: str, alerted_at: datetime, reason: str,
-               after_hours: float, baseline_hours: float = 24) -> dict | None:
+               after_hours: float, baseline_hours: float = 24,
+               hot_lag_hours: float = 24, until: datetime | None = None
+               ) -> dict | None:
     """回验**一条**预警。未到期返回 `None`(不写行)。
 
     `baseline_hours` 只对 `promo_forecast` 有意义:预警前这么久的推手算"已入局",
     他们之后再推**不算**新证据(去同义反复,见模块头)。
+
+    `hot_lag_hours` 只对热榜提及档有意义(`_scan_mention` 的**反续榜**):
+    同源仍在榜要满这么久才算"真火",否则只算没掉榜。
+
+    `until` = **证据窗口的上界**(默认 `None` = 不设,看到"现在")。补判旧行时
+    必须传**当初回验那一刻**(`ForecastReview.reviewed_at`)—— 否则事后新到的
+    证据会把上周的 `unknown` 改成 `hit`,那正是"结果不可复现"。
     """
     end = alerted_at + timedelta(hours=float(after_hours))
     if datetime.now() < end:
@@ -477,7 +608,8 @@ def review_one(session: Session, user_id: int, section: str, key: str,
         try:
             #: ⚠️ 下界就是 `alerted_at` 本身 —— 预警**之前**的旧内容不算命中,
             #: 这是本模块最容易写错的一处(见头注)。
-            rows = fn(session, user_id, probe, alerted_at) if probe else []
+            #: ⚠️ `until` 是补判旧行时的**证据窗口上界**(见 `review_one` 头注)。
+            rows = fn(session, user_id, probe, alerted_at, until) if probe else []
         except Exception:  # noqa: BLE001 - 单档失败不影响其余档(宁可少算)
             session.rollback()
             logger.warning("回验取证失败 %s/%s", section, key[:60], exc_info=True)
@@ -497,8 +629,15 @@ def review_one(session: Session, user_id: int, section: str, key: str,
                 best = cand
 
     mentions: list[tuple[datetime, str]] = []
+    #: ★ 热榜档只对两条"趋势链"开(`promo_forecast` 的前提是同行已在推,
+    #: 它要的证据是"新推手",热榜提及对它无意义 ⇒ 传空 = 不开)。
+    #: `hot_breakout` 的 `reason` 带源名(可用于反续榜);`hot_forecast` 的不带,
+    #: 于是只剩「仍同榜 ≥`hot_lag_hours`」那一条判据 —— 退化的安全方向。
+    hot_src = _reason_tag(section, reason) if section in ("hot_breakout", "hot_forecast") else ""
     try:
-        mentions = _scan_mention(session, user_id, probe, alerted_at) if probe else []
+        mentions = _scan_mention(session, user_id, probe, alerted_at, until,
+                                 hot_src=hot_src,
+                                 hot_lag_hours=hot_lag_hours) if probe else []
     except Exception:  # noqa: BLE001 - 提及档失败只会让 miss 少判(宁可少算)
         session.rollback()
         logger.warning("回验提及档失败 %s/%s", section, key[:60], exc_info=True)
@@ -522,6 +661,12 @@ def review_one(session: Session, user_id: int, section: str, key: str,
     detail = " ".join(f"{k}={counts[k]}" for k in ("peer", "douyin", "pan"))
     if mentions:
         detail += f" mention={len(mentions)}"
+    #: ★ **行内自描述的新尺子标记**(2026-11-30)。`detail` 里没有 `hot=on` 的行
+    #: = 判它的时候热榜档还不存在 ⇒ 它的 `unknown` 是"我们没看过",不是结论。
+    #: 补判就靠这个标记识别旧行,**不靠墙上时钟** —— 用时间戳当判据会在
+    #: 测试里跨日、在部署当天跨小时,变成"今天补、明天不补"的幽灵行为。
+    if str(hot_src or "").strip():
+        detail += " hot=on"
     if section == "promo_forecast" and total_pos:
         detail += f" new={new_hands}"
     return {"section": section, "key": key[:255], "title": name[:255],
@@ -545,6 +690,8 @@ def review_pending(session: Session, user_id: int, settings, *,
     days = int(getattr(settings, "forecast_review_days", 14) or 14)
     #: `promo_forecast` 的"新推手"基线窗口必须与预警自己的早窗口一致(默认 24h)。
     baseline_h = float(getattr(settings, "promo_forecast_early_hours", 24) or 24)
+    #: 热榜提及档的**反续榜**门槛(同源仍在榜要满这么久才算"真火")。
+    hot_lag = float(getattr(settings, "forecast_review_hot_lag_hours", 24) or 24)
 
     done = set(session.execute(
         select(ForecastReview.section, ForecastReview.key)
@@ -567,7 +714,8 @@ def review_pending(session: Session, user_id: int, settings, *,
             continue
         try:
             row = review_one(session, user_id, section, key, "", alerted_at,
-                             reason or "", after, baseline_hours=baseline_h)
+                             reason or "", after, baseline_hours=baseline_h,
+                             hot_lag_hours=hot_lag)
         except Exception:  # noqa: BLE001 - 单条失败不挡其余
             session.rollback()
             logger.exception("回验失败 %s/%s", section, str(key)[:60])
@@ -583,6 +731,91 @@ def review_pending(session: Session, user_id: int, settings, *,
             session.commit()
     session.commit()
     return stats
+
+
+def redo_unknown_once(session: Session, user_id: int, settings) -> dict:
+    """**一次性补判**(2026-11-30,热榜档上线):把旧口径留下的 `unknown` 重算一遍。
+
+    ## 为什么必须是**独立函数**,而不是塞进 `review_pending`
+
+    `review_pending` 的硬纪律是「已写过的不重算」(结果要可复现)。把补判混进去,
+    就得给那条纪律开一个"但 unknown 例外"的口子 —— 而窗口**冻结**也治不好:
+    事后插入的台账行 / 重新被抓的热榜快照,`pushed_at`/`captured_at` 都可能
+    早于当初的 `reviewed_at`,一重算就凭空多出命中(实测踩到)。
+    ⇒ 做成**跑一次就没人再调**的一次性作业,**按行内标记识别老行**,跑完把
+    `detail` 写上 `hot=on`,下一轮自然不会再被选中。
+
+    ## 只升不降
+
+    只把 `unknown` 改成 `miss`/`hit`;**改判后仍是 `unknown` 的行原样不动**
+    (不刷 `reviewed_at`)。`miss`/`hit` 的行**一律不碰**。
+    """
+    from app.db.models import FeishuAlert, ForecastReview
+
+    after = float(getattr(settings, "forecast_review_after_hours", 72) or 72)
+    days = int(getattr(settings, "forecast_review_days", 14) or 14)
+    hot_lag = float(getattr(settings, "forecast_review_hot_lag_hours", 24) or 24)
+    baseline_h = float(getattr(settings, "promo_forecast_early_hours", 24) or 24)
+    now = datetime.now()
+
+    #: 老行 = `unknown` 且 `detail` 里**没有** `hot=on`(那时热榜档不存在)。
+    #: ⚠️ 用行内标记而不是时间戳:时间戳当判据会跨日/跨小时漂移。
+    olds = session.execute(
+        select(ForecastReview.section, ForecastReview.key, ForecastReview.detail)
+        .where(ForecastReview.user_id == user_id,
+               ForecastReview.outcome == "unknown",
+               ForecastReview.section.in_(("hot_breakout", "hot_forecast"))
+               )).all()
+    targets = [(r[0], r[1]) for r in olds if "hot=on" not in str(r[2] or "")]
+    if not targets:
+        return {"action": "skip", "reason": "没有旧口径的 unknown 行", "targets": 0}
+
+    alerts = {(sec, k): (reason, at) for sec, k, reason, at in session.execute(
+        select(FeishuAlert.section, FeishuAlert.title, FeishuAlert.reason,
+               FeishuAlert.alerted_at)
+        .where(FeishuAlert.user_id == user_id,
+               FeishuAlert.section.in_(("hot_breakout", "hot_forecast")),
+               FeishuAlert.alerted_at >= now - timedelta(days=days),
+               FeishuAlert.alerted_at <= now - timedelta(hours=after))).all()}
+    out = {"action": "ok", "targets": len(targets), "promoted": 0,
+           "miss": 0, "hit": 0, "still_unknown": 0, "missing_alert": 0, "failed": 0}
+    for sec, key in targets:
+        got = alerts.get((sec, key))
+        if got is None:
+            #: 预警已滚出回看窗口,原始 `reason`(反续榜要的源名)也拿不到了
+            out["missing_alert"] += 1
+            continue
+        reason, at = got
+        try:
+            row = review_one(session, user_id, sec, key, "", at, reason or "",
+                             after, baseline_hours=baseline_h, hot_lag_hours=hot_lag)
+        except Exception:  # noqa: BLE001 - 单条失败不挡其余
+            session.rollback()
+            logger.warning("补判失败 %s/%s", sec, str(key)[:60], exc_info=True)
+            out["failed"] += 1
+            continue
+        if row is None:
+            out["still_unknown"] += 1
+            continue
+        #: ⚠️ **不论升没升级都要写回**:写回的是"新尺子看过"的证据。
+        #: 只写升级的话,那批查无实据的行每轮都会被重新扫一遍(白跑),
+        #: 而且**永远不会**被打上新尺子的标记。
+        vals = {"detail": row["detail"], "reviewed_at": now}
+        if row["outcome"] != "unknown":
+            vals.update(outcome=row["outcome"], evidence=row["evidence"],
+                        evidence_ref=row["evidence_ref"], lag_hours=row["lag_hours"])
+            out["promoted"] += 1
+            out[row["outcome"]] = out.get(row["outcome"], 0) + 1
+        else:
+            out["still_unknown"] += 1
+        session.execute(
+            update(ForecastReview)
+            .where(ForecastReview.user_id == user_id,
+                   ForecastReview.section == sec,
+                   ForecastReview.key == key[:255])
+            .values(**vals))
+    session.commit()
+    return out
 
 
 #: `hot_breakout` 的 reason 形如 `起势档/0人/IT之家#15` —— 源名在**最后一段**。
@@ -705,6 +938,18 @@ def forecast_review_tick(settings=None, *, send: bool = True) -> int:
     sent = 0
     try:
         for (uid,) in session.execute(select(User.id).where(User.enabled.is_(True))).all():
+            #: ★ 一次性补判(2026-11-30):热榜档上线前判成 unknown 的老行重算。
+            #: 跑完会写 `hot=on` 标记 ⇒ 下一轮自然无目标(幂等)。失败不挡常规回验。
+            redo_note = ""
+            try:
+                rd = redo_unknown_once(session, uid, settings)
+                if rd.get("targets"):
+                    redo_note = (f" 补判{rd['targets']}(升{rd['promoted']}"
+                                 f": 中{rd.get('hit', 0)} 未中{rd.get('miss', 0)}"
+                                 f" 仍无{rd['still_unknown']})")
+            except Exception:  # noqa: BLE001 - 补判失败不许挡常规回验
+                session.rollback()
+                logger.warning("一次性补判失败 user=%s(不影响常规回验)", uid, exc_info=True)
             try:
                 st = review_pending(session, uid, settings)
             except Exception:  # noqa: BLE001 - 单用户失败不挡其余
@@ -713,7 +958,7 @@ def forecast_review_tick(settings=None, *, send: bool = True) -> int:
                 continue
             detail = (f"到期{st['due']} 回验{st['done']} "
                       f"命中{st['hit']} 未中{st['miss']} 无数据{st['unknown']} "
-                      f"跳过{st['skipped']}")
+                      f"跳过{st['skipped']}{redo_note}")
             try:
                 _record_run(session, uid, "forecast_review", "success", detail)
                 session.commit()

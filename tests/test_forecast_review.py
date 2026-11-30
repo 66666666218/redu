@@ -29,7 +29,8 @@ from sqlalchemy.orm import sessionmaker  # noqa: E402
 from app.db import models  # noqa: F401  —— 必须先导入,`Base.metadata` 才会登记全部表
 from app.db.database import Base  # noqa: E402
 from app.db.models import (DiscoveredPanLink, DouyinLead, FeishuAlert,  # noqa: E402
-                           ForecastReview, PushLedger, User, WechatArticle)
+                           ForecastReview, HotSourceItem, PushLedger, User,
+                           WechatArticle)
 from app.services import forecast_review as fr  # noqa: E402
 
 
@@ -357,6 +358,72 @@ def test_review_pending_skips_already_done(session):
     assert row.outcome == "unknown", "已落库的结论不许被后来的证据改写"
 
 
+def test_redo_unknown_once_only_promotes_old_marker_rows(session):
+    """★ 一次性补判(2026-11-30):**只升不降**,只认没有 `hot=on` 的老行。
+
+    本机实测:60 条已回验里 44 条 `unknown`、`miss` 至今 **0 行** ——
+    热榜档上线后重算,15 条能升成 `miss`、1 条升成 `hit`(roblox 有抖音口令)。
+    """
+    #: ① 老行(没有 hot=on)、② 新行(带 hot=on)、③ 已经是 miss 的行
+    session.add_all([
+        ForecastReview(user_id=1, section="hot_breakout", key="breakout:起势:逐玉",
+                       title="逐玉", alerted_at=datetime.now() - timedelta(hours=100),
+                       reason="起势档/0人/爱奇艺#1", outcome="unknown",
+                       detail="peer=0 douyin=0 pan=0",
+                       reviewed_at=datetime.now() - timedelta(hours=28)),
+        ForecastReview(user_id=1, section="hot_breakout", key="breakout:起势:别的",
+                       title="别的", alerted_at=datetime.now() - timedelta(hours=100),
+                       reason="起势档/0人/爱奇艺#1", outcome="unknown",
+                       detail="peer=0 douyin=0 pan=0 hot=on",
+                       reviewed_at=datetime.now() - timedelta(hours=28)),
+        ForecastReview(user_id=1, section="hot_breakout", key="breakout:起势:已判的",
+                       title="已判的", alerted_at=datetime.now() - timedelta(hours=100),
+                       reason="起势档/0人/爱奇艺#1", outcome="miss",
+                       detail="peer=0 douyin=0 pan=0 mention=2",
+                       reviewed_at=datetime.now() - timedelta(hours=28)),
+    ])
+    #: 三条对应预警 —— 补判要拿原始 `reason`(反续榜的源名在它里面)
+    for k in ("breakout:起势:逐玉", "breakout:起势:别的", "breakout:起势:已判的"):
+        _alert(session, "hot_breakout", k, hours_ago=100, reason="起势档/0人/爱奇艺#1")
+    #: 逐玉 40h 后仍在榜(判②满足 ⇒ 升成 miss);另两条无热榜行
+    session.add(HotSourceItem(user_id=1, source="iqiyi", rank=1, title="逐玉",
+                              captured_at=datetime.now() - timedelta(hours=40)))
+    session.commit()
+
+    out = fr.redo_unknown_once(session, 1, _S)
+    assert out["targets"] == 1, "带 hot=on 的新行与已判 miss 的行都不许碰"
+    assert out["promoted"] == 1 and out["miss"] == 1
+    rows = {r.key: r for r in session.query(ForecastReview).all()}
+    assert rows["breakout:起势:逐玉"].outcome == "miss"
+    assert "hot=on" in rows["breakout:起势:逐玉"].detail
+    assert rows["breakout:起势:别的"].outcome == "unknown", "新尺子的 unknown 是结论,不再补"
+    assert rows["breakout:起势:已判的"].outcome == "miss", "已有结论一律不碰"
+
+
+def test_redo_unknown_once_is_idempotent(session):
+    """跑两次不能把同一批行反复改 —— 补判完带上 `hot=on`,第二次自然无目标。"""
+    session.add(ForecastReview(user_id=1, section="hot_breakout",
+                               key="breakout:起势:没数据", title="没数据",
+                               alerted_at=datetime.now() - timedelta(hours=100),
+                               reason="起势档/0人/爱奇艺#1", outcome="unknown",
+                               detail="peer=0 douyin=0 pan=0",
+                               reviewed_at=datetime.now() - timedelta(hours=28)))
+    _alert(session, "hot_breakout", "breakout:起势:没数据", hours_ago=100,
+           reason="起势档/0人/爱奇艺#1")
+    session.commit()
+
+    first = fr.redo_unknown_once(session, 1, _S)
+    assert first["targets"] == 1 and first["still_unknown"] == 1, "没新证据就不改结论"
+    row = session.query(ForecastReview).one()
+    assert row.outcome == "unknown", "结论不变"
+    #: ⚠️ 但**标记要写上** —— 否则这批行每轮都会被重新扫一遍(白跑),而且
+    #: 永远证明不了"新尺子已经看过它们"。
+    assert "hot=on" in row.detail
+
+    again = fr.redo_unknown_once(session, 1, _S)
+    assert again["targets"] == 0, "标记已写 ⇒ 第二轮自然无目标(幂等)"
+
+
 def test_review_pending_ignores_other_sections(session):
     """`douyin_peer` 之类**不是预判链**,不参与回验。"""
     _alert(session, "douyin_peer", "forecast:某个东西", hours_ago=100)
@@ -443,6 +510,173 @@ def test_report_separates_evidence_tiers(session):
 def test_report_says_so_when_nothing_due(session):
     text = fr.build_report(session, 1, _S, days=14)
     assert "没有到期可回验" in text
+
+
+def test_hot_board_mention_turns_unknown_into_miss(session):
+    """★ 2026-11-30:预警名**后来还在热榜上** ⇒ 我们看见了、但没变成网盘资源 = `miss`。
+
+    以前 `_scan_mention` 只扫台账/公众号/抖音三张表,于是「预警后热榜上还有
+    `《三体》第二季预告`」这种最直接的"看见了但没兑现"被读成 `unknown`
+    (「库内连同名内容都没有」)。本机实测:44 条 `unknown` 里 **25 条**在预警后
+    仍出现在 `hot_source_items` 里。
+    """
+    _alert(session, "hot_breakout", "breakout:预告:三体", hours_ago=100,
+           reason="预告档/0人/知乎#20")
+    #: 预警后 40h 仍在榜(> `hot_lag_hours=24`)⇒ 真火,不是一闪而过
+    session.add(HotSourceItem(
+        user_id=1, source="zhihu", rank=20, title="网飞版《三体》第二季预告曝光",
+        captured_at=datetime.now() - timedelta(hours=60)))
+    session.commit()
+
+    row = fr.review_one(session, 1, "hot_breakout", "breakout:预告:三体", "",
+                        datetime.now() - timedelta(hours=100), "预告档/0人/知乎#20", 72)
+    assert row["outcome"] == "miss", "热榜上还有它 = 看见了但没兑现"
+    assert row["evidence"] == ""
+    #: `hot=on` 是**行内新尺子标记**(供一次性补判识别"旧行")
+    assert row["detail"] == "peer=0 douyin=0 pan=0 mention=1 hot=on"
+
+
+def test_hot_board_same_source_continuation_is_not_mention(session):
+    """★ **反续榜**:预警本身就说"知乎#20",下一轮快照还挂在知乎同一名 = 没掉榜而已。
+
+    若不加这条判据,热榜档会把**每一条**预警都判成 miss(因为它发出时就必然在榜),
+    `unknown` 会变成 0 —— 那是"尺子只会记错",比 unknown 更糟。
+    """
+    _alert(session, "hot_breakout", "breakout:预告:三体", hours_ago=100,
+           reason="预告档/0人/知乎#20")
+    #: 同源、且都落在预警后 24h 以内(20/15/10 小时前)—— 只是**没掉榜**,
+    #: 两条判据都不满足 ⇒ 不算提及。⚠️ 别拿"离现在很近"当"离预警很近":
+    #: 预警在 100h 前,`now-6h` 已经是预警后 94h,**满足** `hot_lag_hours=24`。
+    for h in (80, 85, 90):
+        session.add(HotSourceItem(
+            user_id=1, source="zhihu", rank=20, title="网飞版《三体》第二季预告曝光",
+            captured_at=datetime.now() - timedelta(hours=h)))
+    session.commit()
+
+    row = fr.review_one(session, 1, "hot_breakout", "breakout:预告:三体", "",
+                        datetime.now() - timedelta(hours=100), "预告档/0人/知乎#20", 72)
+    assert row["outcome"] == "unknown", "同源没掉榜 ≠ 出现了新消息"
+    #: `hot=on` 是**行内新尺子标记**(热榜档开着的行都带,供一次性补判识别老行)
+    assert row["detail"] == "peer=0 douyin=0 pan=0 hot=on"
+
+
+def test_hot_board_cross_source_counts_as_mention(session):
+    """**换了源** = 真的传开了(不是没掉榜)⇒ 即便没满 24h 也算提及。"""
+    _alert(session, "hot_breakout", "breakout:预告:三体", hours_ago=100,
+           reason="预告档/0人/知乎#20")
+    #: 预警后 10h —— **没满** `hot_lag_hours=24`,但换了源 ⇒ 靠「异源」这条进
+    session.add(HotSourceItem(
+        user_id=1, source="bilibili-hotsearch", rank=9, title="《三体》第二季定档",
+        captured_at=datetime.now() - timedelta(hours=90)))
+    session.commit()
+
+    row = fr.review_one(session, 1, "hot_breakout", "breakout:预告:三体", "",
+                        datetime.now() - timedelta(hours=100), "预告档/0人/知乎#20", 72)
+    assert row["outcome"] == "miss"
+
+
+def test_hot_board_same_source_after_lag_counts_as_mention(session):
+    """同源但**满 24h 还在榜** ⇒ 真火(不是一闪而过),也算提及。
+
+    ⚠️ 比对方式是**源 id vs 中文名**:`reason` 里是 `IT之家`,`hot_source_items.source`
+    是 `ithome` —— 不归一就恒不相等,"续榜"会被全当成"异源出现",这一档静默失效。
+    """
+    _alert(session, "hot_breakout", "breakout:预告:巫师4", hours_ago=100,
+           reason="预告档/0人/IT之家#7")
+    #: 预警后 50h 仍挂在**同一个源**(ithome)—— 只靠②「满 24h」这条进
+    session.add(HotSourceItem(
+        user_id=1, source="ithome", rank=12, title="《巫师4》新预告公布",
+        captured_at=datetime.now() - timedelta(hours=50)))
+    session.commit()
+
+    row = fr.review_one(session, 1, "hot_breakout", "breakout:预告:巫师4", "",
+                        datetime.now() - timedelta(hours=100), "预告档/0人/IT之家#7", 72)
+    assert row["outcome"] == "miss", "中文名必须映射回源 id,否则这条永远判不出来"
+
+
+def test_hot_board_mention_off_for_promo_forecast(session):
+    """`promo_forecast` **不开**热榜档 —— 它要的证据是"新推手",热榜提及对它无意义。"""
+    _alert(session, "promo_forecast", "forecast:pan.xunlei.com/s/X|麦穗与羊",
+           hours_ago=100, reason="11 人/24h")
+    #: 异源、且在预警后 50h(换成 `hot_breakout` 这条早就是 miss 了)
+    session.add(HotSourceItem(
+        user_id=1, source="bilibili-hotsearch", rank=3, title="《麦穗与羊》爆了",
+        captured_at=datetime.now() - timedelta(hours=50)))
+    session.commit()
+
+    row = fr.review_one(session, 1, "promo_forecast",
+                        "forecast:pan.xunlei.com/s/X|麦穗与羊", "",
+                        datetime.now() - timedelta(hours=100), "11 人/24h", 72)
+    assert row["outcome"] == "unknown", "promo 的 miss 判据只有『同链/同批人重复出现』"
+    assert row["detail"] == "peer=0 douyin=0 pan=0"
+
+
+def test_hot_board_two_char_name_must_match_exactly(session):
+    """★ 2 字泛词在热榜上会撞名 —— `科学` 实测命中 **113 条**新闻稿。
+
+    中文没有词边界(`卡内基梅隆免费公开计算机科学课程` 里就含 `科学`),
+    通用包含判在这里等于"匹配一切",于是**每条预警**都会判 miss ——
+    `miss` 从"一条证据"退化成"默认值",比 unknown 更糟。
+    """
+    _alert(session, "hot_breakout", "breakout:起势:科学", hours_ago=100,
+           reason="起势档/0人/IT之家#4")
+    session.add(HotSourceItem(
+        user_id=1, source="solidot", rank=4, title="卡内基梅隆免费公开计算机科学课程",
+        captured_at=datetime.now() - timedelta(hours=40)))
+    session.commit()
+
+    row = fr.review_one(session, 1, "hot_breakout", "breakout:起势:科学", "",
+                        datetime.now() - timedelta(hours=100), "起势档/0人/IT之家#4", 72)
+    assert row["outcome"] == "unknown", "2 字名字不许走包含判,否则会撞到长新闻稿"
+    assert row["detail"] == "peer=0 douyin=0 pan=0 hot=on"
+
+
+def test_hot_board_three_char_name_allows_contains(session):
+    """≥3 字才允许包含 —— 「大主宰」⊂「大主宰年番」是热榜里的常态写法。"""
+    _alert(session, "hot_breakout", "breakout:预告:大主宰", hours_ago=100,
+           reason="预告档/0人/爱奇艺#1")
+    session.add(HotSourceItem(
+        user_id=1, source="iqiyi", rank=1, title="大主宰年番",
+        captured_at=datetime.now() - timedelta(hours=40)))
+    session.commit()
+
+    row = fr.review_one(session, 1, "hot_breakout", "breakout:预告:大主宰", "",
+                        datetime.now() - timedelta(hours=100), "预告档/0人/爱奇艺#1", 72)
+    assert row["outcome"] == "miss"
+
+
+def test_hot_board_digit_continuation_is_a_different_work(session):
+    """★ 数字续写:预警 `赛博朋克2` 不许命中 `《赛博朋克 2077》` —— 那是**另一个作品**。
+
+    实测踩过:包含判让 `赛博朋克2` ⊂ `赛博朋克 2077`(去掉空格后),
+    《2077》的新闻稿把一条本该判 miss 的预警记成了「还在榜」。
+    """
+    _alert(session, "hot_breakout", "breakout:起势:赛博朋克2", hours_ago=100,
+           reason="起势档/0人/IT之家#7")
+    session.add(HotSourceItem(
+        user_id=1, source="ithome", rank=7,
+        title="CDPR 高管：《女神异闻录 5》对《赛博朋克 2077》影响深远",
+        captured_at=datetime.now() - timedelta(hours=40)))
+    session.commit()
+
+    row = fr.review_one(session, 1, "hot_breakout", "breakout:起势:赛博朋克2", "",
+                        datetime.now() - timedelta(hours=100), "起势档/0人/IT之家#7", 72)
+    assert row["outcome"] == "unknown", "2077 ≠ 2,不许因为共享前缀就算同名"
+
+
+def test_hot_board_digit_continuation_still_matches_exact(session):
+    """但 `《赛博朋克 2》` 本身要能命中 —— 判据是"紧邻字符",不是"带数字就否"。"""
+    _alert(session, "hot_breakout", "breakout:起势:赛博朋克2", hours_ago=100,
+           reason="起势档/0人/IT之家#7")
+    session.add(HotSourceItem(
+        user_id=1, source="ithome", rank=7,
+        title="CDPR 扩大《赛博朋克 2》开发团队规模，计划 2027 年底扩充至 320 人",
+        captured_at=datetime.now() - timedelta(hours=40)))
+    session.commit()
+
+    row = fr.review_one(session, 1, "hot_breakout", "breakout:起势:赛博朋克2", "",
+                        datetime.now() - timedelta(hours=100), "起势档/0人/IT之家#7", 72)
+    assert row["outcome"] == "miss"
 
 
 def test_reason_tag_per_section():

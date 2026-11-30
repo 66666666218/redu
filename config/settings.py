@@ -573,6 +573,11 @@ class Settings(BaseSettings):
     #: 每批 commit 的条数。回验一条要扫四张表,**别一次抱锁几百条**
     #: (本仓在 `resource_presence` 上抱写锁 181 秒打挂过别人的作业)。
     forecast_review_batch: int = 50
+    #: 热榜提及档的**反续榜**门槛(2026-11-30)。`hot_breakout` 的预警本身
+    #: 就是「某源榜上第 N 名」,同源下一轮快照还挂着同一条 ≠ 有新消息;
+    #: 要「异源出现」或「同源仍在榜满这么久」才算真提及(详见
+    #: `forecast_review._scan_mention` 头注)。设 0 = 只认异源。
+    forecast_review_hot_lag_hours: int = 24
     #: ⚠️ **09:15** —— 在 `board_digest`(09:03 周结)/`remote_sync`(09:09)之后、
     #: `douyin_peer`(09:20)之前;不落 `:00/:30` 网格(`test_job_stagger` 是硬守卫)。
     forecast_review_cron: str = "15 9 * * *"
