@@ -8,15 +8,16 @@
 ## 标签从哪来
 
 · `douyin_peer`(抖音线索):`ai_filter_decisions.item_key = douyin_leads.aweme_id`,
-  join 出 `our_url != ''` = **搬成**。⚠️ 转存在推送**之前**做,所以**被 AI 挡掉的线索
+  join 出 `share_count`。⚠️ 转存在推送**之前**做,所以**被 AI 挡掉的线索
   也有结果标签** —— 这正是能校准的前提。
+· **标签是「热度」(`share_count >= hot_share`),不是「搬成」** —— 原因见 `heat_pairs`。
 · 其它板块暂时没有全量结果标签(只有"推没推"),**不参与校准**(别拿没标签的样本瞎调)。
 
 ## 选阈值的规则(写死,便于回测)
 
 对 0~10 每个阈值:保留 = 分数 ≥ 阈值。
 · 先砍掉**保留比例 < `min_keep_ratio`(默认 20%)** 的阈值 —— 不能为了好看把内容筛没;
-· 在剩下的里选**保留部分的搬成率最高**的;同率取**更低阈值**(多留内容)。
+· 在剩下的里选**保留部分的热率最高**的;同率取**更低阈值**(多留内容)。
 · 平滑:一次最多动 1 分,避免一两批样本把线甩飞。
 · **样本 < `min_samples`(默认 40)不调**,只记「样本不足」。
 """
@@ -303,7 +304,7 @@ def calibrate_all(settings=None, session=None) -> int:
                         changed += 1 if res.get("old") != res.get("new") else 0
                         notes.append(
                             f"{sec}:{res['old']}→{res['new']}"
-                            f"(搬成{res['rate']:.0%} 留{res['keep_ratio']:.0%} n={res['n']})")
+                            f"(热率{res['rate']:.0%} 留{res['keep_ratio']:.0%} n={res['n']})")
                     else:
                         notes.append(f"{sec}:跳过({res.get('reason')})")
                 except Exception as exc:  # noqa: BLE001 - 单板块失败不影响其余

@@ -2,8 +2,10 @@
 """AI 分数线自动校准单测(2026-10-29)。
 
 用户口径:「可以根据之前的数据来进行策略决策」「开始进行下一步」。
-闭环 = **AI 分数 ↔ 真实搬成**;规则写死、可回测:保留比例 ≥20%,
-在可行阈值里取**保留部分搬成率最高**的,一次最多动 1 分,样本不足不调。
+闭环 = **AI 分数 ↔ 真实结果**;规则写死、可回测:保留比例 ≥20%,
+在可行阈值里取**保留部分命中率最高**的,一次最多动 1 分,样本不足不调。
+⚠️ 生效标签是**热度**(转发 ≥ `ai_calibration_hot_share`),不是「搬成」;`choose_threshold`
+是纯函数,测试里那个 0/1 标志按调用方语义读。
 """
 import os
 
@@ -57,12 +59,12 @@ def _seed(session, pairs: list[tuple[int, int]]) -> None:
 
 
 def test_choose_threshold_prefers_highest_yield_within_volume() -> None:
-    #: 9 分档 90% 搬成;7 分档只 40%;3 分档 10% ⇒ 8 分线与 9 分线效果相同,按规则取**更低**的 8。
+    #: 9 分档 90% 命中;7 分档只 40%;3 分档 10% ⇒ 8 分线与 9 分线效果相同,按规则取**更低**的 8。
     pairs = ((9, 1),) * 18 + ((9, 0),) * 2 + ((7, 1),) * 4 + ((7, 0),) * 16 \
         + ((3, 1),) * 1 + ((3, 0),) * 9
     got = ac.choose_threshold(list(pairs), min_samples=40, min_keep_ratio=0.2)
     assert got["action"] == "ok"
-    assert got["threshold"] == 8                 # 9 分那档搬成 90%;同率取更低阈值
+    assert got["threshold"] == 8                 # 9 分那档命中 90%;同率取更低阈值
     assert got["rate"] == pytest.approx(0.9)
 
 
