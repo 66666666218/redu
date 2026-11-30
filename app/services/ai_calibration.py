@@ -101,6 +101,83 @@ def choose_threshold(pairs: list[tuple[int, int]], *, min_keep_ratio: float = 0.
             "keep_ratio": round(ratio, 4), "kept": kept, "n": n}
 
 
+#: `outcome` 的上线时刻(2026-11-30)。**报表/校准要能把旧行单独标出来** ——
+#: 之前那 1,887 条判定的 `outcome` 恒空,是**从没回验过**,不是"都没结果"。
+OUTCOME_RULE_SINCE = datetime(2026, 11, 30)
+
+#: 回验宽限:判定后满这么久才去回查 —— 转发量/上榜要时间积累,刚判完就判"没结果"
+#: 会把所有新判定都记成负样本。
+OUTCOME_GRACE_HOURS = 24
+
+
+def backfill_outcomes(session, user_id: int, *, days: int = 21,
+                      grace_hours: int = OUTCOME_GRACE_HOURS,
+                      hot_min: int = 100) -> dict:
+    """把 `ai_filter_decisions.outcome` 用**真实结果**回填(2026-11-30)。
+
+    ## 它补的是哪个盲区
+
+    `outcome`/`outcome_at` 两列 2026-10-29 就建好了 —— **全库 1,887 条、0 行写入**
+    (实测)。`heat_pairs` 直接用 `DouyinLead.share_count` 做标签,所以校准本身能跑;
+    但那**只是代理**:"转发 100+"是抓取那一刻的快照,而 outcome 记的是"这条后来
+    到底有没有结果",两列摆在一起才能回答"我们筛掉的里面有没有漏的好货"
+    (即 AI 的**假阴率**)。
+
+    ## 判据(与 `heat_pairs` **同一把尺子**,别另立一套)
+
+    · `moved`   —— 这条线索**搬成了**(`DouyinLead.our_url != ''`);
+    · `hot`     —— 转发数 ≥ `hot_min`(校准用的价值口径);
+    · `missed`  —— **被 AI 挡掉**(`keep=False`)但后来 `hot` ⇒ **假阴**,
+                   这是唯一能直接指出"分数线设太高"的样本;
+    · `quiet`   —— 没搬成也不热(正常负样本)。
+
+    ⚠️ 只回验**过了宽限期**(`grace_hours`)的判定;`outcome_at` 记回查时刻。
+    ⚠️ 已经写过 `outcome` 的行**不再重写**(结果要可复现,与 `forecast_review` 同一纪律)。
+    ⚠️ 只认 `douyin_peer`(唯一有结果标签的板块;其余板块 `item_key` 是标题哈希,
+       没有可 join 的结果表 —— 硬回验会把"没标签"写成"没结果")。
+    """
+    from app.db.models import AiFilterDecision, DouyinLead
+
+    cutoff = datetime.now() - timedelta(days=max(1, int(days)))
+    wait_until = datetime.now() - timedelta(hours=max(0, int(grace_hours)))
+    rows = session.scalars(select(AiFilterDecision).where(
+        AiFilterDecision.user_id == user_id,
+        AiFilterDecision.section == "douyin_peer",
+        AiFilterDecision.decided_at >= cutoff,
+        AiFilterDecision.decided_at <= wait_until,
+        AiFilterDecision.outcome == "")).all()
+    if not rows:
+        return {"action": "ok", "checked": 0, "moved": 0, "hot": 0,
+                "missed": 0, "quiet": 0}
+    keys = [r.item_key for r in rows]
+    leads = {str(x.aweme_id): x for x in session.scalars(select(DouyinLead).where(
+        DouyinLead.user_id == user_id,
+        DouyinLead.aweme_id.in_(keys))).all()}
+    now = datetime.now()
+    tally = {"moved": 0, "hot": 0, "missed": 0, "quiet": 0}
+    for row in rows:
+        ld = leads.get(str(row.item_key))
+        if ld is None:
+            #: 判定过、但线索表里已经没有这条(被"只入库可直取"那批闸丢掉)——
+            #: 不知道结果就**不写**,留给下一轮(表会随同步补齐)。
+            continue
+        moved = bool(str(ld.our_url or "").strip())
+        hot = int(ld.share_count or 0) >= int(hot_min)
+        if moved:
+            label = "moved"
+        elif hot and not bool(row.keep):
+            label = "missed"          #: ★ 假阴:被挡掉、但其实很热 —— 分数线可能太高
+        elif hot:
+            label = "hot"             #: 高分放行且热:正常正样本(与 heat_pairs 同口径)
+        else:
+            label = "quiet"
+        row.outcome, row.outcome_at = label, now
+        tally[label] += 1
+    session.flush()
+    return {"action": "ok", "checked": tally["moved"] + tally["hot"]
+            + tally["missed"] + tally["quiet"], **tally}
+
+
 def calibrate(session, user_id: int, section: str, settings, *, days: int = 21,
               min_samples: int = 40, min_keep_ratio: float = 0.2,
               max_step: int = 1) -> dict:
@@ -200,6 +277,22 @@ def calibrate_all(settings=None, session=None) -> int:
     try:
         for (uid,) in session.execute(select(User.id).where(User.enabled.is_(True))).all():
             notes: list[str] = []
+            #: ★ 2026-11-30:先把 `outcome` 回填上 —— 两列建了 31 天、**全库 0 行**。
+            #: 它不参与调权(`heat_pairs` 才是标签),但**假阴数**(`missed`)是"分数线是否
+            #: 设太高"的唯一直接证据。失败不挡校准(旁路纪律)。
+            try:
+                ob = backfill_outcomes(
+                    session, uid,
+                    days=int(getattr(settings, "ai_calibration_days", 21) or 21),
+                    hot_min=int(getattr(settings, "ai_calibration_hot_share", 100) or 100))
+                if ob.get("checked"):
+                    notes.append(
+                        f"outcome回填{ob['checked']}(搬成{ob['moved']} 热{ob['hot']} "
+                        f"假阴{ob['missed']} 静默{ob['quiet']})")
+            except Exception:  # noqa: BLE001 - 回填失败不许挡校准
+                session.rollback()
+                logger.warning("outcome 回填失败 user=%s(不影响校准)", uid, exc_info=True)
+                notes.append("outcome回填失败")
             for sec in ("douyin_peer",):
                 try:
                     res = calibrate(
