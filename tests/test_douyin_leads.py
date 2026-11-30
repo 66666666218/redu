@@ -1965,6 +1965,66 @@ class TestLibraryLink:
         assert not match_key(first).startswith("单机游戏合集武侠大全")   # …但并不以它开头
         assert dl._library_link(session, 1, title) is None            # ⇒ 不许配上
 
+    # -------------------------------- 已判死的我方链不许再配出去(2026-11-30)
+
+    def test_已判死的我方链不许再配出去(self, session) -> None:
+        """★★ 2026-11-30 16:14 那张卡:**16 行里 14 行**的数据链是同一条死链。
+
+        那条 `pan.xunlei.com/s/VP2uvmsS…` 在 `xunlei_resources` 里 `status='dead'`
+        (一手探活 `share_status=EXPIRED`),可它经 `discovered_pan_links.our_url` 被
+        `_library_link` 当成"库里有这条资源"配了出去。**名字对 ≠ 链活着** ——
+        `title_claims` 只答名字,不答存活 ⇒ 必须在配链这最后一刻过一遍死链快照。
+        """
+        from app.services import pan_link_health as plh
+        from app.services.resource_library import reset_dead_cache
+
+        _mk_lib(session, "《伪装直男》无雾版高清资源")
+        url = "https://pan.quark.cn/s/OUR"
+        reset_dead_cache()
+        assert dl._library_link(session, 1, "《伪装直男》24集全") is not None, \
+            "对照组失效:链没被判死之前它是配得上的(否则这条用例证明不了闸)"
+
+        plh.mark_dead(session, 1, url, "41031 分享者用户封禁", commit=True)
+        reset_dead_cache()
+        assert dl._library_link(session, 1, "《伪装直男》24集全") is None, \
+            "已判死的我方链又配给了客户(客户点开是 41031)"
+
+        #: 自愈:探活回来 ⇒ 同一个调用立刻又能配上(别留下"死过一次就永久没了")
+        assert plh.mark_alive(session, 1, url, commit=True)
+        reset_dead_cache()
+        assert dl._library_link(session, 1, "《伪装直男》24集全") is not None
+
+    def test_库自己漏了死链时配链这层仍然挡住(self, session, monkeypatch) -> None:
+        """**两道闸各自承重**:`search_resources` 内部已经 `_alive_link` 剔过一遍,
+
+        但配链这层**不能只靠它** —— 任何一条绕过库过滤的命中(将来多加一档来源、
+        或有人直接喂 `my_link`)都会在这里漏出去。所以用替身**假装库漏了死链**,
+        证明 `_library_link` 自己的 `_ok(link)` 闸是独立的、不是靠别人。
+        """
+        from app.services import pan_link_health as plh
+        from app.services import resource_library as rl
+
+        dead_url = "https://pan.xunlei.com/s/VPdeadfolder01"
+        live_url = "https://pan.xunlei.com/s/VPaliveitem02"
+
+        def _fake_search(*a, **k):
+            return [{"pan_url": dead_url, "my_link": _fake_search.link,
+                      "pan_type": "迅雷", "source": "公众号", "accounts": 1,
+                      "titles": ["《伪装直男》无雾版高清资源"],
+                      "first_seen": "", "last_seen": ""}]
+
+        _fake_search.link = dead_url
+        monkeypatch.setattr(rl, "search_resources", _fake_search)
+        plh.mark_dead(session, 1, dead_url, "share_status=EXPIRED", commit=True)
+        rl.reset_dead_cache()
+        assert dl._library_link(session, 1, "《伪装直男》24集") is None, \
+            "库漏了一条死链,配链这层也没挡住(2026-11-30 的事故形状)"
+
+        #: 对照:换成活链,同一条路径必须配得上(证明上面红的是"死"而不是替身坏了)
+        _fake_search.link = live_url
+        r = dl._library_link(session, 1, "《伪装直男》24集")
+        assert r and r["link"] == live_url
+
 
 # ------------------------------------- 「有一个解开的就用哪个解开的链接」(用户口径 2026-10-14)
 

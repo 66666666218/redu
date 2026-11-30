@@ -111,6 +111,56 @@ def test_library_link_prefers_wechat_then_discovered(session) -> None:
     assert rp._library_link(session, 1, "库里完全没有的词") == {}
 
 
+def test_library_link_死掉的我方链清空但保留原链(session) -> None:
+    """★ 2026-11-30:死的是**我方那条**,作者的 `pan_url` 仍可能活着。
+
+    所以只清 `my_link`、**不整条丢掉** —— 丢了连对标都看不到了,而留着 `pan_url`
+    至少还能把这条资源列出来("有资源、但我们这份打不开")。
+    """
+    from app.services import pan_link_health as plh
+    from app.services.resource_library import reset_dead_cache
+
+    _mk_library(session, "某资源", "号甲", "https://pan.quark.cn/s/W",
+                my="https://pan.xunlei.com/s/VPdeadone")
+    reset_dead_cache()
+    r = rp._library_link(session, 1, "某资源")
+    assert r["my_link"], "对照组失效:没判死之前它是配得上的"
+
+    plh.mark_dead(session, 1, "https://pan.xunlei.com/s/VPdeadone",
+                  "share_status=EXPIRED", commit=True)
+    reset_dead_cache()
+    r = rp._library_link(session, 1, "某资源")
+    assert r, "资源条目不许整条丢(否则连对标都看不到)"
+    assert r["pan_url"] == "https://pan.quark.cn/s/W", "作者原链要保留"
+    assert r["my_link"] == "", "已判死的我方链不许外给"
+
+
+def test_library_link_库漏了死链时这一层仍然挡住(session, monkeypatch) -> None:
+    """**配链这层的闸是独立承重的**,不能只靠 `search_resources` 内部那遍过滤。
+
+    替身**假装库漏了一条已判死的链**:若 `resource_presence._library_link` 自己不判,
+    它就会把死链配出去(`my_link` 非空)⇒ 2026-11-30 事故的同一条路径。
+    对照:换成活链,同一条路径必须配得上(证明红的是"死"而不是替身坏了)。
+    """
+    from app.services import pan_link_health as plh
+    from app.services import resource_library as rl
+
+    dead_url = "https://pan.xunlei.com/s/VPdeadfolder01?pwd=yji8"
+    live_url = "https://pan.xunlei.com/s/VPaliveitem02?pwd=abcd"
+    hit = {"pan_url": "https://pan.quark.cn/s/SRC", "my_link": dead_url,
+           "pan_type": "迅雷", "source": "公众号", "titles": ["某资源高清合集"]}
+    monkeypatch.setattr(rl, "search_resources", lambda *a, **k: [dict(hit)])
+
+    plh.mark_dead(session, 1, dead_url, "share_status=EXPIRED", commit=True)
+    rl.reset_dead_cache()
+    assert rp._library_link(session, 1, "某资源")["my_link"] == "", \
+        "库漏了一条死链,配链这层也没挡住"
+
+    hit["my_link"] = live_url
+    monkeypatch.setattr(rl, "search_resources", lambda *a, **k: [dict(hit)])
+    assert rp._library_link(session, 1, "某资源")["my_link"] == live_url
+
+
 def test_push_items_cards_per_platform(monkeypatch) -> None:
     """**每个平台推自己的群**;卡片**两处可点**:「资源」→我方链、「对标作品」→原帖。
 

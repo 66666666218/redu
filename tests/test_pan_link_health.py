@@ -351,3 +351,63 @@ def test_推送渲染跳过死链继续往后找(session) -> None:
     #: 全死 ⇒ 空(不是"随便给一条")
     plh.mark_dead(session, 1, live_url, "41031", commit=True)
     assert _live_my_entry(None, blob, plh.DeadLinks(session, 1)) == ("", "")
+
+# ------------------------------------------------------------------ 迅雷盘 dead 行并入快照
+
+def test_迅雷盘标死的资源链并入死链快照(session) -> None:
+    """★★ 2026-11-30:第三处死链来源 —— `xunlei_resources.status='dead'`。
+
+    ## 它守的是什么
+
+    这个标记由 `scripts/xunlei_relink.py` **一手探实**后写(源文件四号全 `not_found`,
+    或建链被拒 `share_illegal_files`)。此前**只被它自己那张表的查询尊重**
+    (`resource_library._xunlei_resources` 在 SQL 里跳过),同一条链经
+    `discovered_pan_links.our_url` 被别的来源复用时快照里没有它 ⇒ 客户照样点开死链。
+
+    实测:近 7 天 `push_ledger` **98 行**指向已标死的链;11-30 16:14 那张抖音卡
+    **14/16 行**的链就是 `VP2uvmsS…`(`status='dead'`,一手探活 `share_status=EXPIRED`)。
+    """
+    from app.services.resource_library import dead_links, reset_dead_cache
+    from app.db.models import XunleiResource
+
+    dead_url = "https://pan.xunlei.com/s/VPdeadfolder01?pwd=abcd"
+    live_url = "https://pan.xunlei.com/s/VPaliveitem02?pwd=wxyz"
+    session.add(XunleiResource(user_id=1, fid="f-dead", name="白泽的梦",
+                               kind="drive#folder", share_url=dead_url, status="dead"))
+    session.add(XunleiResource(user_id=1, fid="f-live", name="右右玩软件",
+                               kind="drive#folder", share_url=live_url, status=""))
+    session.commit()
+    reset_dead_cache()
+
+    snap = dead_links(session, 1, fresh=True)
+    assert snap.is_dead(dead_url), "标死的行必须进快照"
+    assert not snap.is_dead(live_url), "空串 = 正常,不许被连累"
+    #: 身份取路径段 ⇒ 同一分享带不同提取码也说死
+    assert snap.is_dead("https://pan.xunlei.com/s/VPdeadfolder01?pwd=zzzz")
+
+    #: 自愈那半边:重建成功会把 status 清回空串(`xunlei_relink --apply`),快照随之放开
+    from sqlalchemy import update
+    session.execute(update(XunleiResource).where(XunleiResource.fid == "f-dead")
+                    .values(status=""))
+    session.commit()
+    reset_dead_cache()
+    assert not dead_links(session, 1, fresh=True).is_dead(dead_url)
+
+
+def test_迅雷盘dead表查不动时不牵连其它来源(session, monkeypatch) -> None:
+    """三条纪律的第 2 条在这一处同样适用:新来源读不动,只是它这一档没有,别让整张快照空掉。"""
+    from app.services import pan_link_health as plh
+
+    plh.mark_dead(session, 1, "https://pan.quark.cn/s/stilldead", "41031", commit=True)
+
+    #: 只让"读 XunleiResource"那一次炸掉(`dead_share_keys` 里前两档用的同样是 `session`)
+    real = session.scalars
+
+    def _scalars(stmt, *a, **k):
+        if "xunlei_resources" in str(stmt):
+            raise RuntimeError("table gone")
+        return real(stmt, *a, **k)
+
+    monkeypatch.setattr(session, "scalars", _scalars)
+    keys = plh.dead_share_keys(session, 1)
+    assert ("quark", "stilldead") in keys, "前两档的结果不许被第三档连坐"

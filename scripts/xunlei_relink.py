@@ -213,8 +213,12 @@ def main() -> int:
         dead_ids = [rid for rid, fid, _n in rows if probe[str(fid)]["state"] == "not_found"]
         dead_ids += [rid for rid, _n, _w in failed if rid not in dead_ids]
         if done:
+            #: ⚠️ 重建成功要**把 dead 清回空串**(2026-11-30):`status='dead'` 从这一天起
+            #: 会被 `pan_link_health.dead_share_keys` 并进**全局死链快照**(见那里的头注),
+            #: 不清就变成"自愈了但全系统还认为它是死的"—— 正是 `mark_alive` 那条纪律
+            #: 「探到活的要清标记,别让人手工改库」在脚本这条链上的同一件事。
             db.execute(update(XunleiResource), [
-                {"id": rid, "share_url": url[:500], "pass_code": code[:32]}
+                {"id": rid, "share_url": url[:500], "pass_code": code[:32], "status": ""}
                 for rid, url, code in done])
         if dead_ids:
             db.execute(update(XunleiResource)

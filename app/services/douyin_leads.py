@@ -2151,8 +2151,31 @@ def _library_link(db, user_id: int, title: str, *, days: int = 90) -> dict | Non
     卡片于是与**公众号同形:点标题就跳网盘**(那边正是"正文里抽到链 → 用它")。
 
     ⚠️ 匹配是**我们自己的库**(只读本地表),**不碰任何平台接口** —— 零风控风险。
+
+    ★★★ **2026-11-30 补的一道前置闸:已判死的我方链不许再配出去**。
+    当天 16:14 那张卡 16 行里 **14 行**的数据链是同一条 `pan.xunlei.com/s/VP2uvmsS…`
+    (`xunlei_resources` id=2「白泽的梦」`kind=drive#folder`、`status='dead'`,
+    一手探活 `share_status=EXPIRED`)。它经 `discovered_pan_links.our_url` 进来 ——
+    那份表记的是"这条**别人**的链我们搬成了**我方**哪条",而 2026-11-06 那天搬它的
+    结果是**一个账号的文件夹**(白菜/白泽/白羊/白茶四个"的梦"共用这一条)。
+    `title_claims` 只答"标题说的是不是这个名字"(「白羊的梦」确实以它开头),
+    **答不了"这条链是不是这份资源"** —— 而客户点开拿到的是整个号的家或一条过期链。
+    ⇒ 不新增判据,把**已有的存活快照**(`resource_library.dead_links`;2026-11-30 起
+    它并入了 `xunlei_resources.status='dead'`)在**配链这最后一刻**过一遍。
+    ⚠️ 位置必须在**返回之前**:调用方拿到的每一条链都只经过这里(`_library_link`
+    的两个 for 循环),挡在别处(比如渲染层)会让死链以别的形状漏出去。
     """
     from app.services.resource_library import search_resources, title_claims
+    from app.services.resource_library import dead_links
+
+    _dead = dead_links(db, user_id)
+
+    def _ok(link: str) -> bool:
+        """这条我方链**还活着**吗?(判据出处只有 `dead_links`,别在这里另写一套)"""
+        try:
+            return not _dead.is_dead(link)
+        except Exception:  # noqa: BLE001 - 判不动就当活着(不许因判据故障丢链接)
+            return True
 
     for name in _cand_names(title):
         try:
@@ -2162,7 +2185,7 @@ def _library_link(db, user_id: int, title: str, *, days: int = 90) -> dict | Non
             continue
         for h in hits:
             link = str(h.get("my_link") or "").strip()
-            if not link:
+            if not link or not _ok(link):
                 continue
             # ⚠️⚠️ **必须加这道护栏 —— 实测首选命中会错**(2026-10-11):
             #   「**伪装直男**」的首选命中是一条「**高分双男主精选BL向…500部AI漫剧合集**」,
@@ -2201,7 +2224,7 @@ def _library_link(db, user_id: int, title: str, *, days: int = 90) -> dict | Non
             continue
         for h in hits:
             link = str(h.get("my_link") or "").strip()
-            if not link:
+            if not link or not _ok(link):
                 continue
             first = str((h.get("titles") or [""])[0] or "")
             if not match_key(first).startswith(match_key(name)):

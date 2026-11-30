@@ -144,14 +144,35 @@ def account_of_share(session: Session, user_id: int, platform: str,
 def dead_share_keys(session: Session, user_id: int = 1) -> set[tuple[str, str]]:
     """**当前已判死**的分享身份集合 `{(盤, share_key)}`。
 
-    两个来源并起来:
+    三个来源并起来:
     1. `pan_link_health.dead_at` 非空的(逐条探出来的);
-    2. **停用账号名下的全部分享**(账号级封禁,见模块头注)。
+    2. **停用账号名下的全部分享**(账号级封禁,见模块头注);
+    3. ★ `xunlei_resources.status='dead'` —— 2026-11-30 补的第三处。
+
+    ## 为什么必须并第三处(2026-11-30 实测)
+
+    `xunlei_resources.status='dead'` 是 `scripts/xunlei_relink.py` **一手探实**后写的:
+    源文件在**四个账号**上都 `not_found`,或建链时被迅雷拒(`share_illegal_files`) ——
+    两种都是"链永远修不好"的终态。库里这种行 **1209 条**(1064 文件夹 + 145 文件)。
+
+    可这个标记此前**只被它自己那张表的查询尊重**(`resource_library._xunlei_resources`
+    在 SQL 里跳过它);同一条链经 `discovered_pan_links.our_url` / `xunlei_group_shares.our_url`
+    被别的来源复用出去时,**快照里没有它** ⇒ 客户照样点开一条死链:
+      · 近 7 天 `push_ledger` 有 **98 行**指向已标死的链(16 条不同的链),
+        `douyin_peer` 26 / `bilibili` 16 / `xunlei_group` 13 / kuaishou·贴吧·小红书 各 8~12;
+      · 11-30 16:14 那张抖音卡:**14/16 行**的链接是 `VP2uvmsS…`(库里 id=2「白泽的梦」
+        `kind=drive#folder`、`status='dead'`),它经 `discovered_pan_links.our_url` 被
+        `_library_link` 当成"库里有这条资源"配了出去 —— 一手探活 `share_status=EXPIRED`。
+
+    ⚠️ **判据的可靠性是探过的,不是抄的**:抽样 20 条 `status='dead'` 行一手探活
+    **20/20 `alive=False(share_status=EXPIRED)`**;同批 `status!='dead'` 的对照 3/3 活着
+    —— 拿"我们没看见"当"链坏了"的那条禁忌在这里不适用(这一列本来就只有一手证据才写)。
+    自愈那半边在 `xunlei_relink.py` 里补上:`done`(重建成功)的行把 `status` 清回空串。
 
     ⚠️ 读库失败一律返回**空集**(= 什么也不拦)。这是"别把死链给客户"的旁路,
     不许变成"库一抖就整站没有链接"的新故障源 —— 与 `owned_urls()` 同一取舍。
     """
-    from app.db.models import PanLinkHealth, PanOwnedShare
+    from app.db.models import PanLinkHealth, PanOwnedShare, XunleiResource
 
     out: set[tuple[str, str]] = set()
     try:
@@ -174,6 +195,18 @@ def dead_share_keys(session: Session, user_id: int = 1) -> set[tuple[str, str]]:
             out |= {("quark", str(k)) for k in rows if k}
     except Exception:  # noqa: BLE001 - 同上
         logger.debug("归并停用账号的自有分享失败,按没有处理", exc_info=True)
+
+    try:
+        rows = session.scalars(select(XunleiResource.share_url).where(
+            XunleiResource.user_id == user_id,
+            XunleiResource.status == "dead",
+            XunleiResource.share_url != "")).all()
+        for url in rows:
+            plat, key = share_key_of(str(url or ""))
+            if plat and key:
+                out.add((plat, key))
+    except Exception:  # noqa: BLE001 - 同上
+        logger.debug("归并迅雷盘已标死的资源链失败,按没有处理", exc_info=True)
     return out
 
 

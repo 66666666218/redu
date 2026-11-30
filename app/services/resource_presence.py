@@ -115,10 +115,24 @@ def _library_link(session, user_id: int, name: str) -> dict:
     返回 `{"pan_url", "my_link", "pan_type", "source", "titles"}`;匹配不到返回空 dict。
     公众号那条优先(带"多少号同发"的验证强度),发现链只补缺口 —— 与资源库同一套口径。
     """
-    from app.services.resource_library import search_resources
+    from app.services.resource_library import dead_links, search_resources
 
+    dead = dead_links(session, user_id)
     for r in search_resources(session, user_id, name, limit=5):
-        return {"pan_url": r["pan_url"], "my_link": r["my_link"],
+        #: ★ 2026-11-30:已判死的我方链不配出去(`my_link` 留空、`pan_url` 保留)。
+        #: `search_resources` 内部已剔过一遍(`_alive_link`),这里**再过一道**是因为
+        #: 配链这层不能只靠库的过滤(将来多加一档来源、或有人直接喂 `my_link` 就会漏);
+        #: 而**只清 `my_link` 不整条丢**:死的是我方那份,作者的 `pan_url` 可能还活着,
+        #: 丢掉了连对标都看不到。
+        #: ⚠️ 与 `douyin_leads._library_link` 同一天加的同一件事:死链必须在
+        #: **配链这一层**挡住,不能指望每个渲染调用点各自记得。
+        my = str(r["my_link"] or "")
+        try:
+            if my and dead.is_dead(my):
+                my = ""
+        except Exception:  # noqa: BLE001 - 判不动就当活着(与 `_alive_link` 同一取舍)
+            pass
+        return {"pan_url": r["pan_url"], "my_link": my,
                 "pan_type": r["pan_type"], "source": r["source"],
                 "titles": r["titles"]}
     return {}
