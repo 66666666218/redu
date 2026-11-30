@@ -510,7 +510,12 @@ ADDITIONS: dict[str, list[str]] = {
                      # **作者的 sec_uid**(2026-11-25):对标号池自动生长的唯一可用身份。
                      # 存量行留空 = 当时没记(那时也没落这一列),**补不出来** ——
                      # 拿脱敏的 `author` 反查会认错人(同名号一大堆)。
-                     "author_uid VARCHAR(128) DEFAULT ''"],
+                     "author_uid VARCHAR(128) DEFAULT ''",
+                     # **`share_count` 是否真量出来**(2026-11-30):CDP 路没有转发字段,
+                     # 过去被写成 0 ⇒ 校准标签 87% 不可得却被当成负样本。
+                     # 存量行 NULL = 上线前没记,读取端按 `share_count > 0` 推断
+                     # (实测正数只来自真给字段的那条路,见 `DouyinLead.share_known`)。
+                     "share_known INTEGER"],
     # 迅雷群分享的**首次搬成时刻**(2026-10-07)。⚠️ 别用 `synced_at` 顶 ——
     # 那一列每轮采集都刷新,减出来的"搬成耗时"会随重跑次数变大。
     # `source_pushed_at`(2026-11-23,盘满直推):这条**没转存、但已按源链推给客户**的时刻。

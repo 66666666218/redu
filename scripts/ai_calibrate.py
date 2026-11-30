@@ -54,9 +54,12 @@ def main(argv: list[str] | None = None) -> int:
             print(ac.backfill(session, args.user_id, settings, days=args.days))
 
         hot_min = int(getattr(settings, "ai_calibration_hot_share", 100) or 100)
+        cov = ac.label_coverage(session, args.user_id, "douyin_peer", days=args.days)
+        print(f"标签 = 转发数 ≥ {hot_min}(高热);"
+              f"有真转发数 {cov['known']}/{cov['total']} 条"
+              f"(其余 {cov['unknown']} 条**没这个字段**,不作负样本)")
         pairs = ac.heat_pairs(session, args.user_id, "douyin_peer", days=args.days,
                               hot_min=hot_min)
-        print(f"标签 = 转发数 ≥ {hot_min}(高热)")
         _table(pairs)
         pick = ac.choose_threshold(
             pairs, min_samples=int(getattr(settings, "ai_calibration_min_samples", 40) or 40))

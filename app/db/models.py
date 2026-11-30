@@ -485,6 +485,15 @@ class DouyinLead(Base):
     url: Mapped[str] = mapped_column(String(500), default="")
     keyword: Mapped[str] = mapped_column(String(64), default="")    # 搜哪个词搜出来的
     share_count: Mapped[int] = mapped_column(Integer, default=0)    # **转发量**(转化代理)
+    #: ★ **这一行的 `share_count` 是不是真量出来的**(2026-11-30)。
+    #: 背景:CDP 路的搜索卡**只有点赞、没有转发数**(实测 `metrics == {"liked_count"}`,见
+    #: `douyin_cdp_source._rows_of`),而 `collect_leads` 过去把"缺字段"直接写成 0 ——
+    #: 于是 11-30 的 21 天窗口里 **619 条判定只有 80 条(13%)有真标签**,校准时
+    #: 539 条被系统性记成「不热」,热率被稀释成 6.5%(真值在可得样本里是 51%)。
+    #: 语义:`True` = 取数层明确给了转发数(**包含真 0**);`False` = 这一轮没这个字段;
+    #: `None` = 存量行(上线前没记,读取端按「`share_count > 0` 就是真值」推断 ——
+    #: 实测正数只可能来自真给了字段的那条路)。
+    share_known: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     kind: Mapped[str] = mapped_column(String(16), default="")       # 口令解析结果(share/group/none/error)
     # **这条线索搬成了哪条链**(2026-10-04 补,计划里第 12 项):
     # ⚠️ 原来**落库时丢了** —— 于是"这个口令到底搬没搬成、搬成了哪条链"**事后查不出来**,

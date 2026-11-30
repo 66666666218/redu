@@ -691,6 +691,36 @@ def test_save_leads_keeps_known_author_uid_when_this_round_has_none(session) -> 
     assert row.author_uid == real and row.title == "t2"
 
 
+def test_save_leads_keeps_known_share_when_this_round_has_none(session) -> None:
+    """★★ **缺转发字段不许把已知值抹成 0**(2026-11-30,与 `author_uid` 同一纪律)。
+
+    同一视频会被多路命中:协议那轮给了真转发数(`share_known=True`),下一轮回落
+    CDP(卡上只有点赞、`share_count=None`)就会带空值再进来。无条件写 0 等于拿
+    「这次没拿到」覆盖「上次拿到了」—— 正是校准标签被污染 87% 的那条链。
+    """
+    from app.db.models import DouyinLead
+
+    dl._save_leads(session, 1, [{"aweme_id": "777", "mark": "m", "title": "t",
+                                 "author": "甲", "url": "u",
+                                 "share_count": 176, "share_known": True}])
+    session.commit()
+    #: 第二轮 CDP:没有转发字段 ⇒ 不许动 share_count / share_known
+    dl._save_leads(session, 1, [{"aweme_id": "777", "mark": "m", "title": "t2",
+                                 "author": "甲", "url": "u",
+                                 "share_count": None, "share_known": False}])
+    session.commit()
+    row = session.query(DouyinLead).one()
+    assert row.share_count == 176, "已知转发数被这一轮的 None 抹掉了"
+    assert row.share_known is True, "标签可得性也跟着丢了"
+    #: 第三轮协议路涨到 500 ⇒ 要更新(转发量只会涨,取大者)
+    dl._save_leads(session, 1, [{"aweme_id": "777", "mark": "m", "title": "t3",
+                                 "author": "甲", "url": "u",
+                                 "share_count": 500, "share_known": True}])
+    session.commit()
+    session.refresh(row)
+    assert row.share_count == 500 and row.share_known is True
+
+
 def test_save_leads_is_idempotent_and_keeps_share_count(session) -> None:
     """同一作品重复发现只存一条(幂等 upsert),转发量要落下来 —— 它是结算要用的量级代理。"""
     from app.db.models import DouyinLead
@@ -2945,6 +2975,29 @@ class TestMetricsPassThrough:
 
         leads, _ = dl.collect_leads(["词"], session=session)
         assert leads[0]["metrics"] == {}
+
+    def test_CDP路没有转发字段标记为未知不是零(self, session, monkeypatch) -> None:
+        """★★ 校准标签被污染的源头(2026-11-30)。
+
+        CDP 路的搜索卡**只有点赞**(`douyin_cdp_source._rows_of` 从不给
+        `metrics.share_count`)⇒ 这里过去 `int(...) or 0` 把它写成 0,
+        与「真没人转」混在一起 ⇒ 21 天 619 条判定里 539 条的负标签是假的。
+        现在:`share_count=None` + `share_known=False`,且 **metrics 里不许有这个 key**
+        (台账/卡片按「没有就不显示」渲染成 `—`)。
+        """
+        from app.services import douyin_leads as dl
+
+        monkeypatch.setattr(dl, "_max_age_ts", lambda s: 0)
+        monkeypatch.setattr(dl, "_min_publish_ts", lambda s: 0)
+        monkeypatch.setattr(dl, "_collect", lambda *a, **k: ([self._row(
+            metrics={"liked_count": 1234, "collected_count": 8,
+                     "comment_count": 5})], "CDP"))
+
+        leads, _ = dl.collect_leads(["词"], session=session)
+        assert leads[0]["share_count"] is None
+        assert leads[0]["share_known"] is False
+        assert "share_count" not in leads[0]["metrics"]
+        assert leads[0]["metrics"]["liked_count"] == 1234, "赞还是有的,别一起丢"
 
 
 def test_大瓜轮用大瓜向的词(session, monkeypatch) -> None:

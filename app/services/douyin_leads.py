@@ -654,7 +654,22 @@ def collect_leads(keywords: list[str], limit: int = 30, platform: str = "douyin"
         #: ⇒ 推送台账里抖音那 80 行**互动列全空**,卡片上也只看得到转发。
         #: ⚠️ 只搬 dict,**不在这里补 0**:没有就是没有(`metrics_md` 会渲染成 `—`)。
         _m = h.get("metrics") if isinstance(h.get("metrics"), dict) else {}
-        _sc = int(h.get("share_count") or 0) or int(_m.get("share_count") or 0)
+        #: ★ **缺转发字段 ≠ 转发 0**(2026-11-30):`_sc` 只在**取数层明确给了**转发数时
+        #: 才有值(协议路的 `statistics.share_count`,含真 0);CDP 路的卡**只有点赞**,
+        #: 这里会得到 `None`。原来写成 `int(...) or 0` ⇒ 整库 `share_count=0` 里混着
+        #: 「真 0」与「根本没这个字段」,而校准把它们全当负样本(21 天 539/619 条)。
+        #: ✅ 判据:`"share_count" in _m` 才算有 label(见 `douyin_protocol_source._parse`
+        #: 与 `mediacrawler_source._parse_record` —— 它们取不到就**不放 key**)。
+        #: ✅ 判据以 `metrics` **有没有这个 key** 为准:`douyin_protocol_source._parse`
+        #: 与 `mediacrawler_source._parse_record` 都是"取不到就**不放 key**",而 CDP 路
+        #: 的卡只有点赞。兜底分支留给不建 metrics 的老调用方:正数当真值、0 当未知
+        #: (0 只可能来自上面那类"缺字段填 0"的老写法)。
+        if isinstance(_m.get("share_count"), int):
+            _sc = int(_m["share_count"])
+        elif isinstance(h.get("share_count"), int) and int(h["share_count"]) > 0:
+            _sc = int(h["share_count"])
+        else:
+            _sc = None
         out.append({"mark": mark, "pan_url": pan_url,
                     "title": text[:120], "url": url,
                     # 账号名。⚠️ **取决于来源**(2026-10-08):纯协议给的是**真实昵称**,
@@ -669,7 +684,10 @@ def collect_leads(keywords: list[str], limit: int = 30, platform: str = "douyin"
                     # 不等于我们自己发文的转化(见 DouyinLead/lead_settlement 的口径说明)。
                     "share_count": _sc,
                     #: ★ 赞/藏/评/转**四个一起**往下传(台账与卡片都吃它)。见上面 `_m` 的说明。
-                    "metrics": dict(_m, **({"share_count": _sc} if _sc else {})),
+                    "share_known": _sc is not None,
+                    #: ⚠️ `_sc` 是 `None`(这条路没有转发字段)时**不许写进 metrics** ——
+                    #: 台账/卡片按"没有就不显示"渲染成 `—`;写成 0 会被读成"没人转"。
+                    "metrics": dict(_m, **({"share_count": _sc} if _sc is not None else {})),
                     "publish_at": int(h.get("publish_at") or 0),   # ★ 帖子发布时间(新鲜度的唯一依据)
                     "aweme_id": _aweme_id(url),         # 去重键(同一视频会被多个词命中)
                     "_rank": _lead_rank(text, name)})
@@ -1982,7 +2000,22 @@ def _save_leads(session, user_id: int, leads: list[dict]) -> int:
             row.author_uid = _au[:128]
         row.url = str(ld.get("url") or "")[:500]
         row.keyword = str(ld.get("keyword") or "")[:64]
-        row.share_count = int(ld.get("share_count") or 0)
+        #: ★ **缺转发字段不许把已知值抹成 0**(2026-11-30,与 `author_uid` 同一条纪律):
+        #: 同一视频会被多轮/多路命中 —— 协议那轮给了真转发数,下一轮走 CDP
+        #: (卡上只有点赞)就会带着 `share_count=None` 再进来。无条件写 0 等于
+        #: **拿"这次没拿到"覆盖"上次拿到了"**,正是标签被污染 87% 的那条链。
+        _sc = ld.get("share_count")
+        _known = ld.get("share_known")
+        if _known is None:
+            _known = isinstance(_sc, int)          #: 老调用方只给 `share_count`,按"给了就是真值"读
+        if isinstance(_sc, int):
+            #: 数值取**大者**:转发量在现实里只增不减,而不同路/不同轮的缓存快照
+            #: 可能偏低(观察到过);保留大的那条不会把热度读低。
+            row.share_count = max(int(row.share_count or 0), _sc)
+        #: ⚠️ `share_known` **只许升不许降**:一轮没拿到("这次不知道")不能把之前
+        #: "确实量到过"的知识抹掉 —— 否则下一轮校准又把它读回"不热"。
+        if _known and not row.share_known:
+            row.share_known = True
         row.kind = str((ld.get("kouling") or {}).get("kind") or "")[:16]
         # **这条线索搬成了哪条链**(2026-10-04 补):原来落库时丢了,事后查不出来
         had_link = bool(str(row.our_url or ""))      # ⚠️ 赋值**之前**取,见 mark_newly_moved
@@ -2498,7 +2531,9 @@ def push_leads(leads: list[dict], settings, platform: str = "douyin",
         key_of=lambda ld_: str(ld_.get("aweme_id") or ld_.get("mark") or ""),
         text_of=lambda ld_: (
             f"{ld_.get('title') or ''} 作者:{ld_.get('author') or ''} "
-            f"转发:{ld_.get('share_count') or 0} "
+            #: ★ 没有转发字段(CDP 路)时写「未知」而不是 0 —— 给模型「转发:0」
+            #: 是把"这次没拿到"当"没人转",模型会据此压低分数(2026-11-30)。
+            f"转发:{ld_.get('share_count') if ld_.get('share_count') is not None else '未知'} "
             f"同资源条数:{_counts.get(_res_key(ld_), 1)} "
             f"同资源账号:{_authors.get(_res_key(ld_), 0)} "
             f"历史7天:{_hist.get(str(ld_.get('mark') or ''), 0)} "

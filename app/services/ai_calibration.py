@@ -36,6 +36,8 @@ def heat_pairs(session, user_id: int, section: str, days: int = 21,
                hot_min: int = 100) -> list[tuple[int, int]]:
     """`[(score, hot)]` —— **热度**标签:`share_count >= hot_min`。
 
+    样本**只取有真标签的行**(见 `known_share_filter`)。
+
     ★ 为什么不用「搬成」当标签(2026-10-29 实测 975 条):
       搬成率在各分数档**几乎一样**(0~7 分都是 64~65%,9 分反而 43%) ——
       因为"搬成"取决于口令/迅雷机制,不取决于内容好不好。
@@ -54,8 +56,59 @@ def heat_pairs(session, user_id: int, section: str, days: int = 21,
                  DouyinLead.aweme_id == AiFilterDecision.item_key)).where(
             AiFilterDecision.user_id == user_id,
             AiFilterDecision.section == section,
-            AiFilterDecision.decided_at >= cutoff)).all()
+            AiFilterDecision.decided_at >= cutoff,
+            known_share_filter())).all()
     return [(int(r[0] or 0), 1 if int(r[1] or 0) >= int(hot_min) else 0) for r in rows]
+
+
+def known_share_filter():
+    """「这一行的 `share_count` 是**真量出来的**」的 SQL 判据(2026-11-30)。
+
+    ★★ 它修的是一个**让校准整个失真**的盲区,不是语法糖:`heat_pairs` 原来把
+    `share_count = 0` 一律当「不热」—— 而 CDP 路(当前主力,页卡只有点赞)**没有转发
+    字段**,`_save_leads` 又把它落成 0 ⇒ 21 天窗口 619 条判定里 **539 条(87%)
+    的负标签是假的**,算出来的热率 6.5% 只是"两千分之一千"的稀释值。
+
+    判据三层(存量行不许浪费):
+    · `share_known IS TRUE` —— 新写的行,取数层明确给了转发数(**含真 0**);
+    · `share_known IS NULL AND share_count > 0` —— 上线前的存量行,正数只能是真值;
+    · `share_known IS FALSE` —— 一律排除(这一轮确定没这个字段)。
+
+    ⚠️ **不许**拿"把 0 也去掉"当更严的替代:那会把"真没人转"的正样本一起删掉,
+    热率立刻虚高 —— 两种错都朝同一头偏,只是方向相反。
+    """
+    from sqlalchemy import and_, or_
+
+    from app.db.models import DouyinLead
+
+    return or_(
+        DouyinLead.share_known.is_(True),
+        and_(DouyinLead.share_known.is_(None), DouyinLead.share_count > 0))
+
+
+def label_coverage(session, user_id: int, section: str, days: int = 21) -> dict:
+    """标签可得性:`{total, known, unknown}` —— 校准结果的**分母到底有多大**。
+
+    ★ 为什么必须进运行记录:同一个「热率 7%」,在 604 条样本上和在 80 条上
+    是**两回事**;不写覆盖率,看的人无法判断那个数是"结论"还是"稀释值"
+    (本仓母题:静默失败 = 假成功)。
+    """
+    from sqlalchemy import and_, func
+
+    from app.db.models import AiFilterDecision, DouyinLead
+
+    cutoff = datetime.now() - timedelta(days=max(1, int(days)))
+    base = (select(AiFilterDecision.id).join(
+        DouyinLead,
+        and_(DouyinLead.user_id == AiFilterDecision.user_id,
+             DouyinLead.aweme_id == AiFilterDecision.item_key)).where(
+        AiFilterDecision.user_id == user_id,
+        AiFilterDecision.section == section,
+        AiFilterDecision.decided_at >= cutoff))
+    total = int(session.scalar(select(func.count()).select_from(base.subquery())) or 0)
+    known = int(session.scalar(select(func.count()).select_from(
+        base.where(known_share_filter()).subquery())) or 0)
+    return {"total": total, "known": known, "unknown": total - known}
 
 
 def outcome_pairs(session, user_id: int, section: str, days: int = 21) -> list[tuple[int, int]]:
@@ -136,6 +189,10 @@ def backfill_outcomes(session, user_id: int, *, days: int = 21,
     ⚠️ 已经写过 `outcome` 的行**不再重写**(结果要可复现,与 `forecast_review` 同一纪律)。
     ⚠️ 只认 `douyin_peer`(唯一有结果标签的板块;其余板块 `item_key` 是标题哈希,
        没有可 join 的结果表 —— 硬回验会把"没标签"写成"没结果")。
+    ⚠️ ★ **转发数不可得的行不写**(2026-11-30):过去把"CDP 路没这个字段"写成 `quiet`
+    —— 那是**把「不知道」记成「没结果」**,而且写完就不再回验(上面那条可复现纪律
+    反而把它锁死)。现在这类行留给下一轮(同步/窗口滚动后可能有真值);等不到就
+    永远是 `''`,报表按"未回验"读 —— **未知不许冒充负样本**。
     """
     from app.db.models import AiFilterDecision, DouyinLead
 
@@ -148,14 +205,17 @@ def backfill_outcomes(session, user_id: int, *, days: int = 21,
         AiFilterDecision.decided_at <= wait_until,
         AiFilterDecision.outcome == "")).all()
     if not rows:
-        return {"action": "ok", "checked": 0, "moved": 0, "hot": 0,
+        return {"action": "ok", "checked": 0, "unlabeled": 0, "moved": 0, "hot": 0,
                 "missed": 0, "quiet": 0}
     keys = [r.item_key for r in rows]
     leads = {str(x.aweme_id): x for x in session.scalars(select(DouyinLead).where(
         DouyinLead.user_id == user_id,
         DouyinLead.aweme_id.in_(keys))).all()}
     now = datetime.now()
+    #: ★ **标签不可得**的计数(2026-11-30):它们**不写** outcome,但必须报出来 ——
+    #: 否则 runs 里只有「checked 500」,看不出其中一半是"不知道"(静默失败)。
     tally = {"moved": 0, "hot": 0, "missed": 0, "quiet": 0}
+    n_unlabeled = 0
     for row in rows:
         ld = leads.get(str(row.item_key))
         if ld is None:
@@ -163,6 +223,15 @@ def backfill_outcomes(session, user_id: int, *, days: int = 21,
             #: 不知道结果就**不写**,留给下一轮(表会随同步补齐)。
             continue
         moved = bool(str(ld.our_url or "").strip())
+        #: ★ **与 `known_share_filter` 同一把尺子**(别另立一套):
+        #: · `share_known is False` —— 这一轮确定没这个字段(CDP 卡只有点赞);
+        #: · `share_known is None` 且数为 0 —— 存量行,分不清"真 0"还是"缺字段"。
+        #: 两者都是"不知道",写成 quiet 会让假阴率系统性失真,且写完不再回验(锁死)。
+        #: (存量行 `None` 且**正数**才可信:正数只可能来自真给字段的路。)
+        if not moved and (ld.share_known is False
+                          or (ld.share_known is None and int(ld.share_count or 0) <= 0)):
+            n_unlabeled += 1
+            continue
         hot = int(ld.share_count or 0) >= int(hot_min)
         if moved:
             label = "moved"
@@ -176,7 +245,7 @@ def backfill_outcomes(session, user_id: int, *, days: int = 21,
         tally[label] += 1
     session.flush()
     return {"action": "ok", "checked": tally["moved"] + tally["hot"]
-            + tally["missed"] + tally["quiet"], **tally}
+            + tally["missed"] + tally["quiet"], "unlabeled": n_unlabeled, **tally}
 
 
 def calibrate(session, user_id: int, section: str, settings, *, days: int = 21,
@@ -286,10 +355,11 @@ def calibrate_all(settings=None, session=None) -> int:
                     session, uid,
                     days=int(getattr(settings, "ai_calibration_days", 21) or 21),
                     hot_min=int(getattr(settings, "ai_calibration_hot_share", 100) or 100))
-                if ob.get("checked"):
+                if ob.get("checked") or ob.get("unlabeled"):
                     notes.append(
                         f"outcome回填{ob['checked']}(搬成{ob['moved']} 热{ob['hot']} "
-                        f"假阴{ob['missed']} 静默{ob['quiet']})")
+                        f"假阴{ob['missed']} 静默{ob['quiet']} "
+                        f"无转发字段{ob.get('unlabeled', 0)}不写)")
             except Exception:  # noqa: BLE001 - 回填失败不许挡校准
                 session.rollback()
                 logger.warning("outcome 回填失败 user=%s(不影响校准)", uid, exc_info=True)
@@ -302,9 +372,15 @@ def calibrate_all(settings=None, session=None) -> int:
                         min_samples=int(getattr(settings, "ai_calibration_min_samples", 40) or 40))
                     if res.get("action") == "ok":
                         changed += 1 if res.get("old") != res.get("new") else 0
+                        #: ★ 覆盖率必须和热率一起报(2026-11-30):`heat_pairs` 现在只取
+                        #: 有真标签的行,而"80 条样本的热率"与"604 条样本的热率"是两回事。
+                        cov = label_coverage(session, uid, sec,
+                                             days=int(getattr(settings,
+                                                              "ai_calibration_days", 21) or 21))
                         notes.append(
                             f"{sec}:{res['old']}→{res['new']}"
-                            f"(热率{res['rate']:.0%} 留{res['keep_ratio']:.0%} n={res['n']})")
+                            f"(热率{res['rate']:.0%} 留{res['keep_ratio']:.0%} n={res['n']}"
+                            f"/有标签{cov['known']} 共{cov['total']})")
                     else:
                         notes.append(f"{sec}:跳过({res.get('reason')})")
                 except Exception as exc:  # noqa: BLE001 - 单板块失败不影响其余

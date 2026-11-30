@@ -129,6 +129,117 @@ def test_heat_pairs_uses_share_count_not_moved(session) -> None:
     assert ac.heat_pairs(session, 1, "douyin_peer", hot_min=100) == [(9, 1), (2, 0)]
 
 
+# ------------------------------------------------ 标签可得性(2026-11-30)
+def test_heat_pairs_只取有真标签的行(session) -> None:
+    """★★ 修的是**让校准整个失真**的盲区:21 天 619 条判定里 539 条(87%)的
+    `share_count=0` 其实是「CDP 路卡上没转发字段」,不是「没人转」。
+
+    判据三层:新写的 `share_known=False` 一律排除;`share_known=None` 的存量行
+    按 `share_count > 0` 救回来;`True`(含真 0)保留。
+    """
+    from datetime import timedelta
+
+    now = datetime.now()
+    cases = [
+        #: ① 真 0(协议路明确给了 0)—— **保留**,标签是"不热"
+        ("a", 3, 0, True),
+        #: ② 有转发数,但 share_known 没记(上线前存量行)—— 正数当真值
+        ("b", 9, 300, None),
+        #: ③ 存量行 0 —— **也排除**:分不清"真 0"与"当年缺字段",不能当负样本
+        ("c", 5, 0, None),
+        #: ④ ★ 这一轮确认没这个字段 —— **排除**(正是被它污染的那 539 条)
+        ("d", 8, 0, False),
+        #: ⑤ 就算 `share_known=False` 却带了正数(不可能,但判据要一致):按"不可信"排除
+        ("e", 10, 500, False),
+    ]
+    for key, score, sc, known in cases:
+        session.add(AiFilterDecision(user_id=1, section="douyin_peer", item_key=key,
+                                     title=key, score=score,
+                                     decided_at=now - timedelta(days=2)))
+        session.add(DouyinLead(user_id=1, aweme_id=key, mark="m", title=key,
+                               share_count=sc, share_known=known, our_url="",
+                               found_at=now - timedelta(days=2)))
+    session.commit()
+
+    pairs = ac.heat_pairs(session, 1, "douyin_peer")
+    #: 只有 ①(真 0)和 ②(存量正数)可信;③④⑤ 都是"不知道"
+    assert pairs == [(3, 0), (9, 1)], "不知道的行必须被排除,否则热率被稀释"
+
+    #: 覆盖率必须能报出「已知 / 未知」两个数 —— 同一个"热率 7%"在 60 条和 600 条上是两回事
+    cov = ac.label_coverage(session, 1, "douyin_peer")
+    assert cov == {"total": 5, "known": 2, "unknown": 3}
+
+
+def test_outcome回填_转发数不可得的行不写(session) -> None:
+    """★ 另一端的同一条纪律:过去把「CDP 路没这个字段」写成 `quiet`
+    (不知道 ⇒ 没结果),而且写完就**不再回验**(可复现纪律反而把它锁死)。
+    现在这类行留给下一轮,报表按「未回验」读。"""
+    from datetime import timedelta
+
+    now = datetime.now()
+    session.add(AiFilterDecision(user_id=1, section="douyin_peer", item_key="x",
+                                 score=6, keep=True,
+                                 decided_at=now - timedelta(days=3)))
+    #: share_known=False + 没搬成 ⇒ 完全不知道结果 ⇒ 不写 outcome
+    session.add(DouyinLead(user_id=1, aweme_id="x", mark="m", title="甲",
+                           share_count=0, share_known=False, our_url="",
+                           found_at=now - timedelta(days=2)))
+    #: 同一轮里搬成了的 CDP 行**要写**:`our_url` 有值就是确定的结果,与转发字段无关
+    session.add(AiFilterDecision(user_id=1, section="douyin_peer", item_key="y",
+                                 score=6, keep=True,
+                                 decided_at=now - timedelta(days=3)))
+    session.add(DouyinLead(user_id=1, aweme_id="y", mark="m", title="乙",
+                           share_count=0, share_known=False,
+                           our_url="https://pan.quark.cn/s/y",
+                           found_at=now - timedelta(days=2)))
+    session.commit()
+
+    out = ac.backfill_outcomes(session, 1, grace_hours=24, hot_min=100)
+    assert out["checked"] == 1 and out["moved"] == 1
+    assert out["unlabeled"] == 1, "不知道的行必须**报出来**,不许静默跳过"
+    labels = {r.item_key: r.outcome for r in session.query(AiFilterDecision).all()}
+    assert labels == {"x": "", "y": "moved"}, "x 留给下一轮(同步后可能有真值)"
+    #: ★ 存量行(`share_known=None`)且 `share_count=0` 是**同一类未知**,不能写 quiet
+    #: (否则 21 天窗口里那 288 条旧的假负样本还会继续生成新的)
+    session.query(DouyinLead).filter(DouyinLead.aweme_id == "x").one().share_known = None
+    session.commit()
+    out2 = ac.backfill_outcomes(session, 1, grace_hours=24, hot_min=100)
+    assert out2["checked"] == 0 and out2["unlabeled"] == 1, out2
+    assert session.query(AiFilterDecision).filter(
+        AiFilterDecision.item_key == "x").one().outcome == ""
+
+
+def test_校准运行记录要带覆盖率(session, monkeypatch) -> None:
+    """★ 覆盖率必须和热率**一起**进 runs 记录 —— 否则「热率 70%」看不出分母是 35 还是 600。"""
+    from datetime import timedelta
+
+    import app.services.tenant_base as tb
+
+    seen: list[tuple] = []
+    monkeypatch.setattr(tb, "_record_run", lambda *a, **k: seen.append(a))
+    now = datetime.now()
+    #: 60 条**有真标签**(高分的都热,低分的都不热 ⇒ 存在一个可行的分数线),
+    #: 外加 40 条 CDP 行(转发字段不可得)。样本总数 100,但**校准只该用 60 条**。
+    for i in range(100):
+        known = i < 60
+        hot = known and i % 60 < 45          #: 真正的排序器:前 45 条高分热
+        score = (9 if hot else 3) if known else 8
+        session.add(AiFilterDecision(user_id=1, section="douyin_peer", item_key=f"k{i}",
+                                     title=f"t{i}", score=score, keep=bool(hot),
+                                     decided_at=now - timedelta(days=3)))
+        session.add(DouyinLead(user_id=1, aweme_id=f"k{i}", mark="m", title=f"t{i}",
+                               share_count=800 if hot else (20 if known else 0),
+                               share_known=True if known else False, our_url="",
+                               found_at=now - timedelta(days=2)))
+    session.commit()
+
+    ac.calibrate_all(settings=_S(), session=session)
+    assert seen and seen[0][2] == "ai_calibrate"
+    detail = seen[0][4]
+    assert "n=60" in detail, f"校准样本必须只算有标签的 60 条: {detail}"
+    assert "有标签60" in detail and "共100" in detail, detail
+
+
 # ------------------------------------------------ outcome 回验(2026-11-30)
 def test_outcome回填_只写有结果的行_不覆盖已判定的(session) -> None:
     """`outcome`/`outcome_at` 两列建了 31 天、**全库 0 行**(实测 1,887 条)。
