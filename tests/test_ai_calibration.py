@@ -240,6 +240,63 @@ def test_校准运行记录要带覆盖率(session, monkeypatch) -> None:
     assert "有标签60" in detail and "共100" in detail, detail
 
 
+def test_重算假quiet_只动quiet档且没有标签就清空(session) -> None:
+    """★ 2026-11-30 用户拍板「回写」:288 条假 quiet 是**上线前写坏的行**,
+    而「写过不再改」的可复现纪律让它们永远修不回来。
+
+    判据写死:**只碰 `quiet`** —— `missed` 是"分数线太高"的唯一直接证据,
+    重算它等于毁证据;有真标签的改成对应标签,没标签的**清空**(quiet 本意是
+    "量过且不热",这批从来没量过)。
+    """
+    from datetime import timedelta
+
+    now = datetime.now()
+    #: ① 假 quiet(没转发字段)⇒ 该清空 ② 真 quiet(量过、确实不热)⇒ 留着
+    #: ③ 假 quiet 但有 `our_url` ⇒ 其实是 moved ④ missed 一律不碰
+    cases = [
+        ("a", True, "", 0, False, "quiet"),          #: ①
+        ("b", True, "", 10, True, "quiet"),          #: ②
+        ("c", True, "https://pan.quark.cn/s/c", 0, False, "quiet"),   #: ③
+        ("d", False, "", 300, True, "missed"),       #: ④
+    ]
+    for key, keep, our, sc, known, outcome in cases:
+        session.add(AiFilterDecision(user_id=1, section="douyin_peer", item_key=key,
+                                     score=6, keep=keep, outcome=outcome,
+                                     outcome_at=now - timedelta(days=1),
+                                     decided_at=now - timedelta(days=3)))
+        session.add(DouyinLead(user_id=1, aweme_id=key, mark="m", title=key,
+                               share_count=sc, share_known=known, our_url=our,
+                               found_at=now - timedelta(days=2)))
+    session.commit()
+
+    out = ac.recompute_stale_quiet(session, 1, hot_min=100)
+    assert out["checked"] == 3, "missed 那条不许进重算范围"
+    assert out["cleared"] == 1 and out["rewritten"] == 1 and out["kept"] == 1
+    assert out["moved"] == 1, "假 quiet 但有 our_url ⇒ 其实是 moved"
+    labels = {r.item_key: r.outcome for r in session.query(AiFilterDecision).all()}
+    assert labels == {"a": "", "b": "quiet", "c": "moved", "d": "missed"}, labels
+
+
+def test_重算假quiet_干跑不写库(session) -> None:
+    """⚠️ 干跑必须是**显式参数**,不能靠外层 `rollback()`
+    (记忆 `sqlite-savepoint-releases-not-rollbacks`:函数内部 commit 时外层回滚无效)。"""
+    from datetime import timedelta
+
+    now = datetime.now()
+    session.add(AiFilterDecision(user_id=1, section="douyin_peer", item_key="a",
+                                 score=6, keep=True, outcome="quiet",
+                                 outcome_at=now - timedelta(days=1),
+                                 decided_at=now - timedelta(days=3)))
+    session.add(DouyinLead(user_id=1, aweme_id="a", mark="m", title="a",
+                           share_count=0, share_known=False, our_url="",
+                           found_at=now - timedelta(days=2)))
+    session.commit()
+
+    out = ac.recompute_stale_quiet(session, 1, hot_min=100, dry_run=True)
+    assert out["dry_run"] is True and out["cleared"] == 1
+    assert session.query(AiFilterDecision).one().outcome == "quiet", "干跑不许改库"
+
+
 # ------------------------------------------------ outcome 回验(2026-11-30)
 def test_outcome回填_只写有结果的行_不覆盖已判定的(session) -> None:
     """`outcome`/`outcome_at` 两列建了 31 天、**全库 0 行**(实测 1,887 条)。

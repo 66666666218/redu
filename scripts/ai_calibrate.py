@@ -38,6 +38,10 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="AI 分数线校准 / 历史回填")
     ap.add_argument("--backfill", action="store_true", help="给历史线索补 AI 分数")
     ap.add_argument("--apply", action="store_true", help="把校准结果写进 system_config")
+    ap.add_argument("--rewrite-quiet", action="store_true",
+                    help="一次性重算被缺转发字段污染的 quiet(只动 quiet 档)")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="与 --rewrite-quiet 配合:只报数字,不写库")
     ap.add_argument("--days", type=int, default=21)
     ap.add_argument("--user-id", type=int, default=1)
     args = ap.parse_args(argv)
@@ -52,6 +56,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.backfill:
             print("回填中(每批 40 条调用一次模型,约 1~4 分钟)…")
             print(ac.backfill(session, args.user_id, settings, days=args.days))
+        if args.rewrite_quiet:
+            hot = int(getattr(settings, "ai_calibration_hot_share", 100) or 100)
+            got = ac.recompute_stale_quiet(session, args.user_id, days=args.days,
+                                           hot_min=hot, dry_run=bool(args.dry_run))
+            print(("干跑(未写库):" if args.dry_run else "已写库:") + str(got))
+            if not args.dry_run:
+                session.commit()
 
         hot_min = int(getattr(settings, "ai_calibration_hot_share", 100) or 100)
         cov = ac.label_coverage(session, args.user_id, "douyin_peer", days=args.days)

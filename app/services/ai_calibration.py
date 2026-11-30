@@ -164,6 +164,31 @@ OUTCOME_RULE_SINCE = datetime(2026, 11, 30)
 OUTCOME_GRACE_HOURS = 24
 
 
+def _classify_outcome(keep: bool, our_url: str, share_count: int | None,
+                      share_known: bool | None, hot_min: int) -> str:
+    """一行的结果标签;**返回 `""` = 这一行**不知道**(不许写任何标签)。
+
+    抽成函数而不是写在循环里,是因为它现在有**两个调用方**(常规回验
+    `backfill_outcomes` 与一次性重算 `recompute_stale_quiet`)—— 两处各写一遍
+    就是本仓最忌讳的「两处真相」,而这里判错的代价是整条校准被喂假答案。
+    """
+    moved = bool(str(our_url or "").strip())
+    #: ★ 与 `known_share_filter` 同一把尺子:
+    #: · `share_known is False` —— 取数层这一轮确定没这个字段(CDP 卡只有点赞);
+    #: · `share_known is None` 且数为 0 —— 存量行,分不清"真 0"还是"缺字段"。
+    if not moved and (share_known is False
+                      or (share_known is None and int(share_count or 0) <= 0)):
+        return ""
+    if moved:
+        return "moved"
+    hot = int(share_count or 0) >= int(hot_min)
+    if hot and not bool(keep):
+        return "missed"        #: ★ 假阴:被挡掉、但其实很热 —— 分数线可能太高
+    if hot:
+        return "hot"
+    return "quiet"
+
+
 def backfill_outcomes(session, user_id: int, *, days: int = 21,
                       grace_hours: int = OUTCOME_GRACE_HOURS,
                       hot_min: int = 100) -> dict:
@@ -222,30 +247,82 @@ def backfill_outcomes(session, user_id: int, *, days: int = 21,
             #: 判定过、但线索表里已经没有这条(被"只入库可直取"那批闸丢掉)——
             #: 不知道结果就**不写**,留给下一轮(表会随同步补齐)。
             continue
-        moved = bool(str(ld.our_url or "").strip())
-        #: ★ **与 `known_share_filter` 同一把尺子**(别另立一套):
-        #: · `share_known is False` —— 这一轮确定没这个字段(CDP 卡只有点赞);
-        #: · `share_known is None` 且数为 0 —— 存量行,分不清"真 0"还是"缺字段"。
-        #: 两者都是"不知道",写成 quiet 会让假阴率系统性失真,且写完不再回验(锁死)。
-        #: (存量行 `None` 且**正数**才可信:正数只可能来自真给字段的路。)
-        if not moved and (ld.share_known is False
-                          or (ld.share_known is None and int(ld.share_count or 0) <= 0)):
+        label = _classify_outcome(row.keep, str(ld.our_url or ""), ld.share_count,
+                                  ld.share_known, hot_min)
+        if not label:
+            #: 不知道结果(**不知道 ≠ 没结果**)⇒ 不写,留给下一轮(同步/滚动后可能有真值)。
             n_unlabeled += 1
             continue
-        hot = int(ld.share_count or 0) >= int(hot_min)
-        if moved:
-            label = "moved"
-        elif hot and not bool(row.keep):
-            label = "missed"          #: ★ 假阴:被挡掉、但其实很热 —— 分数线可能太高
-        elif hot:
-            label = "hot"             #: 高分放行且热:正常正样本(与 heat_pairs 同口径)
-        else:
-            label = "quiet"
         row.outcome, row.outcome_at = label, now
         tally[label] += 1
     session.flush()
     return {"action": "ok", "checked": tally["moved"] + tally["hot"]
             + tally["missed"] + tally["quiet"], "unlabeled": n_unlabeled, **tally}
+
+
+def recompute_stale_quiet(session, user_id: int, *, days: int = 21,
+                          hot_min: int = 100, dry_run: bool = False) -> dict:
+    """**一次性**重算「被缺转发字段污染的 `quiet`」(2026-11-30,用户拍板「回写」)。
+
+    ## 为什么需要它
+
+    `backfill_outcomes` 的「写过不再改」是可复现纪律,但也意味着**上线前写坏的行
+    永远修不回来**。本机实测 314 条 `quiet` 里 **288 条**是「CDP 路没有转发字段」被
+    记成「没结果」的假负样本 —— 它们**不进** `heat_pairs`(那只认有标签的行),
+    所以不影响当前阈值;但它们在报表里让 `quiet` 档虚高,也挡住了"这条到底有没有结果"
+    的判断。
+
+    ## 只动一种行(判据写死,别放宽)
+
+    · 只取 `outcome == "quiet"`;`moved`/`hot`/`missed` 一律不碰
+      (`missed` 是"分数线太高"的唯一直接证据,重算它等于毁证据);
+    · 只取**没有真标签**的(判据与 `_classify_outcome` 同一把尺子);
+    · `dry_run=True` 时**不写库**。⚠️ 参数是显式的,不靠外层 `rollback()` ——
+      本仓栽过(`sqlite-savepoint-releases-not-rollbacks`):函数内部有 commit 时
+      外层回滚根本挡不住。
+    """
+    from app.db.models import AiFilterDecision, DouyinLead
+
+    cutoff = datetime.now() - timedelta(days=max(1, int(days)))
+    rows = session.scalars(select(AiFilterDecision).where(
+        AiFilterDecision.user_id == user_id,
+        AiFilterDecision.section == "douyin_peer",
+        AiFilterDecision.decided_at >= cutoff,
+        AiFilterDecision.outcome == "quiet")).all()
+    if not rows:
+        return {"action": "ok", "checked": 0, "rewritten": 0, "cleared": 0, "kept": 0}
+    keys = [r.item_key for r in rows]
+    leads = {str(x.aweme_id): x for x in session.scalars(select(DouyinLead).where(
+        DouyinLead.user_id == user_id,
+        DouyinLead.aweme_id.in_(keys))).all()}
+    #: 重算后**有真标签**的改成对应标签(quiet→hot/missed/moved);
+    #: **没有**真标签的**清空**成 `""`(未回验)—— 因为 quiet 是"量过且不热",
+    #: 而这批从来没量过。清空后**下一轮回填会重新算**(同步补齐后可能有真值)。
+    rewritten = cleared = kept = 0
+    tally = {"moved": 0, "hot": 0, "missed": 0, "quiet": 0}
+    now = datetime.now()
+    for row in rows:
+        ld = leads.get(str(row.item_key))
+        label = ("" if ld is None else
+                 _classify_outcome(row.keep, str(ld.our_url or ""), ld.share_count,
+                                   ld.share_known, hot_min))
+        if label == "quiet":
+            kept += 1                  #: 真量过且确实不热 —— 这条 quiet 是**对的**
+            continue
+        if not label:
+            cleared += 1
+            if not dry_run:
+                row.outcome, row.outcome_at = "", None
+            continue
+        rewritten += 1
+        tally[label] += 1
+        if not dry_run:
+            row.outcome, row.outcome_at = label, now
+    if not dry_run:
+        session.flush()
+    return {"action": "ok", "dry_run": bool(dry_run),
+            "checked": len(rows), "rewritten": rewritten, "cleared": cleared,
+            "kept": kept, **tally}
 
 
 def calibrate(session, user_id: int, section: str, settings, *, days: int = 21,
