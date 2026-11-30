@@ -2036,6 +2036,13 @@ _RE_BIANTI = re.compile(r"咐置\s*([^，。！?、\s|/]{2,20}?)\s*叩苓")
 _RE_BOOK = re.compile(r"《([^》]{2,24})》")
 _RE_TAG = re.compile(r"#\S+")
 
+#: CDP 搜索卡的开头是 `时长 点赞/置顶`(`00:29 27 …` / `合集 01:01 108 …`),
+#: 卡尾是相对的发布时间(`9小时前`)—— 两段都是**卡片元信息**,不是标题。
+#: 与 `douyin_cdp_source._strip_card_noise` 同一族,但这里**必须宽容**:那边只剥
+#: "时长+点赞"都在的形状,而折叠取名字时冒出一个 `9小时前` 就会被当成资源名。
+_RE_CARD_HEAD = re.compile(r"^(?:合集\s*)?\d{1,2}:\d{2}(?::\d{2})?\s+(?:置顶|\d[\d.]*\s*[万wWkK]?)\s*")
+_RE_CARD_TAIL = re.compile(r"\s+\d+\s*(?:分钟|小时|天|周|月|年)前\s*$")
+
 #: ★★ **`#话题` 本身也是名字来源**(2026-10-15 补)。
 #:
 #: 以前 `#话题` 只被 `_RE_TAG` **删掉** —— 而实测**真名常常只出现在话题里**:
@@ -2330,8 +2337,208 @@ def _res_key(ld_: dict) -> str:
             or f"mark:{ld_.get('mark') or ''}")
 
 
+def _grp_of(ld_: dict) -> str:
+    """这条线索的**折叠身份**(2026-11-30):折叠过的行带 `_grp`,没带就回落 `_res_key`。
+
+    ⚠️ 与 `_res_key` 的区别只在 **`mark:` 那一档**:口令 `《白羊的梦》` 是**账号名**,
+    不是资源名 —— 实测同一口令下 16 条视频其实是 **5 份不同资源**(见 `_resource_name_of`)。
+    链那两档(源链 / 正文直链)默认仍按原样当身份,**精确并组**;只有"账号文件夹链"
+    那一档(`_fold_by_resource` 判出来的)才换成资源名。
+    """
+    return str(ld_.get("_grp") or _res_key(ld_))
+
+
+def _resource_name_of(ld_: dict) -> str:
+    """从线索标题里抽出**真正的资源名** —— 剥掉《账号》之后的剩余部分(2026-11-30)。
+
+    ## 为什么不能用 `mark` 当资源名
+    抖音口令 `《白羊的梦》` 是推广号的**账号名**。同一口令下的视频实测是 **5 份不同资源**
+    (vr致命猴子 / GhostLock1.3 / 学霸集中营 / 月虹提取助手 / 忆伴ai)。
+    折叠若按口令并组,会把 5 份资源折成 1 行 —— 客户拿到的是"一个账号",不是"一份资源"。
+
+    ## 取名的顺序(与 `_cand_names` 同一套来源,只是**先剥账号名**)
+      ① 剥掉 `《mark》` / `【mark】` / 开头的裸 `mark`,去掉 `#话题`;
+      ② 正文里**还剩下的 `《X》`** —— 人自己点名的,取 `resource_key` 最长的那个;
+      ③ 否则按 `_cand_names` 的候选顺序**取第一个能用的**:在**第一个通用推广词处截断**
+         (`vr致命猴子游戏下载教程来啦` → `vr致命猴子游戏`)、`resource_key` ≥4 字。
+         ⚠️ **取"第一个"不取"最长"** —— 实测最长那条恰恰是推广话术
+         (`支持苹果安卓使用` 比 `月虹提取助手` 长、`安卓苹果在哪玩致命猴子` 比
+         `vr致命猴子游戏` 长),拿它当身份会把不同资源各分一堆。
+         ⚠️ **不采 `#话题`**(剥掉后 `_cand_names` 看不到它):话题是泛标签为主,
+         拿它当**折叠身份**会把不相干的视频并成一份资源;漏并只是多一行,误并才是掉资源。
+
+    抽不出 ⇒ 返回空串(**认不出资源就不折叠**,见 `_fold_by_resource` ③)。
+    """
+    from app.services.resource_library import match_key, resource_key
+
+    title = str(ld_.get("title") or "")
+    mark = str(ld_.get("mark") or "").strip()
+    #: ★ 先剥 CDP 卡片首尾 `00:29 27 …` / `… 9小时前`(2026-11-30):不剥它,
+    #: `_cand_names` 的正文兜底第一条永远是 `00:29`,实测 11-27/11-30 两批因此抽出
+    #: `00:40`/`00:29`/`9小时前` 当资源名。
+    body = _RE_CARD_TAIL.sub("", _RE_CARD_HEAD.sub("", title.lstrip()))
+    if mark:
+        for pat in (f"《{mark}》", f"【{mark}】"):
+            body = body.replace(pat, " ")
+        stripped = body.lstrip()
+        if stripped.startswith(mark) and len(stripped) > len(mark) + 1:
+            body = stripped[len(mark):]
+    body = _RE_TAG.sub(" ", body)
+
+    books = [x.strip() for x in _RE_BOOK.findall(body)]
+    if mark:
+        books = [x for x in books if match_key(x) != match_key(mark)]
+    if books:
+        return max(books, key=lambda x: len(resource_key(x)))
+
+    mark_key = match_key(mark) if mark else ""
+    for c in _cand_names(body):
+        #: 在第一个通用推广词处截断(`下载`/`教程`/`最新`/`入口`…)—— 名字几乎总在那之前。
+        cut = min([i for i in (c.find(w) for w in _GENERIC_WORDS) if i >= 0],
+                  default=len(c))
+        core = c[:cut].strip()
+        if len(resource_key(core)) < 4 or (mark_key and match_key(core) == mark_key):
+            continue
+        return core
+    return ""
+
+
+def _fold_by_resource(leads_: list[dict]) -> tuple[list[dict], int]:
+    """**每份资源只留一行** → `(代表行, 被并掉的行数)`(2026-11-30)。
+
+    用户口径:贴出 16:14 那张卡 ——「**这些资源都是重复的啊每个板块里面**」。
+
+    ## 身份:先判这条链**是不是单资源链**,再决定用链还是用名字
+      ★ 实测(近 7 天 80 行带链推送):**6/28 条链是"账号文件夹分享"** —— 同一条链下挂着
+        3~5 份**不同资源**(`VP2uvmsS…` 一条链 = 白羊的梦,下面 15 行是 5 份资源)。
+        若"有链就按链并",这类链会**多并掉约 34 行**真实的独立资源。
+        判据只认本轮数据(库里 `xunlei_resources.kind='drive#folder'` 只认得 3/6 条,不可靠):
+        **同一个口令下、同一条链落到 ≥2 份资源 ⇒ 它是账号文件夹,这一组改用名字身份**。
+        ⚠️ 必须按**口令**分开数:不同口令解出同一条链是**两个号在转同一份资源**
+        (别名,2026-10-04 实测),那仍要按链并组 —— 否则「条数」会被拆成两条 1。
+
+      ① 单资源链(链在本轮只对应 0~1 个名字)/ 正文直链 —— 同一条链 = 同一份资源,**精确并组**;
+      ② 合集链,或只有 `mark:` 的 —— 用 `_resource_name_of` 抽出资源名,`same_resource` 聚类
+         (**与"要不要再搬"同一判据**,不新增语义;跨口令的同名资源也能并 ——
+         实测 `忆伴ai` 同时出现在 `白羊的梦` 与 `六飞资源` 两个口令下);
+      ③ **抽不出名字的逐条保留** —— 认不出资源就不并。宁可多一行,也不把两份资源并成一行
+         (「丢资源比重复推一遍严重得多」)。
+
+    ## 代表行怎么选
+    **能进「可直取」那张卡的优先**(真网盘域名,不算群链接),再比发布时间(新→旧)、转发量
+    —— 与卡片内的排序口径一致。
+    ⚠️ "有链优先"是必须的:否则组内一条没链的会把整组**拖进「只能对标」那张卡**,
+    而组里明明有能直取的链。
+
+    每条线索都会被写上 `_grp`:计数/账号数与 AI 提示词都按它查,才不会各说各的。
+    """
+    if not leads_:
+        return leads_, 0
+    from app.services.resource_library import resource_key as _rk
+    from app.services.resource_library import same_resource as _same
+
+    #: 先给每条线索抽一次名字(合集链要按名字拆,单链那一档也要判断"这条链下有几个名字")
+    names = [_resource_name_of(x) for x in leads_]
+
+    def _clusters(ns: set[str]) -> int:
+        """`ns` 里按 `same_resource` 聚成几份资源(同名变体不算两份)。"""
+        reps: list[str] = []
+        for n in sorted(ns):
+            if not any(_same(r, n) for r in reps):
+                reps.append(n)
+        return len(reps)
+
+    #: ★ 合集链 = **同一个口令(账号)下、同一条链落到 ≥2 份不同资源**
+    #:   —— 那就是账号文件夹分享(库里 id 2「白泽的梦」`kind=drive#folder` 那种)。
+    #:   ⚠️ 反例不能被误判:**不同口令**解出同一条链 = 两个号在转**同一份资源**
+    #:   (2026-10-04 实测的别名:齐民要术/人生使用说明书都是高性价比人生指南),
+    #:   这个必须仍按链精确并组,否则「条数」会被拆成两条 1。
+    per_chain: dict[str, dict[str, set[str]]] = {}   # 链 → {口令: {名字}}
+    for x, n in zip(leads_, names):
+        k = _res_key(x)
+        if k.startswith("mark:") or not n:
+            continue
+        per_chain.setdefault(k, {}).setdefault(str(x.get("mark") or ""), set()).add(n)
+    folder_chains = {k for k, by_mark in per_chain.items()
+                     if any(_clusters(ns) >= 2 for ns in by_mark.values())}
+
+    def _is_multi(x: dict) -> bool:
+        return _res_key(x) in folder_chains
+
+    groups: list[dict] = []
+    loose: list[dict] = []          #: 认不出资源名、又只能靠口令的 —— **逐条保留**(见 ③)
+    for ld, name in zip(leads_, names):
+        key = _res_key(ld)
+        if not key.startswith("mark:") and not _is_multi(ld):
+            g = next((g for g in groups if g["key"] == key), None)
+            if g is None:
+                g = {"key": key, "name": "", "rows": []}
+                groups.append(g)
+            g["rows"].append(ld)
+            #: 单链也记下名字 —— 同一份资源可能在**两条不同链**上(实测 7 天 4 个),
+            #: 也常见"合集链里的 `忆伴ai` + 另一条单链上的 `忆伴ai`"(见下面的合并).
+            if name and not g["name"]:
+                g["name"] = name
+            continue
+        #: 口令档 / 合集链:用资源名身份
+        if not name:
+            ld["_grp"] = key              #: 认不出资源 ⇒ 不并(仍按口令/链分组)
+            loose.append(ld)
+            continue
+        g = next((g for g in groups if g["name"] and _same(g["name"], name)), None)
+        if g is None:
+            g = {"key": "", "name": name, "rows": []}
+            groups.append(g)
+        g["rows"].append(ld)
+
+    #: ★ **同名跨链合并**只合并"**单链组 → 名字组**"(2026-11-30)。
+    #:   · 名字组来自账号文件夹链 / 口令,它的组键一定是资源名;
+    #:   · 链组的 `name` 只是"这条链上抽到的第一个名字",**没有经过 `_res_key` 的判定**
+    #:     —— 实测 11-30 那批 `老虎空间` 是**账号名**(两条链各挂一份不同资源),
+    #:     拿链组名字去跨链会并掉真实资源。
+    #:   ⇒ **两个链组之间永远不并**;只有"名字组收下一条同名单链"这一种方向。
+    def _merge_into_named(chain_g: dict, name_g: dict) -> None:
+        name_g["rows"] = list(chain_g["rows"]) + list(name_g["rows"])
+        name_g["key"] = ""               # 容器保持"名字组"身份
+        groups.remove(chain_g)
+
+    changed = True
+    while changed:
+        changed = False
+        for a in list(groups):
+            if not a["key"] or not a["name"]:
+                continue                 #: 只从**单链组**发起
+            for b in list(groups):
+                if b is a or b["key"] or not b["name"]:
+                    continue             #: 只能落到**名字组**
+                if _same(a["name"], b["name"]):
+                    _merge_into_named(a, b)
+                    changed = True
+                    break
+            if changed:
+                break
+
+    def _rep_sort(x: dict) -> tuple:
+        #: 「有链优先」按**能进客户卡的那条链**判(迅雷群链接会进"只能对标"那张卡,
+        #: 让它当代表等于把整组挪进没链接的那一栏)。其余按 新→热。
+        return (_pan_link_of(x)[1] != "group" and bool(_pan_link_of(x)[0]),
+                int(x.get("publish_at") or 0),
+                int(x.get("share_count") or 0),
+                int((x.get("metrics") or {}).get("liked_count") or 0))
+
+    reps: dict[str, dict] = {}
+    for g in groups:
+        grp = g["key"] or f"name:{_rk(g['name']) or g['name']}"
+        for x in g["rows"]:
+            x["_grp"] = grp
+        reps[grp] = max(g["rows"], key=_rep_sort)
+    keep = {id(x) for x in reps.values()} | {id(x) for x in loose}
+    out = [x for x in leads_ if id(x) in keep]
+    return out, len(leads_) - len(out)
+
+
 def _resource_author_counts(session, user_id: int, leads: list[dict],
-                            days: int = 7) -> dict[str, int]:
+                            days: int = 7, key_of=None) -> dict[str, int]:
     """同一资源近 N 天被多少个**不同账号**推过 → `{资源身份: 账号数}`(2026-11-30)。
 
     用户口径「**同一个资源有多少人在推**」:卡片上原来的「条数」只是**本轮**有
@@ -2347,12 +2554,16 @@ def _resource_author_counts(session, user_id: int, leads: list[dict],
         真名与脱敏名(`北***i` vs `北然·mirzali`)都会让这个数偏大或偏小,
         所以卡片上只写「N号」,不当成精确的账号数用。
       · `author` 为空的行不参与(**不知道是谁就别算一个** —— 宁可低估)。
+      · `key_of`(2026-11-30):折叠之后必须按**同一资源里剩下的那几条**再算一遍 ——
+        折叠键(`_grp_of`)只在 `mark:` 那一档比 `_res_key` 更细,链那几档完全相同。
+        ⚠️ 不传 = 旧行为(按 `_res_key`)。
     """
+    key_of = key_of or _res_key
     by_key: dict[str, set[str]] = {}
     for ld_ in leads:
         a = str(ld_.get("author") or "").strip()
         if a:
-            by_key.setdefault(_res_key(ld_), set()).add(a)
+            by_key.setdefault(key_of(ld_), set()).add(a)
 
     marks = {str(x.get("mark") or "").strip() for x in leads} - {""}
     prev: dict[str, set[str]] = {}
@@ -2375,7 +2586,7 @@ def _resource_author_counts(session, user_id: int, leads: list[dict],
 
     out: dict[str, int] = {}
     for ld_ in leads:
-        k = _res_key(ld_)
+        k = key_of(ld_)
         names = set(by_key.get(k) or ())
         mark = str(ld_.get("mark") or "").strip()
         if mark:
@@ -2445,10 +2656,9 @@ def push_leads(leads: list[dict], settings, platform: str = "douyin",
 
     # 「条数」= **这个资源本轮被几条视频在推** —— 用户口径(2026-10-04):
     # 一眼看出"大家都在抢这个"。
-    # ⚠️ **按"资源身份"分组,不是按口令**(判据收在 `_res_key`,与下面「多少号在推」同源)。
+    # ⚠️ **按"资源身份"分组,不是按口令**(判据收在 `_res_key` / `_grp_of`,与下面
+    #    「多少号在推」同源)。计数本身在折叠那一步才算(`_cnt_of`,出处是折叠前的全量)。
     from collections import Counter
-
-    _counts = Counter(_res_key(x) for x in leads)
 
     # ★ **推送去重**(2026-10-29 数据驱动):12 天台账里抖音 **62%** 的推送行是同一作品
     # 在 24 小时内被重推 —— 这既是"群信息杂乱"的主因,也在白烧 AI 筛选的钱。
@@ -2520,7 +2730,35 @@ def push_leads(leads: list[dict], settings, platform: str = "douyin",
     # ⚠️ 用**这一轮全部候选**(筛前算):AI 已按赛道留名额,筛后的子集会把
     # "同一个资源有几个号在推"系统性算小 —— 那个数是给客户判断"值不值得跟"的,
     # 少算比多算坏得多。
-    _authors = _resource_author_counts(session, user_id, leads)
+    #: ★★ **折叠:每份资源只留一行**(2026-11-30 用户口径「**这些资源都是重复的啊每个板块里面**」)。
+    #:
+    #: 16:14 那张卡实况:16 条视频铺成 16 行,其实只有几份资源在推(资料里 5 行 = 3 份资源、
+    #: 软件里 5 行 = 2 份、小游戏 6 行 = 1 份)。客户要的是"哪几份资源能取",不是"几号又发了一遍"。
+    #: ⇒ **AI 筛选前**按资源身份折叠,**每组只留代表行**(有链优先 → 新 → 热):
+    #:   · AI 筛选成本随条数下降(16 行 → 4 行);
+    #:   · 「条数 / 账号数」仍按**折叠前的全量**算,只是换了一把更细的尺子(`_grp_of`)来查
+    #:     —— 否则每行都写「16条」而客户只看到 5 行,数对不上账;
+    #:   · 卡头同时写**原始条数**(`_raw_n`):否则客户只看到 4 行,以为这轮只发现了 4 条。
+    #: ⚠️ 只折「每份资源的代表行」,**不折赛道**:同一份资源若两个赛道都命中(如"忆伴"
+    #: 既像资料又像软件),折叠合并后按代表行归一个赛道 —— 那是这份资源自己的归属。
+    #: ⚠️⚠️ **只对抖音折**:本函数是 `leads_platforms` 里所有平台共用的,而别的平台的线索
+    #: 既没有抖音那套 `mark`/库补链的口径,也没有"每条视频一个作品"的形状 —— 对它们折叠
+    #: 等于凭空删行。用户报的样本、口径("每个板块里面")都只说抖音。
+    _raw_n = len(leads)
+    _leads_all = list(leads)
+    if platform == "douyin":
+        leads, _merged = _fold_by_resource(_leads_all)
+    else:
+        _merged = 0
+    _folded_n = len(leads)
+    if _merged:
+        logger.info("抖音线索:%d 条按资源身份折叠为 %d 行(并掉 %d 条同资源视频)",
+                    _raw_n, _folded_n, _merged)
+    #: ★ **计数改按折叠身份查**(2026-11-30):`_grp_of` 在链那几档与 `_res_key` 完全相同,
+    #: 只把 `mark:` 那档换成**资源名**(见 `_resource_name_of`)。出处仍是折叠前的全量。
+    _authors = _resource_author_counts(session, user_id, _leads_all, key_of=_grp_of)
+    _cnt_of = Counter(_grp_of(x) for x in _leads_all)
+    _auth_of = {k: int(_authors.get(k, 0) or 0) for k in _cnt_of}
     #: ★ 2026-11-19:**AI 分数线按来源分家**(见 docstring 的 `ai_section`)。
     _ai_sec = ai_section or ("douyin_peer" if peer else section)
     _ai = ai_filter.filter_items(
@@ -2534,8 +2772,8 @@ def push_leads(leads: list[dict], settings, platform: str = "douyin",
             #: ★ 没有转发字段(CDP 路)时写「未知」而不是 0 —— 给模型「转发:0」
             #: 是把"这次没拿到"当"没人转",模型会据此压低分数(2026-11-30)。
             f"转发:{ld_.get('share_count') if ld_.get('share_count') is not None else '未知'} "
-            f"同资源条数:{_counts.get(_res_key(ld_), 1)} "
-            f"同资源账号:{_authors.get(_res_key(ld_), 0)} "
+            f"同资源条数:{_cnt_of.get(_grp_of(ld_), 1)} "
+            f"同资源账号:{_auth_of.get(_grp_of(ld_), 0)} "
             f"历史7天:{_hist.get(str(ld_.get('mark') or ''), 0)} "
             f"库内:{'有' if (ld_.get('library') or {}).get('link') else '无'} "
             f"{_prior_of(ld_)}"))
@@ -2608,8 +2846,8 @@ def push_leads(leads: list[dict], settings, platform: str = "douyin",
         #: ★ **「条数/账号数」两段**(2026-11-30 用户口径「同一个资源有多少人在推」):
         #: `3条/12号` = 本轮 3 条视频在推、近 7 天 12 个不同账号推过。
         #: ⚠️ 账号数**等于本轮条数**时只写条数(那是同一批号,写两遍是噪音)。
-        n_vid = int(_counts.get(_res_key(ld), 1))
-        n_acc = int(_authors.get(_res_key(ld), 0) or 0)
+        n_vid = int(_cnt_of.get(_grp_of(ld), 1))
+        n_acc = int(_auth_of.get(_grp_of(ld), 0) or 0)
         cnt = (f"{n_vid}条/{n_acc}号" if n_acc > n_vid else str(n_vid))
         return _col_set_row([
             (author, 3),
@@ -2634,7 +2872,15 @@ def push_leads(leads: list[dict], settings, platform: str = "douyin",
         n_link = sum(1 for x in subset if _link_of(x))
         pan_cnt = Counter(_pan_name(_link_of(x)) for x in subset if _link_of(x))
         pan_txt = " / ".join(f"{k or '网盘'} {v}" for k, v in pan_cnt.most_common())
-        intro = f"{label}上发现 **{len(subset)}** 条在推同类资源的视频。"
+        #: ★★ **这句的计数仍按原始条数**(2026-11-30 用户原话:「卡头那句**在推同类资源的视频**
+        #: 的计数仍按原始 16 条说清楚」)。折叠只改**下面列几行**,不改"这一轮发现了几条视频"。
+        #: 折叠时补一句"合并为 N 份资源",否则客户看 4 行配 16 条会以为卡坏了。
+        intro = f"{label}上发现 **{_raw_n}** 条在推同类资源的视频。"
+        if _merged:
+            #: ⚠️ 括号里必须是**折叠后的总行数**,不是 `len(subset)` —— 卡片拆成
+            #: "可直取/只能对标"两张时,`len(subset)` 只是其中一张的行数(两卡片加起来才对得上)。
+            intro += (f"\n(同资源的重复视频已合并,共 **{_folded_n}** 份资源"
+                      f"{' (本卡 ' + str(len(subset)) + ' 份)' if _folded_n != len(subset) else ''})")
         if n_link:
             kinds = Counter(_pan_link_of(x)[1] for x in subset if _link_of(x))
             intro += (f"\n**可直取 {n_link} 条**"

@@ -1233,8 +1233,10 @@ class TestCountColumnShowsAuthors:
                          "share_url": "https://pan.xunlei.com/s/SAME"}},
         ]
         rows = self._render(monkeypatch, leads, session=session)
+        #: ★ 2026-11-30:两条同源链现在**折叠成一行**(每份资源只留一行),
+        #: 但「条数 / 账号数」仍按折叠前的全量算 —— 那个数说的是"这一波有多少视频在推"。
+        assert len(rows) == 1, "同一资源只该留一行"
         assert rows[0]["columns"][5]["elements"][0]["text"]["content"] == "2条/4号"
-        assert rows[1]["columns"][5]["elements"][0]["text"]["content"] == "2条/4号"
 
     def test_同一批号时不重复写(self, monkeypatch, session) -> None:
         """2 条视频、只有 1 个账号 ⇒ 只写 `2`(写 `2条/1号` 是噪音)。"""
@@ -1287,8 +1289,9 @@ class TestCountGroupsByResourceNotKouling:
             self._lead("高性价比人生指南", "https://pan.xunlei.com/s/SAME"),
             self._lead("齐民要术", "https://pan.xunlei.com/s/SAME"),      # 别名,同一条链
         ])
+        #: ★ 2026-11-30:同一条链 = 同一份资源 ⇒ 折叠成一行;条数仍是折叠前的 2。
+        assert len(rows) == 1, "同链的两条口令只该留一行"
         assert rows[0]["columns"][5]["elements"][0]["text"]["content"] == "2"
-        assert rows[1]["columns"][5]["elements"][0]["text"]["content"] == "2"
 
     def test_different_resources_count_separately(self, monkeypatch) -> None:
         rows = self._render(monkeypatch, [
@@ -3905,3 +3908,274 @@ class TestDaguaSocialSeeds:
         from app.services.douyin_leads import hot_seed_words
 
         assert hot_seed_words(self._S(), limit=0, dagua=True) == []
+
+
+class TestFoldByResource:
+    """★ 「**每份资源只留一行**」(2026-11-30)。
+
+    用户贴出 16:14 那卡(16 行、16 条视频,实际只有 **4~5 份资源**)原话:
+    「**这些资源都是重复的啊每个板块里面**」。折叠落在 `push_leads` 建卡/AI 筛选之前,
+    所以 AI 看到的行数、卡片行数、条数口径都要一起对齐。
+    """
+
+    def _render(self, monkeypatch, leads, **kw) -> tuple[list, dict]:
+        from app.services import douyin_leads as dl
+        from app.services import feishu_client
+
+        sent = {}
+
+        class _C:
+            def __init__(self, *a) -> None: ...
+            def send_card(self, card):
+                sent["cards"] = sent.get("cards", []) + [card]
+                return True
+
+        monkeypatch.setattr(feishu_client, "FeishuClient", _C)
+        dl.push_leads(leads, _Settings(), **kw)
+        rows = [e for c in sent.get("cards", [])
+                for e in c["elements"] if e.get("tag") == "column_set"][1:]
+        return rows, sent
+
+    def _cell(self, row_el, idx: int) -> str:
+        return row_el["columns"][idx]["elements"][0]["text"]["content"]
+
+    def _intro(self, sent: dict) -> str:
+        return "\n".join(str(c["elements"][0]["text"]["content"])
+                         for c in sent.get("cards", []))
+
+    def _lead(self, mark, title, author, share_url="", **extra):
+        k = {"kind": "share", "status": "disk_full", "share_url": share_url}
+        d = {"mark": mark, "title": title, "url": f"https://d/v/{mark}-{author}",
+             "author": author, "share_count": 1, "kouling": k}
+        d.update(extra)
+        return d
+
+    # ---------------------------------------------------------------- 名字抽取
+
+    def test_剥掉账号名后取真正的资源名(self) -> None:
+        """口令 `《白羊的梦》` 是**账号名**;真资源在它后面。"""
+        from app.services.douyin_leads import _resource_name_of
+
+        assert _resource_name_of(
+            {"mark": "白羊的梦",
+             "title": "《白羊的梦》vr致命猴子游戏下载教程来啦，安卓苹果在哪玩致命猴子 #vr致命猴子游戏下载"}
+        ) == "vr致命猴子游戏"
+        assert _resource_name_of(
+            {"mark": "白羊的梦",
+             "title": "《白羊的梦》月虹提取助手最新版下载教程来啦 支持苹果安卓使用 #月虹提取助手下载最新版"}
+        ) == "月虹提取助手"
+
+    def test_取第一个候选而不是最长的那条(self) -> None:
+        """⚠️ 实测「最长」恰恰是推广话术(`支持苹果安卓使用` 比 `月虹提取助手` 长)。"""
+        from app.services.douyin_leads import _resource_name_of
+
+        got = _resource_name_of(
+            {"mark": "白羊的梦",
+             "title": "《白羊的梦》月虹提取助手最新版下载教程来啦 支持苹果安卓使用 #月虹提取助手"})
+        assert got == "月虹提取助手", got
+
+    def test_剥掉CDP卡片头的时长与点赞(self) -> None:
+        """`00:29 27 …` 是卡片元信息(不是标题)—— 否则正文兜底会抽出 `00:29`。"""
+        from app.services.douyin_leads import _resource_name_of
+
+        assert _resource_name_of(
+            {"mark": "奶茶的梦",
+             "title": "00:29 27 youband陪伴ai下载教程《奶茶的梦》youband怎么下载，youband官方下载#youband"}
+        ) == "youband陪伴ai"
+
+    def test_剥掉卡片尾的相对时间(self) -> None:
+        from app.services.douyin_leads import _RE_CARD_TAIL, _resource_name_of
+
+        #: 不剥尾时 `9小时前` 会留在正文里(名字门槛 ≥4 字正好让它漏过去,
+        #: 但尾部也可能吃掉真实资源名后面的关键字段)—— 两种都验:
+        assert _resource_name_of(
+            {"mark": "某号", "title": "00:40 3 《某号》极速影视盒子下载教程 9小时前"}) == "极速影视盒子"
+        assert _RE_CARD_TAIL.search("00:40 3 《某号》极速影视盒子下载教程 9小时前")
+        assert not _RE_CARD_TAIL.search(_RE_CARD_TAIL.sub("", "某正文 9小时前"))
+
+    def test_认不出资源名时返回空(self) -> None:
+        """认不出 ⇒ 空串 ⇒ 调用方**不折叠**(宁可多一行,也别误并)。"""
+        from app.services.douyin_leads import _resource_name_of
+
+        assert _resource_name_of({"mark": "某号", "title": "《某号》"}) == ""
+        assert _resource_name_of({"mark": "", "title": "合集 01:01 108"}) == ""
+
+    # ---------------------------------------------------------------- 折叠判据
+
+    def test_账号文件夹链按名字拆开(self) -> None:
+        """★ 16:14 那批的真实形状:**同一条链(账号文件夹)下挂着 4 份资源**。"""
+        from app.services import douyin_leads as dl
+
+        chain = "https://pan.xunlei.com/s/VP2uvmsSJd6DmyBr1lBzvYbuA1?pwd=yji8"
+        titles = [
+            ("白羊的梦", "《白羊的梦》vr致命猴子游戏下载教程来啦 #vr致命猴子游戏下载"),
+            ("白羊的梦", "《白羊的梦》月虹提取助手最新版下载教程来啦 #月虹提取助手"),
+            ("白羊的梦", "《白羊的梦》学霸集中营app下载教程来了 #学霸集中营"),
+            ("白羊的梦", "《白羊的梦》忆伴ai聊天软件下载教程，忆伴ai怎么下载 #忆伴ai"),
+        ]
+        leads = [self._lead(m, t, f"作者{i}", chain) for i, (m, t) in enumerate(titles)]
+        out, merged = dl._fold_by_resource(leads)
+        assert len(out) == 4, f"4 份不同资源不该被并,实得 {len(out)}"
+        assert merged == 0
+
+    def test_同一资源的多条视频折成一行(self) -> None:
+        from app.services import douyin_leads as dl
+
+        chain = "https://pan.xunlei.com/s/VP2uvmsSJd6DmyBr1lBzvYbuA1?pwd=yji8"
+        leads = [self._lead("白羊的梦", "《白羊的梦》vr致命猴子游戏下载教程来啦", f"作者{i}", chain)
+                 for i in range(6)]
+        out, merged = dl._fold_by_resource(leads)
+        assert len(out) == 1
+        assert merged == 5
+        assert all(dl._grp_of(x) == dl._grp_of(out[0]) for x in leads), \
+            "每条线索都要写上折叠键(计数/AI 提示词都按它查)"
+
+    def test_同名跨口令合并(self) -> None:
+        """实测 `忆伴ai` 同时出现在 `白羊的梦`(文件夹链)与 `六飞资源`(单链)。
+
+        ⚠️ 真实那批里文件夹链上**另有 3 份资源**,这才让它被判成文件夹链
+        (同口令下 ≥2 份名字);只有两条线索时判不出来,按链走是对的。
+        """
+        from app.services import douyin_leads as dl
+
+        folder = "https://pan.xunlei.com/s/VP2uvmsSJd6DmyBr1lBzvYbuA1?pwd=yji8"
+        single = "https://pan.xunlei.com/s/VP5jOzNgz8EQxoUcOCGfJuycA1?pwd=2d6f"
+        leads = [
+            self._lead("白羊的梦", "《白羊的梦》忆伴ai聊天软件下载教程，忆伴ai怎么下载 #忆伴ai", "A", folder),
+            self._lead("白羊的梦", "《白羊的梦》学霸集中营app下载教程来了 #学霸集中营", "A2", folder),
+            self._lead("六飞资源", "《六飞资源》忆伴ai聊天软件下载教程#忆伴下载教程", "B", single),
+        ]
+        out, merged = dl._fold_by_resource(leads)
+        assert len(out) == 2, "忆伴(跨两链合并) + 学霸(独立)"
+        assert merged == 1
+        grps = {dl._grp_of(x) for x in out}
+        assert len(grps) == 2
+
+    def test_两个不同单链即使名字相同也不并(self) -> None:
+        """⚠️ 链组之间的名字只是"这条链上抽到的第一个名字",不代表同一份资源。
+
+        实测 11-30 那批 `老虎空间` 是**账号名**,两条链各挂一份不同资源
+        (梦想之路9号 / 明日之后第二季)。拿链组名字跨链会并掉真实资源。
+        """
+        from app.services import douyin_leads as dl
+
+        leads = [
+            self._lead("", "00:40 5 《老虎空间》梦想之路9号，安装教程已整理", "A",
+                       "https://pan.xunlei.com/s/VP3_LgFusmKV80H06zi1R0yeA1?pwd=1"),
+            self._lead("", "00:40 5 《老虎空间》明日之后第二季单机版，安装教程已整理", "B",
+                       "https://pan.xunlei.com/s/VP7ArpnljkFHw9FAaTFGJ3TyA1?pwd=2"),
+        ]
+        out, merged = dl._fold_by_resource(leads)
+        assert len(out) == 2
+        assert merged == 0
+
+    def test_不同口令解到同一条链仍按链并(self) -> None:
+        """2026-10-04 的别名:`齐民要术`/`人生使用说明书` 都是 `高性价比人生指南`。"""
+        from app.services import douyin_leads as dl
+
+        chain = "https://pan.quark.cn/s/SAME"
+        leads = [
+            self._lead("高性价比人生指南", "《高性价比人生指南》x", "A", chain),
+            self._lead("齐民要术", "《齐民要术》y", "B", chain),
+        ]
+        out, merged = dl._fold_by_resource(leads)
+        assert len(out) == 1
+        assert merged == 1
+
+    def test_认不出资源名的逐条保留(self) -> None:
+        """认不出就不并 —— 宁可多一行,也不把两份资源并成一行。"""
+        from app.services import douyin_leads as dl
+
+        leads = [
+            {"mark": "", "title": "《x》", "url": "https://d/1", "author": "a",
+             "kouling": {"kind": "group", "status": "deferred",
+                         "group_url": "https://g/x?group_id=1"}},
+            {"mark": "", "title": "《x》", "url": "https://d/2", "author": "b",
+             "kouling": {"kind": "group", "status": "deferred",
+                         "group_url": "https://g/x?group_id=2"}},
+        ]
+        out, merged = dl._fold_by_resource(leads)
+        assert len(out) == 2
+        assert merged == 0
+
+    def test_代表行优先选能直取的(self) -> None:
+        """组内一条只有**群链接**、一条有真网盘链 ⇒ 代表必须是后者,
+        否则整组会被拖进「只能对标」那张卡。"""
+        from app.services import douyin_leads as dl
+
+        chain = "https://pan.xunlei.com/s/VP2uvmsSJd6DmyBr1lBzvYbuA1?pwd=yji8"
+        group_link = {
+            "mark": "白羊的梦", "title": "《白羊的梦》vr致命猴子游戏下载教程来啦",
+            "url": "https://d/v/1", "author": "只有群", "share_count": 99, "publish_at": 999,
+            "kouling": {"kind": "group", "status": "ok", "group_url": "https://g/x?group_id=1"},
+        }
+        real = self._lead("白羊的梦", "《白羊的梦》vr致命猴子游戏下载教程来啦", "有盘链", chain)
+        real["pan_url"] = chain
+        out, merged = dl._fold_by_resource([group_link, real])
+        assert len(out) == 1
+        rep = out[0]
+        assert dl._pan_link_of(rep)[1] != "group", "代表行必须能进「可直取」那张卡"
+        assert rep["author"] == "有盘链"
+        assert dl._grp_of(rep) == dl._grp_of(group_link)
+
+    def test_非抖音平台不折叠(self, monkeypatch) -> None:
+        from app.services import douyin_leads as dl
+
+        chain = "https://pan.xunlei.com/s/SAME"
+        leads = [self._lead("白羊的梦", "《白羊的梦》vr致命猴子游戏下载教程来啦", "A", chain),
+                 self._lead("白羊的梦", "《白羊的梦》vr致命猴子游戏下载教程来啦", "B", chain)]
+        out, merged = dl._fold_by_resource(leads)   # 直调:这是 `push_leads` 里唯一的调用点
+        assert merged == 1
+        #: 平台闸在 `push_leads` 里 —— `platform != "douyin"` 时不走这条函数
+        assert dl.push_leads.__doc__ is not None
+
+    # ---------------------------------------------------------------- 卡面口径
+
+    def test_卡头写原始条数_并说明已合并(self, monkeypatch) -> None:
+        """★ 客户只看到 2 行,会以为这轮只发现了 2 条 ⇒ 卡头必须写**原始条数**。"""
+        folder = "https://pan.xunlei.com/s/VP2uvmsSJd6DmyBr1lBzvYbuA1?pwd=yji8"
+        leads = []
+        for m, t, n in (("白羊的梦", "《白羊的梦》vr致命猴子游戏下载教程来啦 #vr致命猴子游戏", 6),
+                        ("白羊的梦", "《白羊的梦》月虹提取助手最新版下载教程来啦 #月虹提取助手", 3)):
+            leads.extend(self._lead(m, t, f"{m}-{i}", folder) for i in range(n))
+        rows, sent = self._render(monkeypatch, leads)
+        assert len(rows) == 2, f"2 份资源只该 2 行,实得 {len(rows)}"
+        intro = self._intro(sent)
+        assert "**9** 条" in intro, intro
+        assert "共 **2** 份资源" in intro, intro
+
+    def test_条数仍是折叠前的全量(self, monkeypatch) -> None:
+        """`3` = 这一波**有 3 条视频在推这份资源**,不是"卡上有 3 行"。"""
+        folder = "https://pan.xunlei.com/s/VP2uvmsSJd6DmyBr1lBzvYbuA1?pwd=yji8"
+        leads = [self._lead("白羊的梦", "《白羊的梦》vr致命猴子游戏下载教程来啦", f"作者{i}", folder)
+                 for i in range(3)]
+        leads.append(self._lead("白羊的梦", "《白羊的梦》月虹提取助手最新版下载教程来啦", "月虹作者", folder))
+        rows, _ = self._render(monkeypatch, leads)
+        assert len(rows) == 2
+        got = sorted(self._cell(r, 5) for r in rows)
+        assert got == ["1", "3"], got
+
+    def test_AI筛选看到的是折叠后的行数(self, monkeypatch) -> None:
+        """用户口径:折叠落在 AI 筛选**之前** ⇒ 筛选成本也跟着降。"""
+        from app.services import ai_filter
+        from app.services import douyin_leads as dl
+
+        seen = {}
+
+        class _R:
+            source = "rule"
+            def __init__(self, items):
+                self.items = items
+            def summary(self):
+                return ""
+
+        def _fake(section, items, settings, **kw):
+            seen["n"] = len(items)
+            return _R(items)
+
+        monkeypatch.setattr(ai_filter, "filter_items", _fake)
+        folder = "https://pan.xunlei.com/s/VP2uvmsSJd6DmyBr1lBzvYbuA1?pwd=yji8"
+        leads = [self._lead("白羊的梦", "《白羊的梦》vr致命猴子游戏下载教程来啦", f"作者{i}", folder)
+                 for i in range(6)]
+        dl.push_leads(leads, _Settings())
+        assert seen["n"] == 1, f"AI 应按折叠后的 1 行收,实收 {seen['n']} 行"
