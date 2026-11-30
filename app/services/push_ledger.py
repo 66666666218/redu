@@ -32,6 +32,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -65,7 +66,8 @@ _FLAT_METRIC_KEYS = ("play_count", "liked_count", "collected_count", "comment_co
 
 #: 各键的取值长度上限(表字段就这么宽;超了要**截断**而不是让 INSERT 抛)
 _LIMITS = {"section": 32, "item_key": 255, "title": 255, "url": 500, "pan_url": 500,
-           "pan_id": 255, "pan_type": 16, "author": 64, "metrics": 255}
+           "src_pan_url": 500, "pan_id": 255, "pan_type": 16, "author": 64,
+           "metrics": 255}
 
 #: 盘链身份判定时**要保留**的查询参数:只有提取码会改变"能不能打开",
 #: 其余(`utm_*`/`entry`/`share_token` 之类)同一份资源的写法差异很大,算噪声。
@@ -224,6 +226,13 @@ def _norm_item(it: dict, section: str) -> dict[str, Any] | None:
     if link:
         pan_url = pan_url or _first(link, _PAN_KEYS)
         url = url or _first(link, _URL_KEYS)
+    #: ★★ **源链单独记一列**(2026-11-30):`pan_url` 只记我方链(`_my_of`),转存一断
+    #: 它就恒空 —— 台账显示「wechat 带盘率 0%」,而同期 76% 的文章本身带源盘链。
+    #: 那一列量的是**转存覆盖率**,不是"有没有资源";客户看到的也是两条不同的链。
+    #: ⚠️ 只有显式给了源链键的链(现在只有公众号)会有值;别的板块
+    #: `pan_url` 本来就是源链,再抄一份没有意义 ⇒ 留空(统计按 `pan_url` 回连)。
+    src_pan_url = (_first(it, _SRC_PAN_KEYS) or _first(link, _SRC_PAN_KEYS)) \
+        if _has_src_key(it) else ""
     if not title and not url and not pan_url:
         return None                       #: 什么都没有 ⇒ 这行记了也没法在日结里显示
     item_key = _first(it, _KEY_KEYS) or title or url
@@ -241,6 +250,8 @@ def _norm_item(it: dict, section: str) -> dict[str, Any] | None:
         "title": title[: _LIMITS["title"]],
         "url": url[: _LIMITS["url"]],
         "pan_url": pan_url[: _LIMITS["pan_url"]],
+        #: 源链(我方能转存的来源;转存断档时它就是客户唯一能看到的那条链)。
+        "src_pan_url": src_pan_url[: _LIMITS["src_pan_url"]],
         #: 判重身份(源链优先;见 `_pan_id_of` 的取舍)。**没有就留空** ——
         #: 空串让读取端回落到 `pan_url`,而不是把"没盘链"当成一种身份。
         "pan_id": _pan_id_of(it)[: _LIMITS["pan_id"]],
@@ -992,6 +1003,58 @@ def _heat(metrics: str) -> int:
         return 0
 
 
+def _backfill_src(session: Session, user_id: int, items: list[dict]) -> None:
+    """★★ **存量行回连源链**(2026-11-30):`src_pan_url` 是新增列,上线前的行只能是空串。
+
+    而日结画的是**过去的窗口**(昨天/过去 7 天)—— 上线当天的日结恰好整窗都是存量行,
+    「有资源、只是还没转存」那批在卡上又被打回 `—`,这次改动就等于没上。
+    ⇒ 只对**没有我方链、也没有源链**的行,按 `item_key` = `art{id}` 回连
+      `WechatArticle.pan_urls` 取第一条(与 `_listen` 当时写台账用的是同一个取法)。
+
+    ## 为什么不在 `build()` 里无条件回连
+
+    · 只补**公众号**那一种 `item_key`(别的板块的 `pan_url` 本来就是源链,没有"缺"这回事);
+    · 每行只查一次、且**只在全空时**查 —— 新行(有 `src_pan_url`)一条 SQL 都不发;
+    · 查不到就留空(文章被清理 / 库里没这条)⇒ 渲染退回原来的「· —」,不会造假链。
+
+    ⚠️ 这是**读侧补偿**,不写库:台账是只增不改的流水,回连只是"当时那张卡上还有一条链"。
+    """
+    want = []
+    for g in items:
+        if str(g.get("pan_url") or "") or str(g.get("src_pan_url") or ""):
+            continue
+        k = str(g.get("item_key") or "")
+        if k.startswith("art") and k[3:].isdigit():
+            want.append(int(k[3:]))
+    if not want:
+        return
+    from app.db.models import WechatArticle
+
+    rows = session.execute(select(WechatArticle.id, WechatArticle.pan_urls).where(
+        WechatArticle.user_id == user_id,
+        WechatArticle.id.in_(want))).all()
+    src_of = {int(i): str(p or "") for i, p in rows}
+    for g in items:
+        k = str(g.get("item_key") or "")
+        if not k.startswith("art") or not k[3:].isdigit():
+            continue
+        if str(g.get("pan_url") or "") or str(g.get("src_pan_url") or ""):
+            continue
+        raw = src_of.get(int(k[3:]), "")
+        for line in raw.splitlines():
+            #: 与 `wechat._listen._first_pan_link` 同一条正则(盘链形态只有这一份出处)
+            m = _PAN_URL_LINE_RE.search(line)
+            if m:
+                g["src_pan_url"] = m.group(0)
+                break
+
+
+#: 盘链的形态正则(与 `wechat._text._MY_LINK_RE` 同一套;这里只取 URL 本体)
+_PAN_URL_LINE_RE = re.compile(
+    r"https?://pan\.quark\.cn/s/[0-9A-Za-z]+"
+    r"|https?://pan\.baidu\.com/s/[0-9A-Za-z_\-]+")
+
+
 def window(session: Session, user_id: int, section: str, since: datetime,
            until: datetime, top: int = 0) -> dict:
     """读一个窗口 → 按**资源身份**聚合后的清单。
@@ -1020,7 +1083,8 @@ def window(session: Session, user_id: int, section: str, since: datetime,
         if g is None:
             agg[key] = {
                 "item_key": r.item_key, "title": r.title, "url": r.url,
-                "pan_url": r.pan_url, "pan_type": r.pan_type, "author": r.author,
+                "pan_url": r.pan_url, "src_pan_url": r.src_pan_url,
+                "pan_type": r.pan_type, "author": r.author,
                 "metrics": r.metrics, "pushes": 1,
                 "first": r.pushed_at, "last": r.pushed_at,
             }
@@ -1028,10 +1092,16 @@ def window(session: Session, user_id: int, section: str, since: datetime,
         g["pushes"] += 1
         g["last"] = r.pushed_at
         #: 后来的行**只补空位**,不覆盖 —— 先出现的那份信息通常是"第一次发现它"时的原话
-        for f in ("title", "url", "pan_url", "pan_type", "author", "metrics"):
+        for f in ("title", "url", "pan_url", "src_pan_url", "pan_type", "author", "metrics"):
             if not g.get(f) and r.__getattribute__(f):
                 g[f] = r.__getattribute__(f)
     items = list(agg.values())          #: 字典保序 = **首次出现顺序**(rows 已按 pushed_at asc 取)
+    #: ★★ 2026-11-30:存量行(上线前记的)没有 `src_pan_url` ⇒ 回连文章表补上。
+    #: 只在**两条链都空**的行上查,且只认 `art{id}`(公众号)那一种 item_key。
+    try:
+        _backfill_src(session, user_id, items)
+    except Exception:  # noqa: BLE001 - 回连是旁路,查库失败就按原样渲染(日结不许因此不发)
+        logger.warning("日结:存量行回连源链失败,按原样输出", exc_info=True)
     #: ★★ 2026-10-26 **排序改成热度优先**(用户口径:「每日总结里按热度排序,让用户更好的观看」)。
     #: 原来是 `pushes` 主导 —— 但 `pushes` 是**我们自己推送了几次**(自家行为),
     #: 不是"这件事有多火";客户翻日结想看的是「昨天什么在火」,不是「我们重复推了谁」。
@@ -1079,7 +1149,15 @@ def cross_section_summary(session: Session, user_id: int, since: datetime,
     实测跨板块重复 **0 条**(不同平台抄的是同一份资源,标题各不相同)——
     拿它聚合会得到一张恒空的表。
 
-    返回 `{"rows","pan_rows","pans","cross","cross_rows","by_section"}`:
+    ## ★★ 身份取 `pan_id` 优先(2026-11-30)
+
+    公众号那条链的 `pan_url` 只记**我方链**,转存一断它就恒空 —— 盘满那几天
+    这个板块在这张表上**整片消失**(看起来像"公众号没有资源",其实是"资源还没转存")。
+    `pan_id` 记的是**源链身份**,断档期照样有值 ⇒ 身份按 `pan_id` 取,回落 `pan_url`,
+    与 `recent_pan_map` / `cross_section_seen` **同一把尺子**。
+    `src_only_rows` 单独报出来 —— 报表能一眼看出这批是"有资源、还没转存"。
+
+    返回 `{"rows","pan_rows","pans","cross","cross_rows","by_section","src_only_rows"}`:
       · `rows` = 窗口内台账总行;`pan_rows` = 其中**带盘**的行;
       · `pans` = 不同盘链数;`cross` = 跨 ≥`min_sections` 个板块的盘链清单
         (按板块数降序、行数降序);`cross_rows` = 这些盘链占了多少行;
@@ -1097,13 +1175,19 @@ def cross_section_summary(session: Session, user_id: int, since: datetime,
     agg: dict[str, dict] = {}
     by_section: dict[str, dict] = {}
     pan_rows = 0
+    src_only_rows = 0
     for r in rows:
         sec = r.section or ""
         s = by_section.setdefault(sec, {"rows": 0, "pans": set()})
         s["rows"] += 1
-        k = pan_key(r.pan_url or "")
+        #: ★★ 2026-11-30:身份先取 `pan_id`(源链优先,公众号那条链**转存断档期它照样有值**),
+        #: 没有才回落 `pan_url`。只认 `pan_url` 时,盘满那几天 `wechat` 整片从这张表里消失
+        #: ⇒ 内部的「跨板块重复」报表会把 48 行/天的公众号资源**悄悄少算**(不是没重复,是看不见)。
+        k = (r.pan_id or "").strip() or pan_key(r.pan_url or "")
         if not k:
             continue
+        if not str(r.pan_url or "").strip():
+            src_only_rows += 1      #: 只有源链的行 —— 让报表能说清"这批还没转存"
         pan_rows += 1
         s["pans"].add(k)
         g = agg.get(k)
@@ -1124,6 +1208,8 @@ def cross_section_summary(session: Session, user_id: int, since: datetime,
     cross.sort(key=lambda g: (-len(g["sections"]), -g["total"], g["title"]))
     out = {
         "rows": len(rows), "pan_rows": pan_rows, "pans": len(agg),
+        #: 只有源链、还没转存的行数(转存断档期的规模;见上面 `k` 的取舍)
+        "src_only_rows": src_only_rows,
         #: ⚠️ `cross_total` / `cross_rows` 必须**在 `top` 截断之前**算好 ——
         #: 截断后 len(cross) 只是"列了几条",拿它当"有多少个"会把规模说小。
         "cross": cross, "cross_total": len(cross),

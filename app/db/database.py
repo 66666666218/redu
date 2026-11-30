@@ -443,7 +443,11 @@ ADDITIONS: dict[str, list[str]] = {
     # 台账上却挂公考答题卡/作文稿纸/2027日历三份不相干的东西)⇒ 拿它判重 72h 会
     # **误挡 282 行真实的不同资源**。单开一列存源链归一后的身份。
     # 存量行空串 = 上线前的行,读取端回落到 `pan_url`(行为不突变)。
-    "push_ledger": ["pan_id VARCHAR(255) DEFAULT ''"],
+    # 源链(2026-11-30):公众号的 `pan_url` 只记我方链,转存断档时恒空,台账就显示
+    # 「带盘率 0%」;同期文章其实有源盘链。单独存一列,不改 `pan_url` 语义。
+    # 存量行为空 = 上线前的行(读取端回连 `wechat_articles.pan_urls` 补)。
+    "push_ledger": ["pan_id VARCHAR(255) DEFAULT ''",
+                    "src_pan_url VARCHAR(500) DEFAULT ''"],
     # 网盘资源的存活状态(2026-11-16):'dead' = 源文件已不在盘上、链也重建不了。
     # 存量行空串 = 正常(老行没这一列时的语义,读取端按 `or ""` 处理)。
     "xunlei_resources": ["status VARCHAR(16) DEFAULT ''"],

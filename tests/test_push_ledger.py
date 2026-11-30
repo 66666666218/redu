@@ -917,3 +917,119 @@ class Test判重身份:
         row = session.query(PushLedger).one()
         assert row.pan_url == "https://pan.quark.cn/s/OUR_A", "展示链不许被源链顶掉"
         assert row.pan_id == "pan.quark.cn/s/SRC_SAME?pwd=abcd", "判重身份取归一后的源链"
+
+
+class Test源链单列:
+    """★★ 2026-11-30:转存断档期 `pan_url` 恒空 ⇒ 台账上的「带盘率」从 92% 掉到 0%,
+    而同期 76% 的文章本身带源盘链。那一列量的是**转存覆盖率**,不是"有没有资源"。
+    ⇒ 源链单独落一列(`src_pan_url`),`pan_url` 的语义一个字不动。
+    """
+
+    def test_公众号的源链要落进_台账(self, session) -> None:
+        """没有我方链(盘满)时,`src_pan_url` 是台账上**唯一**能回答"这条有没有资源"的列。"""
+        assert pl.record(session, 1, "wechat", [
+            {"item_key": "art1", "pan_url": "",
+             "src_pan_url": "https://pan.quark.cn/s/SRC_ONLY",
+             "title": "未转存的那篇"}]) == 1
+        row = session.query(PushLedger).one()
+        assert row.pan_url == "", "盘满期没有我方链 —— 这列不许被源链填"
+        assert row.src_pan_url == "https://pan.quark.cn/s/SRC_ONLY"
+
+    def test_没有源链键的板块不抄一份_pan_url(self, session) -> None:
+        """别的板块的 `pan_url` 本来就是源链,再抄进 `src_pan_url` 只会让统计双计。"""
+        assert pl.record(session, 1, "douyin_peer", [
+            {"item_key": "w1", "pan_url": "https://pan.xunlei.com/s/VP6XqobV5vdt",
+             "title": "第一条"}]) == 1
+        row = session.query(PushLedger).one()
+        assert row.src_pan_url == "", "同一个值落两列 ⇒ 统计会把它算成两条不同的链"
+
+    def test_空值源链键仍然算_显式区分了(self, session) -> None:
+        """条目带了 `src_pan_url` 键(哪怕空串)= 调用方明确区分了两条链 ——
+        这正是 `_has_src_key` 的语义;空串要落空串,不许回落到 `pan_url` 抄一份。"""
+        assert pl.record(session, 1, "wechat", [
+            {"item_key": "art1", "pan_url": "https://pan.quark.cn/s/OUR_B",
+             "src_pan_url": "", "title": "有转存没源链"}]) == 1
+        row = session.query(PushLedger).one()
+        assert row.src_pan_url == ""
+
+    def test_窗口聚合要把源链带出来(self, session) -> None:
+        """日结读的是 `window()` 的聚合 —— 它不带这一列,卡片就还是只能显示「—」。"""
+        pl.record(session, 1, "wechat", [
+            {"item_key": "art1", "pan_url": "",
+             "src_pan_url": "https://pan.quark.cn/s/SRC_AGG", "title": "某资源"}],
+            when=datetime.now() - timedelta(hours=2))
+        session.commit()
+        data = pl.window(session, 1, "wechat", datetime.now() - timedelta(hours=24),
+                         datetime.now() + timedelta(minutes=1))
+        assert data["resources"] == 1
+        assert data["items"][0]["src_pan_url"] == "https://pan.quark.cn/s/SRC_AGG"
+        assert data["items"][0]["pan_url"] == ""
+
+    def test_超长源链要截断(self, session) -> None:
+        long = "https://pan.quark.cn/s/" + "x" * 600
+        assert pl.record(session, 1, "wechat", [
+            {"item_key": "art1", "src_pan_url": long, "title": "长链"}]) == 1
+        row = session.query(PushLedger).one()
+        assert len(row.src_pan_url) == 500, "字段就 500 宽,超了要让 INSERT 能过"
+
+    def test_存量行回连文章表的源链(self, session) -> None:
+        """★★ 上线当天日结画的是**过去的窗口** ⇒ 整窗都是没有 `src_pan_url` 的存量行。
+        不回连的话,「有资源、只是还没转存」在卡上又被打回 `—`,这次改动等于没上。
+        """
+        from app.db.models import WechatArticle
+
+        art = WechatArticle(user_id=1, title="某剧全集", url="https://mp.weixin.qq.com/s/x",
+                            source="listen", pan_urls="https://pan.quark.cn/s/SRCOLD (提取码 abcd)")
+        session.add(art)
+        session.flush()
+        assert pl.record(session, 1, "wechat", [
+            {"item_key": f"art{art.id}", "title": "某剧全集", "pan_url": ""}],
+            when=datetime.now() - timedelta(hours=2)) == 1
+        session.commit()
+        row = session.query(PushLedger).one()
+        assert row.src_pan_url == "", "写入时确实没有源链(模拟上线前的行)"
+
+        data = pl.window(session, 1, "wechat", datetime.now() - timedelta(hours=24),
+                         datetime.now() + timedelta(minutes=1))
+        assert data["items"][0]["src_pan_url"] == "https://pan.quark.cn/s/SRCOLD", \
+            "回连要能认出多行文本里第一条盘链(带上提取码/标记也不是 URL 本体)"
+
+    def test_回连不许顶掉已有的我方链(self, session) -> None:
+        """已经有我方链的行**不回连** —— 否则同一条目会同时带两条链,渲染端挑谁都不对。"""
+        from app.db.models import WechatArticle
+
+        art = WechatArticle(user_id=1, title="已转存的", url="https://mp.weixin.qq.com/s/y",
+                            source="listen", pan_urls="https://pan.quark.cn/s/SRC_OLD")
+        session.add(art)
+        session.flush()
+        assert pl.record(session, 1, "wechat", [
+            {"item_key": f"art{art.id}", "title": "已转存的",
+             "pan_url": "https://pan.quark.cn/s/OUR_NEW"}],
+            when=datetime.now() - timedelta(hours=2)) == 1
+        session.commit()
+        data = pl.window(session, 1, "wechat", datetime.now() - timedelta(hours=24),
+                         datetime.now() + timedelta(minutes=1))
+        g = data["items"][0]
+        assert g["pan_url"] == "https://pan.quark.cn/s/OUR_NEW"
+        assert g["src_pan_url"] == "", "两条链同时出现,客户不知道该点哪个"
+
+    def test_回连查不到就留空_不许造假链(self, session) -> None:
+        """文章被清理/库里没有这条 ⇒ 留空,渲染退回原来的「· —」。"""
+        assert pl.record(session, 1, "wechat", [
+            {"item_key": "art9999", "title": "幽灵文章", "pan_url": ""}],
+            when=datetime.now() - timedelta(hours=2)) == 1
+        session.commit()
+        data = pl.window(session, 1, "wechat", datetime.now() - timedelta(hours=24),
+                         datetime.now() + timedelta(minutes=1))
+        assert data["items"][0]["src_pan_url"] == ""
+
+    def test_别的板块的item_key不回连(self, session) -> None:
+        """只有公众号的 `art{id}` 才回连 —— 别的板块没有"缺源链"这回事。"""
+        assert pl.record(session, 1, "douyin_peer", [
+            {"item_key": "w1", "title": "某视频", "pan_url": ""},
+            {"item_key": "art7", "title": "名字像文章但不是", "pan_url": ""}],
+            when=datetime.now() - timedelta(hours=2)) == 2
+        session.commit()
+        data = pl.window(session, 1, "douyin_peer", datetime.now() - timedelta(hours=24),
+                         datetime.now() + timedelta(minutes=1))
+        assert all(g["src_pan_url"] == "" for g in data["items"])

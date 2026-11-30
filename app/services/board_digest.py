@@ -155,7 +155,11 @@ def render_card(data: dict, period: str, top: int = 8,
     #: 客户看到的就是"一张没有内容的汇总"(实测:douyin_peer 昨日 61 条 / 本周 285 条,
     #: **有盘链 0 条**;同期的 weibo_peer 是 82% / 69%)。
     #: ⇒ 这种板块改叫「**线索**」:表头换掉、行里不再挂「· —」,并明说"暂无盘链、点看作品"。
-    lead_mode = bool(items) and not any(str(g.get("pan_url") or "") for g in items)
+    #: ★★ 2026-11-30:判据补上 `src_pan_url` —— 转存断档期 `pan_url` 恒空,但条目本身
+    #: **带着原作者的源链**(客户点开同样能取资源)。那种板块不是"没资源",而是
+    #: "有资源、还没转存",硬套线索表会把资源从客户眼前抹掉(正是 P0-2 要修的那个观感)。
+    lead_mode = bool(items) and not any(
+        str(g.get("pan_url") or "") or str(g.get("src_pan_url") or "") for g in items)
     #: ★ **按赛道分组**(2026-10-30 用户「日结也按赛道分组」)。
     #: 日结是客户看"昨天给了什么"的主入口;不分赛道时,漫剧/短剧会把资料和软件淹掉。
     from app.services import category_topics
@@ -206,11 +210,22 @@ def render_card(data: dict, period: str, top: int = 8,
         for g in _groups[niche]:
             name = _md_safe(strip_others(str(g.get("title") or "")))[:28] or "—"
             pan_url = str(g.get("pan_url") or "")
-            pan = str(g.get("pan_type") or "") or _pan_name(pan_url)
+            #: ★★ 源链(2026-11-30):我方链为空时它是**客户唯一能点的那条链**
+            #: (转存断档期全部如此)。只标盘名、「⏳」表明"还不是转存好的"——
+            #: 口径与公众号实时卡一致(那边同一个位置写 `⏳待转存{盘名}`)。
+            src_url = str(g.get("src_pan_url") or "")
+            pan = str(g.get("pan_type") or "") or _pan_name(pan_url) or _pan_name(src_url)
             #: ⚠️ 没有盘链时:整块都是线索的板块**只写名字**(一整列破折号就是"这张卡没内容"的观感);
             #: 但**混合**清单里那条没链的仍要留「· —」—— 否则会被读成"我们忘了给它配链"。
-            cell = (f"[{name}]({_md_safe(pan_url)})" + (f" · 🔴{pan}" if pan else "")
-                    if pan_url else (name if lead_mode else f"{name} · —"))
+            if pan_url:
+                cell = f"[{name}]({_md_safe(pan_url)})" + (f" · 🔴{pan}" if pan else "")
+            elif src_url:
+                #: ⚠️ **>`src_url` 可点、文案不说"源链"**:客户口径里没有"我方/源"这套内部词
+                #: (见 `_pan_name` 的头注),只交代"这条是哪个盘、还没转存"。
+                cell = (f"[{name}]({_md_safe(src_url)})"
+                        + (f" · ⏳未转存·{pan}" if pan else " · ⏳未转存"))
+            else:
+                cell = name if lead_mode else f"{name} · —"
             #: ★ 2026-10-26:**带序号**,让"按热度排"这件事在卡片上看得见。
             cell = f"**{idx}.** {cell}"
             #: ★ 被反复推荐的那个要有**看得见的标记**:客户抱怨的就是"同一条反复出现"。

@@ -107,3 +107,28 @@ def test_报告里带板块中文名与比例(session) -> None:
     text = rep.build_report(session, 1)
     assert "贴吧" in text and "知乎" in text, "板块要显示中文名,不是原始 section 键"
     assert "2 个板块" in text
+
+
+def test_只有源链的公众号行也要进聚合(session) -> None:
+    """★★ 2026-11-30:转存断档期公众号的 `pan_url` 恒空,身份只在 `pan_id` 里。
+
+    只认 `pan_url` 时那批行**整片消失** —— 报表看起来"公众号没资源、也没重复",
+    而实际是"资源还没转存、重复照样存在"(11-25 起实测 wechat 台账 58 行/天)。
+    """
+    pan = "pan.quark.cn/s/eeeeeeeeeeee"
+    _add(session, "tieba", "https://pan.quark.cn/s/eeeeeeeeeeee", "贴吧那条")
+    _add(session, "wechat", "", "公众号那条", pan_id=pan)
+    session.commit()
+    until = datetime.now() + timedelta(minutes=1)
+    s = pl.cross_section_summary(session, 1, until - timedelta(days=7), until)
+    assert s["pan_rows"] == 2, "只有源链的行也是带盘行(客户能点开取)"
+    assert s["src_only_rows"] == 1
+    assert s["cross_total"] == 1 and set(s["cross"][0]["sections"]) == {"tieba", "wechat"}
+
+
+def test_报表要说清有多少行还没转存(session) -> None:
+    """数字不解释就失真:客户看到的「带盘 N 行」里,有一批点开是**别人的**分享。"""
+    _add(session, "wechat", "", "未转存的那篇", pan_id="pan.quark.cn/s/ffffffffffff")
+    session.commit()
+    text = rep.build_report(session, 1)
+    assert "只有**源链**" in text and "还没转存" in text, text[:600]

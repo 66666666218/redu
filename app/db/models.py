@@ -1335,6 +1335,13 @@ class PushLedger(Base):
     title: Mapped[str] = mapped_column(String(255), default="")
     url: Mapped[str] = mapped_column(String(500), default="")        # 「对标作品」/原帖
     pan_url: Mapped[str] = mapped_column(String(500), default="")    # 我方链(有才写)
+    #: ★★ **原作者的源链**(2026-11-30):`pan_url` 只记**我方链**(`_my_of`),转存一断
+    #: 它就恒空 ⇒ 台账上「wechat 带盘率」直接从 92% 掉到 0%,而同期文章 76% 有源盘链
+    #: (近 7 天 wechat 无盘 440 行里 **405 行的文章本身带 `pan_urls`**)。
+    #: 那一列量的是**转存覆盖率**,不是"这篇文章有没有资源" —— 客户看到的也是两条不同的链。
+    #: ⇒ 单独存一列,统计/回看用它,`pan_url` 的语义(客户能直接点的我方链)**一个字不动**。
+    #: ⚠️ **不参与判重身份**:判重仍走 `pan_id`(源链优先,见 `_pan_id_of`)。
+    src_pan_url: Mapped[str] = mapped_column(String(500), default="")
     #: **判重身份**(2026-11-19):`pan_key()` 归一后的串,可能是我方链、也可能是**源链**。
     #: ⚠️ 为什么不能复用 `pan_url`:那一列同时是**日结「资源」列的链接**与 `lead_mode`
     #: 判据(必须是客户能点的我方链),而判重需要的是"同一份资源"的身份 —— 两者在

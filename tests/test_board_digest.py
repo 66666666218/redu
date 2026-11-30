@@ -356,6 +356,53 @@ class Test零盘链板块用线索表:
         assert "**资源**" in blob and "个线索" not in blob
 
 
+class Test转存断档期仍按资源渲染:
+    """★★ 2026-11-30(P0-2):盘满三天,`pan_url` 恒空 —— 但条目本身**带着源链**。
+
+    旧判据只看 `pan_url` ⇒ 那种板块被当成「线索表」,资源列只剩名字,
+    客户看到的像"这批没有资源",而同期实测 76% 的文章有源盘链。
+    ⇒ 判据补上 `src_pan_url`,行里把源链给出去并标「⏳未转存」。
+    """
+
+    def _blob(self, session, section="wechat") -> str:
+        since, until, _ = bd.window_of("daily")
+        card = bd.render_card(bd.build(session, 1, section, since, until), "daily", top=0)
+        return json.dumps(card, ensure_ascii=False)
+
+    def test_只有源链的板块仍算资源(self, session) -> None:
+        _seed(session, "wechat", "某剧全集",
+              src_pan_url="https://pan.quark.cn/s/SRC_ONLY")
+        blob = self._blob(session)
+        assert "**资源**" in blob, "有源链就是有资源,不许退成线索表"
+        assert "个线索" not in blob and "本板块本轮是线索" not in blob
+
+    def test_源链要可点并标未转存(self, session) -> None:
+        _seed(session, "wechat", "某剧全集",
+              src_pan_url="https://pan.quark.cn/s/SRC_ONLY")
+        blob = self._blob(session)
+        assert "[某剧全集](https://pan.quark.cn/s/SRC_ONLY)" in blob, \
+            "客户手上唯一能点的就是这条链,点不动等于没给"
+        assert "⏳未转存" in blob, "要说清'还没转好',别让客户以为是我们的转存链"
+        assert "· —" not in blob, "有链还挂破折号 = 前后自相矛盾"
+
+    def test_我方链优先_源链不抢位(self, session) -> None:
+        """有转存链时资源列仍是它(🔴),源链只在**没有**我方链时顶上。"""
+        _seed(session, "wechat", "某剧全集",
+              pan_url="https://pan.quark.cn/s/OUR_A",
+              src_pan_url="https://pan.quark.cn/s/SRC_ONLY")
+        blob = self._blob(session)
+        assert "https://pan.quark.cn/s/OUR_A" in blob and "🔴夸克" in blob
+        assert "https://pan.quark.cn/s/SRC_ONLY" not in blob, \
+            "两个链同时出现,客户不知道该点哪个"
+
+    def test_客户口径里不许出现源链这两个内部字(self, session) -> None:
+        _seed(session, "wechat", "某剧全集",
+              src_pan_url="https://pan.quark.cn/s/SRC_ONLY")
+        blob = self._blob(session)
+        for bad in ("源链", "我方链", "转存率"):
+            assert bad not in blob, f"客户群里的卡片不该出现「{bad}」:{blob[-300:]}"
+
+
 
 class Test发送与幂等:
     @pytest.fixture

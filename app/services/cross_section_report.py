@@ -65,6 +65,11 @@ def build_report(session: Session, user_id: int, days: int = 7,
     ratio = (s["cross_rows"] * 100.0 / s["pan_rows"]) if s["pan_rows"] else 0.0
     lines.append(f"台账 **{s['rows']}** 行 · 带盘 **{s['pan_rows']}** 行 · "
                  f"不同盘链 **{s['pans']}** 个")
+    #: ★★ 2026-11-30:断档期"带盘行"里有一批**只有源链、还没转存**(公众号那边现在全是)。
+    #: 不说这一句的话,数字与「我们推送的都是可直取的链」的印象会对不上。
+    if int(s.get("src_only_rows") or 0):
+        lines.append(f"其中 **{s['src_only_rows']}** 行只有**源链**、还没转存"
+                     "(客户能点开取,但那是原作者的分享,不算我们转好的)")
     lines.append(f"跨 ≥{int(min_sections)} 个板块的盘链 **{s['cross_total']}** 个"
                  f" · 涉及 **{s['cross_rows']}** 行(占带盘行 **{ratio:.1f}%**)")
     if not s["cross"]:
