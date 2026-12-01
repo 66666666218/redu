@@ -52,6 +52,10 @@ logger = get_logger(__name__)
 API_BASE = "https://edith.xiaohongshu.com"
 PLATFORM = "xiaohongshu"
 
+#: 上一次 `call()` 真正发包的时刻(单元素列表当可变引用,不引全局锁 ——
+#: 这个层是**单线程串行**的,调用方要并发就自己排队)。
+_LAST_CALL_AT: list[float] = [0.0]
+
 #: ---------------------------------------------------------------------------
 #: **只读接口表** —— `名字: (方法, 路径, 说明)`
 #:
@@ -259,10 +263,21 @@ def _classify(status: int, text: str, d: dict | None) -> None:
 
     body = str(text or "")[:300]
     if status == 461:
-        if "300011" in body or "账号存在异常" in body:
+        if "300011" in body or "账号存在异常" in body or "Account abnormal" in body:
+            #: ★★ 这个码有**三族**,2026-12-01 拿到了逐发的对照证据(同一份凭据):
+            #: `me`→200、`me`→200、`self_info`→200、`unread_count`→200、**第 5 发**
+            #: `user_posted` → 461/300011,而**同一时刻浏览器里那枚会话被销**
+            #: (`web_session` 04→空、页面回到「登录后查看搜索结果」)。
+            #: ⇒ 最常见的成因是「**刚铸的会话 + 连发脚本请求**」被判成工具 —— 修法是**重登**;
+            #: 把它一口咬成「账号级」会让人去换号(而实测两个不同号回的是同一个 300011)。
             raise XhsApiError(
-                f"小红书**账号异常**(HTTP 461;{body[:110]})—— **账号级,与签名无关**。"
-                f"修法:换号或过验证 `python tools/xhs_pass_verify.py <档案目录>`"
+                f"小红书**账号异常**(HTTP 461;{body[:110]})。⚠️ 这个码有**三族**,别只看字面:\n"
+                f"  · **脚本请求密度**:刚登录就连发协议请求 ⇒ 会话被销 —— 先去看浏览器里"
+                f"那枚 `web_session` 是否已掉成游客档/空;**修法是重登,不是换号**"
+                f"(`python tools/xhs_cdp_export.py` 或 `tools/xhs_browser_login.py <档案>`);\n"
+                f"  · **签名/头集**:模板版本号过旧、或缺 `x-rap-param` ⇒ 先数实际发出去的"
+                f" `x-*` 是不是 8 个(见 `tools/xhs_api_trace.py`);\n"
+                f"  · **真账号级处罚**:换号或过验证 `python tools/xhs_pass_verify.py <档案目录>`"
                 + _fp_note(), kind="restricted", needs_human=True)
         raise XhsApiError(
             f"**HTTP 461** —— 签名/指纹没通过(不是「没数据」)。响应:{body[:90]}"
@@ -344,6 +359,22 @@ def call(name: str, *, params: dict[str, Any] | None = None,
         import json
 
         body = json.dumps(sign_payload, separators=(",", ":"), ensure_ascii=False)
+
+    #: ★★ **节流**(2026-12-01 用一枚会话换来的):实测「重登后连发 5 发协议请求」
+    #: ⇒ 第 1~4 发全 200 真数据,第 5 发 `461 + 300011`,**同一时刻浏览器里那枚会话
+    #: 被销**(`web_session` 04 → 空、页面回到「登录后查看搜索结果」)。
+    #: 而 `search()` 一直有 `_GAP`(1.2s),这个新层**漏了** ⇒ 多个调用点串起来就是
+    #: 零间隔连发。间隔可配(`xhs_request_gap_s`,0 = 关掉)。
+    _gap = float(getattr(settings, "xhs_request_gap_s", 3.0) or 0)
+    if _gap > 0:
+        import time as _t
+
+        _last = _LAST_CALL_AT[0]
+        if _last:
+            _wait = _gap - (_t.time() - _last)
+            if _wait > 0:
+                _t.sleep(_wait)
+        _LAST_CALL_AT[0] = _t.time()
 
     from app.services import xhs_fingerprint
 

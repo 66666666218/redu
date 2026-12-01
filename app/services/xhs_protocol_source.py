@@ -98,9 +98,14 @@ def needs_login(text: str) -> bool:
     `电脑设备登录超限,请重新登录`(被踢)。
     """
     t = str(text or "")
+    #: ★ `Account abnormal` / `Switch account and retry` 是 **`300011` 的英文原文**
+    #: (2026-12-01 实测拿到:`{"code":300011,"msg":"Account abnormal. Switch account and retry."}`)。
+    #: 以前只认中文与数字码 ⇒ 同一件事在英文措辞下被归成 `kind="api"`,
+    #: 「会话被销」于是被读成「接口出错」(本仓母题:静默失败 = 假成功)。
     return ("无登录信息" in t or "登录信息为空" in t or "-101" in t
             or "300011" in t or "检测到账号异常" in t or "请重新登录" in t
-            or "登录超限" in t
+            or "登录超限" in t or "Account abnormal" in t
+            or "Switch account and retry" in t
             # ⚠️ **`-100 登录已过期` 必须在内**(2026-10-07 压测当场踩到):
             # 少了它,那次失败被归成 `kind="api"`(像"接口出错")而不是
             # "要人重新登录" —— 于是**不会推需人工的告警**,得等人自己发现。

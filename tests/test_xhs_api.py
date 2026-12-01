@@ -59,6 +59,9 @@ class _S:
     xhs_sign_x_rap = True
     xhs_impersonate = ""
     xhs_use_proxy = False
+    #: ★ 替身**必须带节流字段**:缺了它 `getattr` 落到默认 3 秒,
+    #: 400+ 条用例每条都真的睡 3 秒,而且「睡着了」与「通过了」长得一样。
+    xhs_request_gap_s = 0
 
 
 class _Resp:
@@ -151,6 +154,53 @@ class TestEndpointTable:
         assert set(xhs_api.GUEST_OK) == {"zones", "homefeed_category"}
         for n in xhs_api.GUEST_OK:
             assert n in xhs_api.ENDPOINTS
+
+
+# --------------------------------------------------------------------------- 节流
+
+class TestPacing:
+    """★ 最小发包间隔 —— 2026-12-01 用一枚会话换来的闸。
+
+    实测(同一份凭据、重登后立刻):`me`×2、`self_info`、`unread_count` **四发全 200
+    真数据**,**第 5 发** `user_posted` 回 `461 + 300011`,而**同一时刻**浏览器里那枚
+    `web_session` 被销成空 ⇒ 「刚铸的会话 + 连发脚本请求」被判成工具。
+    `search()` 一直有 `_GAP`,这个新层最初**漏了** ⇒ 多个调用点串起来就是零间隔连发。
+    """
+
+    def test_默认间隔是_3_秒(self) -> None:
+        from config.settings import Settings
+
+        assert Settings.model_fields["xhs_request_gap_s"].default == 3.0, (
+            "默认值调小 = 放开一条用真实账号换来的护栏;要调只能改 `.env` 的"
+            " `XHS_REQUEST_GAP_S`,并且知道后果")
+
+    def test_间隔为0时真的不睡(self, monkeypatch) -> None:
+        """★ 0 = 关掉。**别让"睡着"与"通过"长得一样**:用替身断言 sleep 没被调用。"""
+        import time as _t
+
+        _FakePool().install(monkeypatch)
+        _capture(monkeypatch, _Resp(payload={"code": 0, "success": True, "data": {}}))
+        slept: list[float] = []
+        monkeypatch.setattr(_t, "sleep", lambda s: slept.append(s))
+        monkeypatch.setattr(xhs_api, "_LAST_CALL_AT", [0.0])
+        xhs_api.call("me", settings=_S())
+        assert slept == [], f"gap=0 不该睡,却睡了 {slept}"
+
+    def test_连续两发之间会真的等够间隔(self, monkeypatch) -> None:
+        """★ 把"上一发时刻"钉成 0.5 秒前、间隔设成 3 ⇒ 这一发必须等到 ~2.5 秒。"""
+        import time as _t
+
+        _FakePool().install(monkeypatch)
+        _capture(monkeypatch, _Resp(payload={"code": 0, "success": True, "data": {}}))
+        slept: list[float] = []
+        monkeypatch.setattr(_t, "sleep", lambda s: slept.append(s))
+        monkeypatch.setattr(xhs_api, "_LAST_CALL_AT", [_t.time() - 0.5])
+
+        class _S3(_S):
+            xhs_request_gap_s = 3.0
+
+        xhs_api.call("me", settings=_S3())
+        assert slept and 2.0 <= slept[0] <= 3.0, f"实际等了 {slept}"
 
 
 # --------------------------------------------------------------------------- 签名拼法
@@ -249,6 +299,31 @@ class TestClassify:
         with pytest.raises(xhs_api.XhsApiError) as e:
             xhs_api.comments("n1", settings=_S())
         assert e.value.kind == "restricted" and e.value.needs_human
+
+    def test_461英文原样的300011也要认出来(self, monkeypatch) -> None:
+        """★ **英文措辞**:实测拿到过 `{"code":300011,"msg":"Account abnormal. Switch
+        account and retry."}` —— 只认中文词会把「会话被销」读成「接口出错」
+        (`kind="api"`,而且**不会推需人工告警**)。"""
+        _FakePool().install(monkeypatch)
+        _capture(monkeypatch, _Resp(status=461,
+                                    text='{"code":300011,"msg":"Account abnormal. Switch account and retry."}'))
+        with pytest.raises(xhs_api.XhsApiError) as e:
+            xhs_api.comments("n1", settings=_S())
+        assert e.value.kind == "restricted" and e.value.needs_human
+
+    def test_300011的文案要列三族而不是一口咬定账号封禁(self, monkeypatch) -> None:
+        """★ 提示文案必须**同时说三族**(脚本密度 / 签名头集 / 真处罚)。
+
+        2026-12-01 的现场:同一份凭据前 4 发全 200,**第 5 发**才 300011,而**同一时刻**
+        浏览器里那枚会话被销 ⇒ 那时"换号/过验证"完全指错方向。
+        """
+        _FakePool().install(monkeypatch)
+        _capture(monkeypatch, _Resp(status=461, text='{"code":300011,"msg":"Account abnormal."}'))
+        with pytest.raises(xhs_api.XhsApiError) as e:
+            xhs_api.comments("n1", settings=_S())
+        msg = str(e.value)
+        assert "脚本请求密度" in msg, msg
+        assert "重登" in msg, "脚本密度那一族的修法是重登,提示里必须写出来"
 
     def test_471是限频可重试(self, monkeypatch) -> None:
         _FakePool().install(monkeypatch)
