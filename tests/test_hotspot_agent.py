@@ -482,6 +482,99 @@ def test_auto_mark_acted_from_pan_link_and_title(session, monkeypatch) -> None:
     assert out["auto_acted"] == 2
 
 
+def test_文案不许挂已判死的我方链(session, monkeypatch) -> None:
+    """★★ **2026-12-01**:同一文件里 1065 / 1664 两处早就加了死链闸,**唯独 `generate_draft` 漏了**。
+
+    后果是整条链都错:文案里挂一条打不开的 `my_link`;更坏的是 `_auto_transfer(raw_link)`
+    —— 它会照一条**死源链**去转存,必然失败,白烧一次额度。这条守卫钉死两点:
+    ① 死链**不许**进 `my_link`;② 死源链**不许**触发转存。
+    """
+    from datetime import datetime as dt
+
+    from app.db.models import HotspotSuggestion, PanLinkHealth, WechatArticle, WechatPanLink
+    from app.services import hotspot_agent as ha
+    from app.services.resource_library import reset_dead_cache
+
+    dead_my = "https://pan.quark.cn/s/deadmylink"
+    dead_src = "https://pan.quark.cn/s/deadsrclink"
+    sug = HotspotSuggestion(user_id=1, keyword="花少2人格测试", kind="llm", growth=0,
+                            plan="【做什么】测试入口整理", created_at=dt.now())
+    session.add(sug)
+    art = WechatArticle(user_id=1, title="花少2人格测试入口", author="号A",
+                        url="https://mp.weixin.qq.com/s/d", pan_urls=dead_src,
+                        my_pan_urls=dead_my)
+    session.add(art)
+    session.flush()
+    session.add(WechatPanLink(user_id=1, article_id=art.id, pan_url=dead_src))
+    #: 两条链都**一手判死**(登记在 `pan_link_health`,快照的第一个来源)
+    #: ⚠️ `dead_at` **必须非空** —— 快照按 `dead_at.isnot(None)` 过滤,空值 = 正常
+    for u in (dead_my, dead_src):
+        session.add(PanLinkHealth(user_id=1, platform="quark",
+                                  share_key=u.rsplit("/", 1)[-1],
+                                  dead_at=dt.now(), reason="test"))
+    session.commit()
+    #: 缓存的死链快照必须清掉,否则读到上一个用例的旧快照
+    reset_dead_cache()
+
+    transfers: list[str] = []
+    monkeypatch.setattr(ha, "_auto_transfer",
+                        lambda *a, **k: transfers.append(a[2]) or "")
+
+    class _Resp:
+        status_code = 200
+
+        def json(self):
+            return {"choices": [{"message": {"content": "甲|乙|丙" + chr(10) + chr(10) + "正文"}}]}
+
+    import app.services.llm_client as llm
+    monkeypatch.setattr(llm.requests, "post", lambda *a, **k: _Resp())
+    monkeypatch.setattr(llm, "_record_usage", lambda *a, **k: None)
+
+    out = ha.generate_draft(session, 1, sug.id,
+                            settings=_agent_settings(deepseek_api_key="sk-x"))
+    assert out["status"] == "ok"
+    assert out["my_link"] == "", f"死链被挂进文案:{out['my_link']}"
+    assert transfers == [], f"照着一条死源链去转存了(白烧额度):{transfers}"
+
+
+def test_文案仍然挂活着的我方链(session, monkeypatch) -> None:
+    """上一条的**反面**:闸不能连活链一起挡 —— 判据只排除**已判死**的。"""
+    from datetime import datetime as dt
+
+    from app.db.models import HotspotSuggestion, WechatArticle, WechatPanLink
+    from app.services import hotspot_agent as ha
+    from app.services.resource_library import reset_dead_cache
+
+    reset_dead_cache()
+    sug = HotspotSuggestion(user_id=1, keyword="花少2人格测试", kind="llm", growth=0,
+                            plan="p", created_at=dt.now())
+    session.add(sug)
+    art = WechatArticle(user_id=1, title="花少2人格测试入口", author="号A",
+                        url="https://mp.weixin.qq.com/s/l",
+                        pan_urls="https://pan.quark.cn/s/good1",
+                        my_pan_urls="https://pan.quark.cn/s/good2")
+    session.add(art)
+    session.flush()
+    session.add(WechatPanLink(user_id=1, article_id=art.id,
+                              pan_url="https://pan.quark.cn/s/good1"))
+    session.commit()
+
+    class _Resp:
+        status_code = 200
+
+        def json(self):
+            return {"choices": [{"message": {"content": "甲|乙|丙" + chr(10) + chr(10) + "正文"}}]}
+
+    import app.services.llm_client as llm
+    monkeypatch.setattr(llm.requests, "post", lambda *a, **k: _Resp())
+    monkeypatch.setattr(llm, "_record_usage", lambda *a, **k: None)
+
+    out = ha.generate_draft(session, 1, sug.id,
+                            settings=_agent_settings(deepseek_api_key="sk-x"))
+    assert out["status"] == "ok" and "good2" in out["my_link"], \
+        f"活着的我方链被闸误伤:{out}"
+
+
 def test_generate_draft_with_library_link(session, monkeypatch) -> None:
     """文案生成(v2.5.0):建议→LLM→落库;资源库有现成我方链自动带上;失败状态可辨。"""
     from datetime import datetime as dt

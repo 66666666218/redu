@@ -255,15 +255,21 @@ def _xunlei_resources(session: Session, user_id: int, query: str = "",
     out: list[dict] = []
     for r in rows:
         url = str(r.share_url or "")
-        #: ★ 2026-11-24:已判死的我方链 ⇒ 不给(`_alive_link` 回空串)。调用方看到"没链"
-        #: 会去搬新的,而不是拿一条打不开的链冒充"已有"。
-        live = _alive_link(url, dead)
+        #: ★★ 2026-12-01:死链**整条不进库**(`continue`),不再"pan_url 留着、my_link 清空"。
+        #: 旧写法把一条已知打不开的链挂在 `pan_url` 上 —— 而渲染层是
+        #: `url = my_link or pan_url`(`resource_presence.push_items` / `_n_link` /
+        #: `_n_src` / `hotspot_agent._draft` 全按这个口径) ⇒ 客户点开就是死链,
+        #: 卡上还标 ⏳「源链未转存」。实测 `L-《来源不明的爱》7` 那条 `VP3imo7…`
+        #: 就是这条路的产物。这里 `pan_url` **本来就是我们自己的链**(没有"别人的原链"
+        #: 可回退),所以丢掉的只是"一条必然打不开的我方链",不会连对标一起丢。
+        if not _alive_link(url, dead):
+            continue
         ts = r.synced_at.isoformat(sep=" ", timespec="seconds") if r.synced_at else ""
         out.append({"pan_url": url, "pan_type": _pan_kind(url),
                     "accounts": 1,
                     "titles": [str(r.name or "")[:60]] if r.name else [],
                     "first_seen": ts, "last_seen": ts,
-                    "my_link": live,                 # 本来就是我们自己的链
+                    "my_link": url,                   # 本来就是我们自己的链
                     "source": "迅雷盘"})
     return out
 
@@ -304,14 +310,21 @@ def _xunlei_group_resources(session: Session, user_id: int, query: str = "",
     out: list[dict] = []
     for r in rows:
         url = str(r.our_url or "")
-        #: ★ 2026-11-24:同 `_xunlei_resources` —— 死链不外给。
-        live = _alive_link(url, dead)
+        #: ★★ 2026-12-01:同 `_xunlei_resources` —— 死链整条不进库。
+        #: 这条出口是把 **19 行 `status='ok'` 的 `VP3imo7…`**(最早 10-22、最新 12-01 00:27)
+        #: 送进渲染层的直接路径:它们 `our_url` 就是我们自己的转存链,**没有别人的原链可回退**。
+        #: 实测全库 5442 行带 `our_url` 的 ok 行里 **419 行命中死链 key(近 7 天 111 行)**,
+        #: 而 `transfer_pending` 只挑 `status='pending'` ⇒ 这批**永远不会自己重搬**。
+        #: 丢掉它们 = 这批资源在库里暂显示"没有链"(客户不会被指向死链),与
+        #: `already_have` 的既有行为一致(那边也早就不把死的 `my_link` 算作"已有")。
+        if not _alive_link(url, dead):
+            continue
         ts = r.synced_at.isoformat(sep=" ", timespec="seconds") if r.synced_at else ""
         out.append({"pan_url": url, "pan_type": _pan_kind(url),
                     "accounts": 1,
                     "titles": [str(r.title or "")[:60]] if r.title else [],
                     "first_seen": ts, "last_seen": ts,
-                    "my_link": live,                 # 本来就是我们自己的链
+                    "my_link": url,                   # 本来就是我们自己的链
                     "source": "迅雷群"})
     return out
 
@@ -595,6 +608,20 @@ def _contains_fuzzy(hay: str, needle: str, limit: int) -> bool:
 
     ⚠️ 必须有这一档:库里的标题是**带装饰**的(`AI漫剧《伪装直男》全集22集无雾`),
     拿整条去和候选名比距离永远是"差很多"；而真正该比的是**标题里的那一段**。
+
+    ★★ 2026-12-01:**等长的命中片段若是同位置 CJK 换字,不算命中**(继续找别的片段)。
+    这是 `_is_cjk_swap` 在 ④(整名等长)那档之外**漏掉的同一个洞** ——
+    `白羊的梦` vs `白泽的梦合集` 的两条名字长度不同,走不进 ④,于是 ⑤ 在长标题里
+    找到了等长片段 `白泽的梦`、距离 1 ⇒ 判「同一个」。实测同一批变体
+    (`白泽的梦合集` / `《白泽的梦》全集` / `白泽的梦 未删减` / `白泽的梦同步更新`)
+    **五个全 True**,而 `claims_resource` 那边早就全 False —— 两边判据不一致。
+    `same_resource` 还被 `push_ledger._same_resource_title`(判重)、
+    `douyin_leads._fold_by_resource`(线索折叠)、`quark_stale`、`hotspot_agent` 拿着,
+    于是**折叠/判重**这一层仍会把白羊/白泽认成一份。
+
+    ⚠️ **只排除"同长度"的片段**:等长的换字才可能是品牌位替换 ——
+    插入/删除一个字(`白羊的梦` vs `白羊梦`)仍是写法长短,照旧放行(与 ④ 同口径);
+    精确命中的片段(装饰标题 `AI漫剧《伪装直男》全集`)差异为零,更不受影响。
     """
     n = len(needle)
     if not n or not hay:
@@ -605,6 +632,8 @@ def _contains_fuzzy(hay: str, needle: str, limit: int) -> bool:
             seg = hay[start:start + size]
             if not seg or seg[0] != needle[0]:
                 continue
+            if len(seg) == n and _is_cjk_swap(seg, needle):
+                continue                  #: 等长且只差同位置 CJK 换字 ⇒ 那是另一个名字
             if _edit_distance(seg, needle, limit) <= limit:
                 return True
     return False

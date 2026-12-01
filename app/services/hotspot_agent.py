@@ -2189,12 +2189,17 @@ def generate_draft(session, user_id: int, suggestion_id: int, settings=None) -> 
     # "有现成的网盘资源先保存到我自己的网盘里面然后再转存出推送")。
     my_link, raw_link = "", ""
     try:
-        from app.services.resource_library import search_resources
+        from app.services.resource_library import dead_links, search_resources
 
+        #: ★★ **死链不参与文案**(2026-12-01):同文件 1065 / 1664 两处早就加了这道闸,
+        #: 唯独这里漏了。后果是一整条链的错:文案里挂上一条打不开的 `my_link`;
+        #: 更坏的是下面那句 `_auto_transfer(raw_link)` —— 它会**照着一条源链去转存**,
+        #: 而源链若已判死,转存必然失败(盘满/分享过期),白烧一次额度。
+        _dead = dead_links(session, user_id)
         for r in search_resources(session, user_id, sug.keyword, limit=3):
-            if not my_link and r.get("my_link"):
+            if not my_link and r.get("my_link") and not _dead.is_dead(str(r["my_link"])):
                 my_link = r["my_link"]
-            if not raw_link and r.get("pan_url"):
+            if not raw_link and r.get("pan_url") and not _dead.is_dead(str(r["pan_url"])):
                 raw_link = r["pan_url"]
             if my_link and raw_link:
                 break

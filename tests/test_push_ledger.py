@@ -1033,3 +1033,89 @@ class Test源链单列:
         data = pl.window(session, 1, "douyin_peer", datetime.now() - timedelta(hours=24),
                          datetime.now() + timedelta(minutes=1))
         assert all(g["src_pan_url"] == "" for g in data["items"])
+
+
+class Test死链闸排在豁免之前:
+    """★★ 2026-12-01 的真实缺口:已判死的链**照样被推出去**。
+
+    实测(生产台账):`L-《来源不明的爱》7` 那条 `pan.xunlei.com/s/VP3imo7…`
+    在 12-01 **06:09** 被 `link_audit` 判死,而 **06:26 / 09:16** 两轮仍把它推给了客户
+    —— bilibili 播放 `3731 → 72969`、点赞 `86 → 13590`,增量 13504 > 该板块
+    `HOT_RISE_MIN_ABS=10000` ⇒ **"又火了就放行"的豁免把死链救回来了**。
+
+    另有一条 `VP2uvmsS…`(白羊的梦/白泽的梦那个账号文件夹)在 09:50 判死后
+    仍出现在 douyin_peer / zhihu 两行。⇒ 死链闸必须**排在任何豁免之前**。
+    """
+
+    class _S:
+        push_dedupe_hours = 24
+        push_pan_dedupe_hours = 72
+
+    def test_判死的链无条件挡住(self, session) -> None:
+        from app.services.pan_link_health import mark_dead
+
+        pan = "https://pan.xunlei.com/s/VP3imo7gwPBqDaJJHFEjdJvsA1"
+        mark_dead(session, 1, pan, "share_status=EXPIRED", commit=True)
+        from app.services.resource_library import reset_dead_cache
+
+        reset_dead_cache()
+
+        stats: dict = {}
+        kept, dropped = pl.drop_recent(
+            session, 1, "bilibili", [{"key": "L-《来源不明的爱》7", "pan_url": pan}],
+            self._S(), hot_of=lambda it: 0, hot_min=0, stats=stats)
+        assert kept == [] and dropped == 1
+        assert stats["dead"] == 1, "死链挡掉要单独记账,不许混进去重数"
+
+    def test_死链闸排在涨了就走之前(self, session) -> None:
+        """★ 核心回归:同一条链「又火了」也不许放行 —— 链没了不是热度问题。
+
+        构造:上一轮推过它(play 3731),这一轮 play 72969(增量远超 bilibili 的 10000),
+        若闸排在豁免之后,这条会被放行 —— 正是 06:26 那轮发生的事。
+        """
+        from app.services.pan_link_health import mark_dead
+
+        pan = "https://pan.xunlei.com/s/VP3imo7gwPBqDaJJHFEjdJvsA1"
+        pl.record(session, 1, "bilibili", [
+            {"item_key": "L-《来源不明的爱》7", "pan_url": pan,
+             "title": "L-《来源不明的爱》7", "metrics": {"play_count": 3731}}],
+            when=datetime.now() - timedelta(hours=6))
+        mark_dead(session, 1, pan, "share_status=EXPIRED", commit=True)
+        from app.services.resource_library import reset_dead_cache
+
+        reset_dead_cache()
+
+        kept, _ = pl.drop_recent(
+            session, 1, "bilibili", [
+                {"key": "L-《来源不明的爱》7", "pan_url": pan,
+                 "metrics": {"play_count": 72969}}],
+            self._S(), hot_of=lambda it: pl.peak_metric(it.get("metrics")),
+            hot_min=1, hot_rise_only=True)
+        assert kept == [], "「又火了」不该把一条死链救回来"
+
+    def test_死链闸也覆盖只有_pan_url_的那半边(self, session) -> None:
+        """`search_resources` 对死链返回 `pan_url=死链 / my_link=""` ——
+        客户点开的是 `my_link or pan_url` 那条 ⇒ 判据必须落在**实际会点开的那条**上。"""
+        from app.services.pan_link_health import mark_dead
+
+        dead = "https://pan.xunlei.com/s/VP2uvmsSJd6DmyBr1lBzvYbuA1"
+        alive = "https://pan.quark.cn/s/ALIVE_ONE"
+        mark_dead(session, 1, dead, "share_status=EXPIRED", commit=True)
+        from app.services.resource_library import reset_dead_cache
+
+        reset_dead_cache()
+
+        kept, dropped = pl.drop_recent(
+            session, 1, "zhihu", [
+                {"key": "活的", "link": {"my_link": alive, "pan_url": ""}},
+                {"key": "死的", "link": {"my_link": "", "pan_url": dead}}],
+            self._S())
+        assert [it["key"] for it in kept] == ["活的"]
+        assert dropped == 1
+
+    def test_判据故障不许把推送整条挡掉(self, session) -> None:
+        """死链快照取不到 ⇒ **全活**(少挡一次可以,不让推送挂掉) —— 与 `_alive_link` 同一取舍。"""
+        kept, dropped = pl.drop_recent(
+            session, 1, "zhihu", [{"key": "某", "pan_url": "https://pan.quark.cn/s/X"}],
+            self._S())
+        assert len(kept) == 1 and dropped == 0

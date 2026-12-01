@@ -600,6 +600,40 @@ def test_sync_ignores_already_known_urls(session, monkeypatch) -> None:
     assert out["found"] == 0 and called == []
 
 
+def test_复用分支不许写出一条没有链的假成功行(session, monkeypatch) -> None:
+    """★ **2026-12-01**:`already_have` 命中但 `my_link` 为空 ⇒ 旧代码写 `status="ok"`、
+    `message="库里已有…"`、`our=""` —— 那是一条**假成功行**:
+
+    · 计数器把它算进 `ok`(于是「转存 N 条」又在骗人);
+    · 它**不进** `items`(下面 `status == "ok"` 分支要 `share_url`),所以客户什么也拿不到;
+    · 而队列里那条 `pending` 被当成搬完了 —— **永远不会重试**。
+
+    `already_have` 的两个来源现在都会剔空链/死链,但那是**别处**的实现;
+    消费侧必须自己再挡一次(本仓母题:判据加在源那侧,消费侧照样把死的推出去)。
+    """
+    monkeypatch.setattr("app.services.douyin_leads.search_keywords",
+                        lambda s, u, t, st: ["甲"])
+    #: 命中「库里已有」,但那条记录的 `my_link` 是空的
+    monkeypatch.setattr(pd, "already_have", lambda s, u, title: {
+        "my_link": "", "pan_url": "https://pan.quark.cn/s/SRC", "titles": ["某资源"]})
+    monkeypatch.setattr(pd, "find_candidates", lambda *a, **k: [
+        {"platform": "zhihu", "origin_url": "https://pan.quark.cn/s/NEW", "title": "某资源",
+         "author": "a", "source_url": "u"}])
+    transferred: list[str] = []
+    monkeypatch.setattr(pd, "transfer_pan_url",
+                        lambda s, u, url, st=None, snip="", **k: (
+                            transferred.append(url) or
+                            {"status": "ok", "our_url": "OUR", "code": "", "message": ""}))
+
+    out = pd.sync(session, 1, settings=_S())
+
+    assert transferred == ["https://pan.quark.cn/s/NEW"], \
+        f"空链的「已有」把转存挡掉了 ⇒ 这条资源永远拿不到:{out}"
+    assert out["ok"] == 1 and out["reused"] == 0, f"复用了空链还记了 ok:{out}"
+    assert all(it.get("share_url") for it in out["items"]), \
+        f"推出去的 item 里出现了没有链的行:{out['items']}"
+
+
 def test_push_items_routes_to_zhihu_group(monkeypatch) -> None:
     """推**知乎专属群**;版式与其他推送一致(四列网格),署名用我们的品牌词。"""
     from app.services import feishu_client

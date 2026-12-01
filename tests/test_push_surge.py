@@ -189,6 +189,96 @@ def test_一条链挂多个不相干作品时不许合并计数(session) -> None
     assert stats["pans"] == 1 and stats["works"] == 3
 
 
+def _add_douyin(session, n, *, title_tpl, pan=PAN, hours_ago=1.0, prefix="号"):
+    """抖音对标号:造 `n` 个作者推**同一个标题模板**(账号名在 `《》` 里)。"""
+    for i in range(n):
+        _add(session, "douyin_peer", pan, f"《白羊的梦》{title_tpl}", hours_ago=hours_ago,
+             author=f"{prefix}{i}")
+
+
+def test_抖音账号名不许当作品名分桶(session) -> None:
+    """★★★ **2026-12-01 生产事变**:管理群收到「资源突然有更多人在推:白羊的梦」。
+
+    抖音口令 `《白羊的梦》` 是**推广号的账号名**,不是作品。同一条链 `VP2uvmsS…`
+    近 7 天挂着 **7 份不同资源**;只按 `《》` 分桶时它们全并成一桶,
+    14 个人的不同资源被报成一条"白羊的梦"突增。**14 个人是真的,错的是身份。**
+
+    这条守卫:账号名相同但**正文资源不同**的作者,**绝不能**被并成一桶。
+    """
+    _add_douyin(session, 6, title_tpl="vr致命猴子游戏下载教程来啦")
+    _add_douyin(session, 3, title_tpl="月虹提取助手最新版下载教程", prefix="乙")
+    _add_douyin(session, 3, title_tpl="忆伴ai聊天软件下载教程", prefix="丙")
+    session.commit()
+    out = ps.detect_surges(session, 1)
+    assert len(out) <= 1, f"三份不同资源被并成了一条:{out}"
+    #: 只允许 `vr致命猴子游戏`(6 人)报出来;其余两桶 3 人够不上阈值
+    if out:
+        assert out[0]["work_key"] == "vr致命猴子游戏", \
+            f"报出来的作品身份仍是账号名/串桶:{out[0]['work_key']}"
+        assert out[0]["hands"] == 6, f"推手数被别的资源污染:{out[0]['hands']}"
+
+
+def test_同一作品的推广话术变体仍要算一个人群(session) -> None:
+    """上一条的**反面**:剥账号名之后,同一资源的不同话术**必须**并回去。
+
+    实测同一份 `跳跃兔盒子` 有人写「你们都在找跳跃兔盒子」、有人写「你们在找跳跃兔盒子」
+    —— 不剥话术前缀会把真起量拆成两桶(各 3 人),一条都报不出来。
+    """
+    for i, tpl in enumerate(("你们都在找跳跃兔盒子下载教程",
+                             "你们在找跳跃兔盒子下载教程",
+                             "跳跃兔盒子下载教程",
+                             "你们都在找跳跃兔盒子",
+                             "跳跃兔盒子怎么下载",
+                             "你们在找跳跃兔盒子")):
+        _add(session, "douyin_peer", PAN, f"《六飞资源》{tpl}", hours_ago=1.0,
+             author=f"号{i}")
+    session.commit()
+    out = ps.detect_surges(session, 1)
+    assert len(out) == 1, f"同一资源的话术变体被拆成多桶:{out}"
+    assert out[0]["hands"] == 6
+    #: 剥完之后身份是**作品名本身**,不是账号名 `六飞资源`、也不是带话术的长串
+    assert out[0]["work_key"] == "跳跃兔盒子", \
+        f"作品身份不对(账号名或话术残留):{out[0]['work_key']}"
+
+
+def test_非抖音标题里的推广话术不许进语料(session) -> None:
+    """`_resource_name_of` 在**非抖音**标题上会给出 `全网爆火的` / `最近全网火爆的`。
+
+    那些是**推广话术**,进了语料会把不相干的资源并成一桶(方向与本模块相反)。
+    本模块只在抖音那两档抽这个名字,而且抽出来还要过 `_plausible_name` 护栏。
+    """
+    for i, t in enumerate(("全网爆火的《情侣调查问卷》找茬版完整版在这里",
+                           "最近全网火爆的《情侣调查问卷》还没玩嘛",
+                           "《情侣调查问卷》找茬版最近刷屏",
+                           "《情侣调查问卷》找茬版 高清",
+                           "情侣调查问卷（找茬版）｜免费测试入口《情侣调查问卷》",
+                           "《情侣调查问卷》完整版")):
+        _add(session, "zhihu", PAN, t, hours_ago=1.0, author=f"号{i}")
+    session.commit()
+    out = ps.detect_surges(session, 1)
+    assert len(out) == 1, f"同一资源的知乎标题变体被拆成多桶:{out}"
+    assert out[0]["hands"] == 6 and out[0]["work_key"] == "情侣调查问卷", out
+    #: 语料**只该有 `《》` 名** —— 若推广话术进了语料,这里会出现 `全网爆火的`
+    corpus = ps._corpus_names("全网爆火的《情侣调查问卷》找茬版完整版在这里", "zhihu")
+    assert "全网爆火的" not in corpus and "最近全网火爆的" not in corpus, corpus
+
+
+def test_抖音集标题不许当作品身份(session) -> None:
+    """同一部剧的**每一集**是另一个字符串;采它当桶会把 6 个人拆成 6 个 1 人桶。"""
+    for i, ep in enumerate(("第21集：囡囡被欺负处理结果",
+                            "第22集：二叔让明月难堪",
+                            "第23集：明月母亲是个可怜女人",
+                            "第24集：周小斐又又又要作妖了",
+                            "第18集：明月主动跟大猪蹄子和解",
+                            "第20集：囡囡学校受欺负")):
+        _add(session, "douyin_peer", PAN, f"《大院春风》{ep} #ai剧 #连续剧", hours_ago=1.0,
+             author=f"号{i}")
+    session.commit()
+    out = ps.detect_surges(session, 1)
+    assert len(out) == 1, f"集标题把同一部剧拆成了多桶:{out}"
+    assert out[0]["hands"] == 6 and out[0]["work_key"] == "大院春风"
+
+
 def test_同一作品的不同标题写法要算同一个人群(session) -> None:
     """★ 分桶对**变体**要宽容:同一部作品有 `《X》` 和 `X｜原稿…` 多种写法。
 

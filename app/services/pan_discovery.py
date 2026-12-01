@@ -1325,7 +1325,13 @@ def sync(session, user_id: int, settings=None) -> dict:
         if _too:
             status, message, our, code = "skipped", _too, "", ""
             skipped_old += 1
-        elif have:
+        elif have and str(have.get("my_link") or ""):
+            #: ⚠️ **`my_link` 非空是这道复用的前提**(2026-12-01)。`already_have` 的两个
+            #: 来源(`search_resources` / `fuzzy_have`)现在都会剔掉空链和死链,但那是
+            #: **别处**的判据 —— 只靠它就等于把「客户能不能点开」押在别人的实现上
+            #: (本仓母题:判据加在源那一侧,消费侧照样把死的推出去)。
+            #: 拿不到链 ⇒ **落回下面的转存分支**,不许写一条 `status="ok"` + `our=""`
+            #: 的假成功行(那行会被 `items` 当成"已有现成资源"推给客户,点开什么都没有)。
             status = "ok"
             message = f"库里已有(跳过转存,直接复用该盘):{str(have.get('pan_url') or '')[:60]}"
             our, code = str(have.get("my_link") or ""), ""

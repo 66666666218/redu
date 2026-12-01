@@ -17,7 +17,7 @@
 ## 判据
 
 对**同一条盘链 + 同一部链内作品**(`pan_id` 源链优先,没有才用 `pan_url`;
-作品名只从标题 `《…》` 取 —— 两层身份的理由见下面「身份是**两层**的」):
+作品名见 `_corpus_names` —— 两层身份的理由见下面「身份是**两层**的」):
 
     当前窗口的不同作者数  n   ≥  `push_surge_min_hands`(默认 6)
     比上一窗口的增量      n-p ≥  `push_surge_min_gain`(默认 4)
@@ -74,15 +74,45 @@
 **去掉的 2 条都是这种混桶**(`4d00f5bdd943`「超级会员V2」、`1e4c093cb2cd`「穿成短命炮灰」
 其实是 3 个作品拼出来的)。这两个数都是用真实台账回放量出来的,改判据后要重跑。
 
+### 2026-12-01 的第二次订正(抖音账号名)
+
+上面这套"按 `《…》` 分桶"在**抖音对标号**那两档上是**反的**:那里的 `《…》` 是
+**推广号账号名**。
+
+**事故**:管理群收到「📈 资源突然有更多人在推:白羊的梦 · 推手 1 → 15 人」。
+台账实证 —— 同一条链 `pan.xunlei.com/s/VP2uvmsS…` 近 7 天挂的是
+**7 份完全不同的资源**(vr致命猴子游戏 / 月虹提取助手 / 忆伴ai聊天软件 /
+学霸集中营app / 三角洲极客私服 / filament织物实验室模拟器 / 白羊的梦)。
+**15 个人是真的,错的是作品身份** —— 他们推的不是同一份东西。
+
+**改法**:语料由 `_corpus_names` 组装,抖音那两档**并入** `douyin_leads._resource_name_of`
+剥掉账号名后的真资源名(过 `_plausible_name` 护栏)。`_work_key` 取"含于标题的**最长**名",
+所以 4 字的账号名 `白羊的梦` 自然输给 7 字的 `vr致命猴子游戏`。
+
+**回放(近 8 天台账 1724 行、918 条盘链、同一 24h 窗口口径)**:
+
+| | 突增条数 | 内容 |
+|---|---|---|
+| 旧(只 `《》`) | **2** | `白羊的梦` 15 人 ← 1(**假**)、`六飞资源` 6 人(账号名) |
+| 新(`_corpus_names`) | **1** | `vr致命猴子游戏` 6 人 ← 0(**真起量**) |
+
+同一条链拆开后:vr致命猴子 6 人 / 月虹提取助手 3 人 / 忆伴ai 3 人 / 学霸集中营 2 人 /
+其余各 1 人 —— 只有第一桶过得了「≥6 人」这条线。
+全 918 条链里 **18 条的作品桶有变化,全部是拆细,0 条被并桶**(并桶才是误报方向)。
+
 ## ⚠️ 链身份的已知边界(别把它当全量)
 
 · 公众号那条链的 `pan_url` 是**我方转存链** ⇒ 多号推同一资源会收敛成一条,**数得准**;
 · 小红书/快手/贴吧/B站/知乎给的是**源链** ⇒ 每个推广号自己建链 ⇒ **会低估**;
 · `pan_id`(源链)只有部分推送点给(近 7 天带盘行里约 7%)⇒ 实际大多按 `pan_url` 聚;
-· 作品名只从 `《》` 取(台账里 `《》` 覆盖率仅 22%):没有书名号的行退化成按整条标题,
-  所以**同一作品的不同标题写法会被拆开**(实测 7 天里没有因此漏报,但别指望它全)。
+· 作品名主要从 `《》` 取(台账里 `《》` 覆盖率仅 22%),抖音那两档再从正文抽真资源名;
+  都没有的行退化成按整条标题,所以**同一作品的不同标题写法会被拆开**
+  (实测 8 天里没有因此漏报,但别指望它全);
+· 抖音那档若**账号名与资源名等长**(`白泽的梦` vs `muse`),先入语料的 `《》` 名仍会赢
+  (见 `_corpus_names` 的残余说明)—— 实测该账号下最长桶 2 人,够不上阈值。
 
-实测近 7 天仍有 6 次真起量能被它抓到(跨 1~4 个板块);但**"没报"不等于"没人推"**,别反推。
+实测近 8 天有 **1** 次真起量能被它抓到(按新的 `_corpus_names` 口径重放);
+但**"没报"不等于"没人推"**,别反推。
 
 ## 去向
 
@@ -127,12 +157,25 @@ def _identity(row) -> str:
 
 _BRACKET_RE = re.compile(r"《([^》]{2,30})》")
 
+#: 抖音对标号那两档 —— **这两档的 `《》` 可能是推广号账号名,不是作品名**(见 `_corpus_names`)。
+_DOUYIN_SECTIONS = ("douyin", "douyin_peer")
+
+#: 抖音标题里的**推广话术前缀**(2026-12-01)。同一份资源有人写「你们都在找的X」、
+#: 有人写「你们在找的X」、有人写「你们都在找X」⇒ 不剥就拆成三个桶,真起量报不出来。
+#: 只剥**固定短语**,不做通用去掉「的/找」这类词 —— 那会把 `找呀找朋友` 打坏。
+_LEAD_PREFIXES = ("你们都在找的", "你们都在找", "你们在找的", "你们在找", "都在找的", "都在找")
+
+#: **集标题**形态(`第 21 集：囡囡被欺负`)。它们**不是作品身份** —— 同一部剧的每一集
+#: 都是另一个字符串,拿它当桶会把「6 个人推同一部剧」拆成 6 个 1 人桶。
+_EPISODE_RE = re.compile(r"第\s*\d+\s*[集话期]")
+
 
 def _bracket_names(title: str) -> list[str]:
     """标题里 `《…》` 括起来的**候选作品名**(已 `resource_key` 归一并去掉空串)。
 
     ⚠️ 只认 `《》`:它是**作品名**的专用引号。`【】` 在本仓台账里是**装饰/网盘标语**
     (`【超级会员V2】` `【入口自取】` `【完整版】`),拿它当作品名会把不同资源并成一桶。
+    ⚠️ 抖音对标号那档 `《》` 也可能是**账号名** —— 由 `_corpus_names` 再并入真资源名来纠。
     """
     from app.services.resource_library import resource_key
 
@@ -141,6 +184,88 @@ def _bracket_names(title: str) -> list[str]:
         k = resource_key(m)
         if k and k not in out:
             out.append(k)
+    return out
+
+
+def _plausible_name(name: str) -> bool:
+    """这个抽出来的串**像不像一个资源专名**(护栏,2026-12-01)。
+
+    实测 `_resource_name_of` 在非抖音标题上会给出 `全网爆火的` / `最近全网火爆的`
+    (推广话术)、在抖音卡上会给出 `00:29`(卡片时长)、`66+水母版`(规格串)。
+    这些进了语料会把**不相干的资源并成一桶**,正是本模块要防的那类错。
+
+    四条护栏(都用真实样本对照过):
+      ① 首字是数字 ⇒ 时长/计数/规格(`00:29` `66+水母版`);
+      ② 含 `+`/`＋` ⇒ 规格串;
+      ③ 以 `的` 结尾 ⇒ 推广话术(`全网爆火的`)—— 作品名不会以"的"收尾;
+      ④ 归一后 < 4 字 / 含「网盘」⇒ 太泛(`夸克网盘` `百度网盘` 是**渠道名**,不是资源)。
+    """
+    from app.services.resource_library import resource_key
+
+    n = str(name or "").strip()
+    if not n or n[0].isdigit():
+        return False
+    if "+" in n or "＋" in n:
+        return False
+    if n.endswith("的"):
+        return False
+    if "网盘" in n:
+        return False
+    return len(resource_key(n)) >= 4
+
+
+def _title_resource_name(title: str, section: str = "") -> str:
+    """抖音行 → **剥掉账号名之后剩下的真资源名**(过 `_plausible_name` 护栏,不归一)。
+
+    ## 为什么(2026-12-01 生产事变)
+    抖音口令 `《白羊的梦》` 是推广号的**账号名**(也是口令)。同一条链 `VP2uvmsS…`
+    近 7 天挂着 **7 份完全不同的资源**(月虹提取助手 / vr致命猴子游戏 / 学霸集中营app /
+    忆伴ai聊天软件 / 三角洲极客私服 / filament织物实验室模拟器 / …)。
+    只按 `《》` 分桶时它们**全部并成一桶「白羊的梦」** ⇒ 14 个人的**不同资源**被报成
+    「资源突然有更多人在推:白羊的梦」。**14 个人是真的,错的是作品身份。**
+
+    取名字的规则整段复用 `douyin_leads._resource_name_of`(已有守卫),这里只加护栏:
+    · 集标题(`第 21 集：…`)不采 —— 同一部剧的每一集是无害的字符串,采了反而拆桶;
+    · 剥推广话术前缀(`你们都在找的X` → `X`),否则同一资源的不同话术会拆成多桶。
+    """
+    if section and section not in _DOUYIN_SECTIONS:
+        return ""
+    from app.services.douyin_leads import _resource_name_of
+    from app.services.resource_library import match_key
+
+    marks = _BRACKET_RE.findall(str(title or ""))
+    name = _resource_name_of({"title": str(title or ""),
+                              "mark": marks[0] if marks else ""})
+    if not name or _EPISODE_RE.search(name):
+        return ""
+    for p in _LEAD_PREFIXES:
+        if name.startswith(p) and len(name) > len(p):
+            name = name[len(p):].lstrip("的 ")
+            break
+    if marks and match_key(name) == match_key(marks[0]):
+        return ""                       #: 剥完还是账号名本身 ⇒ 没剥出东西
+    return name if _plausible_name(name) else ""
+
+
+def _corpus_names(title: str, section: str = "") -> list[str]:
+    """一行台账 → 它贡献给**链内作品语料**的候选名(已 `resource_key` 归一)。
+
+    ⚠️ 语料必须**跨窗口**共用一份(调用方负责:当前窗口与上一窗口喂同一份),
+    否则同一批行被分到两套桶,`prev_hands` 算成 0 = 假突增。
+
+    抖音对标号那档在 `《…》` 之外**再并入抽出来的真资源名**(见 `_title_resource_name`)。
+    `_work_key` 按"含于标题的最长名"归属,所以 `白羊的梦`(4 字) 会输给
+    `vr致命猴子游戏`(7 字) —— 账号名自然降级,不用另外排优先级。
+    ⚠️ 已知残余:两者**等长**时(`白泽的梦` vs `muse`)先加进语料的 `《》` 名赢,
+    仍会按账号名分桶。实测该账号下最长桶 2 人,够不上 6 人阈值;要改得看新的真实样本。
+    """
+    from app.services.resource_library import resource_key
+
+    out = _bracket_names(title)
+    name = _title_resource_name(title, section)
+    k = resource_key(name) if name else ""
+    if k and k not in out:
+        out.append(k)
     return out
 
 
@@ -162,14 +287,24 @@ def _work_key(title: str, names) -> str:
 
     ## 怎么分
 
-    ① 语料 = **本窗口 + 上一窗口**该盘链所有行的 `《…》` 名字(两个窗口必须用**同一份**
+    ① 语料 = **本窗口 + 上一窗口**该盘链所有行的 `_corpus_names`(两个窗口必须用**同一份**
        语料,否则同一批行会被分到两套桶里,增量算出来是假的);
     ② 一行归属到**含于它标题**的最长那个名字 —— 原始标题与归一后标题**任一命中即可**
        (归一化会把 `【】` 连里面的作品名一起剥掉,只看归一后的会漏);
     ③ 标题里没有任何名字 ⇒ 用它自己的 `resource_key`(裸标题变体极少,实测无影响)。
 
-    ⚠️ 为什么不用 `resource_library.same_resource` 两两比较:它把 `【】` 当装饰剥掉,
+    ⚠️ **为什么不用 `resource_library.same_resource` 两两比较**:它把 `【】` 当装饰剥掉,
     `【麦穗与羊】原稿未删版` 归一后是「原稿未删版…」,**作品名被剥没了**。
+
+    ## ⚠️⚠️ 2026-12-01 订正:**抖音对标号的 `《》` 是账号名,不是作品名**
+
+    上面那段"用 `《》` 当链内作品名"在**抖音对标号**那两档上会得出**反的结论**:
+    那里的 `《白羊的梦》` 是**推广号的账号名**,同一条链 `VP2uvmsS…` 近 7 天挂着
+    **7 份不同资源**。按 `《》` 分桶 ⇒ 14 个人的不同资源并成一桶,报成
+    「资源突然有更多人在推:白羊的梦」(2026-12-01 管理群真实卡片)。
+    ⇒ 语料改由 `_corpus_names` 组装:抖音那两档**再并入** `douyin_leads._resource_name_of`
+    剥出、过 `_plausible_name` 护栏的真资源名。因为这里取的是**最长命中**,
+    `白羊的梦`(4 字)自然输给 `vr致命猴子游戏`(7 字)⇒ 账号名自动降级。
     """
     from app.services.resource_library import resource_key
 
@@ -220,15 +355,16 @@ def detect_surges(session: Session, user_id: int, *, window_hours: float = 24.0,
         .order_by(PushLedger.pushed_at.asc())
     ).all()
 
-    #: ★★ 先按盘链归集 `《…》` 候选作品名 —— **当前窗口与上一窗口共用这一份语料**。
+    #: ★★ 先按盘链归集**候选作品名** —— **当前窗口与上一窗口共用这一份语料**。
     #: 若各用各的语料,同一批行会被分进两套桶,`prev_hands` 会算成 0(假突增)。
+    #: ⚠️ 组装规则见 `_corpus_names`(抖音那两档要并入剥账号名后的真资源名)。
     names: dict[str, list[str]] = {}
     for r in rows:
         pk = _identity(r)
         if not pk:
             continue
         bucket = names.setdefault(pk, [])
-        for n in _bracket_names(str(r.title or "")):
+        for n in _corpus_names(str(r.title or ""), str(r.section or "")):
             if n not in bucket:
                 bucket.append(n)
 

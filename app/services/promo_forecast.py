@@ -140,7 +140,7 @@ def detect_forecasts(session: Session, user_id: int, *, early_hours: float = 24,
     在短窗口里会被当成"新出现的",然后拿一个假的头 24h 去判它。
     """
     from app.db.models import PushLedger
-    from app.services.push_surge import _bracket_names, _identity, _work_key
+    from app.services.push_surge import _corpus_names, _identity, _work_key
 
     now = now or datetime.now()
     hist_start = now - timedelta(days=float(history_days))
@@ -154,14 +154,16 @@ def detect_forecasts(session: Session, user_id: int, *, early_hours: float = 24,
         .order_by(PushLedger.pushed_at.asc())
     ).all()
 
-    #: 链内作品名语料:与 `push_surge` 同一做法(否则同一条链上的不同作品会被并桶)
+    #: 链内作品名语料:**必须与 `push_surge` 用同一个组装函数** —— 两把尺子会让
+    #: 「预警报了的」和「排行榜说可搬的」分成两种作品身份(抖音那档尤其,那里的
+    #: `《…》` 是账号名,规则见 `push_surge._corpus_names`)。
     names: dict[str, list[str]] = {}
     for r in rows:
         pk = _identity(r)
         if not pk:
             continue
         bucket = names.setdefault(pk, [])
-        for n in _bracket_names(str(r.title or "")):
+        for n in _corpus_names(str(r.title or ""), str(r.section or "")):
             if n not in bucket:
                 bucket.append(n)
 

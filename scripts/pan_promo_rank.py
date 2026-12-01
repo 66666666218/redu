@@ -47,7 +47,7 @@ from sqlalchemy import or_, select, text                      # noqa: E402
 from app.db import get_session_local                          # noqa: E402
 from app.db.models import PushLedger                          # noqa: E402
 from app.services.push_ledger import pan_key                  # noqa: E402
-from app.services.push_surge import _bracket_names, _identity, _work_key  # noqa: E402
+from app.services.push_surge import _corpus_names, _identity, _work_key  # noqa: E402
 
 #: ⚠️ 套话滤网与源链识别**已挪到 `app.services.promo_forecast`**
 #: (`is_cta` / `src_type`)—— 实时作业与这份只读清单必须用**同一套**判据,
@@ -88,14 +88,14 @@ def rank(session, *, days: int = 30, min_hands: int = 5,
         .order_by(PushLedger.pushed_at.asc())
     ).all()
 
-    #: 每个(用户, 盘链)的《…》语料 —— 与 `push_surge.detect_surges` 同一做法
+    #: 每个(用户, 盘链)的作品语料 —— 与 `push_surge.detect_surges` **同一个函数**组装
     names: dict[tuple, list[str]] = defaultdict(list)
     for r in rows:
         pk = _identity(r)
         if not pk:
             continue
         bucket = names[(r.user_id, pk)]
-        for n in _bracket_names(str(r.title or "")):
+        for n in _corpus_names(str(r.title or ""), str(r.section or "")):
             if n not in bucket:
                 bucket.append(n)
 

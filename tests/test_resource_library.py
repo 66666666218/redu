@@ -569,3 +569,41 @@ class Test近似名必须真的点名:
             my="https://pan.quark.cn/s/aaa111")
         hit = fuzzy_have(session, 1, ["伪装直男"])
         assert hit and hit["my_link"] == "https://pan.quark.cn/s/aaa111"
+
+
+class Test近似片段也不许跨品牌合并:
+    """★★ 2026-12-01:上一批(`_is_cjk_swap`)只挡住了**等长**那一档。
+
+    实测残留:`same_resource('白羊的梦', '白泽的梦合集')` 等五个长度不等的变体
+    **仍然全 True** —— 它们走不进 ④(整名等长),而是 ⑤ 在长标题里找到了
+    **等长片段** `白泽的梦`、距离 1 ⇒ 判「同一个」。
+
+    为什么必须一起修:`same_resource` 不只在"要不要再搬"上用 ——
+    `push_ledger._same_resource_title`(台账判重)、`douyin_leads._fold_by_resource`
+    (线索折叠)、`quark_stale.grouped_hits`、`hotspot_agent._article_has_same_resource`
+    都拿它当判据 ⇒ 折叠/判重这一层仍会把白羊/白泽认成一份。
+
+    ⚠️ 边界:只有**等长的命中片段**才排除。插入/删除一个字(`白羊的梦` vs `白羊梦`)
+    与精确命中(装饰标题 `AI漫剧《伪装直男》全集`)一律照旧 —— 见 `Test同一资源的宽松判据`。
+    """
+
+    def test_长度不等的变体也不许跨品牌合并(self) -> None:
+        from app.services.resource_library import same_resource
+
+        for b in ("白泽的梦合集", "这是一个白泽的梦的合集", "《白泽的梦》全集",
+                  "白泽的梦 未删减", "白泽的梦同步更新"):
+            assert not same_resource("白羊的梦", b), f"「白羊的梦」不能并成「{b}」"
+            assert not same_resource(b, "白羊的梦"), "对称"
+
+    def test_另一族同样收紧(self) -> None:
+        from app.services.resource_library import same_resource
+
+        assert not same_resource("江叙的梦", "江南的梦合集")
+        assert not same_resource("白菜的梦", "白茶的梦合集")
+
+    def test_短名被长标题点名仍要放行(self) -> None:
+        """⚠️ 这条修法**不许**把 2026-10-17 那条正当需求收掉:库里的标题是带装饰的。"""
+        from app.services.resource_library import same_resource
+
+        assert same_resource("伪装直男", "AI漫剧《伪装直男》全集22集无雾")
+        assert same_resource("白羊的梦", "白羊的梦"), "完全相同"

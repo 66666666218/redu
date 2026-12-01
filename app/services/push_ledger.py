@@ -312,6 +312,41 @@ def _pan_of(it: dict) -> str:
     return pan
 
 
+def _dead_snapshot(session: Session | None, user_id: int):
+    """本轮的**我方链存活快照**(取不到返回 `None` = 不拦)。
+
+    判据出处只有 `resource_library.dead_links`(它自己带 60 秒进程内缓存,
+    三源:碰活标记 / 停用的夸克号 / `xunlei_resources.status='dead'`)。
+    ⚠️ 失败一律**当没有闸**:链路坏掉可以少挡一次,不能让推送整条挂掉。
+    """
+    if session is None:
+        return None
+    try:
+        from app.services.resource_library import dead_links
+
+        return dead_links(session, user_id)
+    except Exception:  # noqa: BLE001 - 快照算不出来就按"都没死"
+        logger.debug("推送台账:读取死链快照失败,按全活处理", exc_info=True)
+        return None
+
+
+def _is_dead_item(it: dict, dead) -> bool:
+    """这一条**客户会点开的那条链**是不是已判死?
+
+    ★★ 2026-12-01:只看 `my_link` 那半边是不够的 —— `search_resources` 对死链返回
+    `pan_url=死链 / my_link=""`,渲染层 `url = my_link or pan_url` 于是把死链配了出去
+    (实测 `L-《来源不明的爱》7` 在 12-01 06:09 判死之后,06:26 / 09:16 两轮仍被推)。
+    `_PAN_KEYS` 的顺序本来就是「我方链优先」——用 `_pan_of` 判,判的就是**客户点的那条**。
+    """
+    url = _pan_of(it)
+    if not url:
+        return False
+    try:
+        return bool(dead.is_dead(url))
+    except Exception:  # noqa: BLE001 - 判不动就当作活着(与 `_alive_link` 同一取舍)
+        return False
+
+
 def group_of(settings, section: str) -> tuple[str, ...]:
     """与 `section` 落在**同一个飞书群**的板块集合(含自己;认不出就是 `(section,)`)。
 
@@ -673,7 +708,8 @@ def drop_recent(session: Session, user_id: int, section: str, items: list[dict],
                 hot_rise_pct: float | None = None,
                 hot_rise_min_abs: float | None = None,
                 by_group: bool = False,
-                in_batch: bool = True) -> tuple[list[dict], int]:
+                in_batch: bool = True,
+                stats: dict | None = None) -> tuple[list[dict], int]:
     """按**推送台账**去掉最近已经推过的条目 → `(保留, 去掉的条数)`。
 
     ★ 2026-10-29 数据驱动的决定:12 天台账里同一 item 在 **24 小时内重推**的比例
@@ -848,7 +884,23 @@ def drop_recent(session: Session, user_id: int, section: str, items: list[dict],
                                        sections=scope, hot_of=hot_of)
     #: 我方链那一档的批内记录:身份 → 本批第一次推它时的标题(判据同 `seen_my`)
     _batch_my: dict[str, str] = {}
+    #: ★★ **死链闸**的快照(2026-12-01)。一次取、逐条判 —— 与 `search_resources`
+    #: 同一个取舍:一轮推送里库不会变,逐行查库会把旁路变成性能问题。
+    dead = _dead_snapshot(session, user_id)
+    #: 死链被挡的条数**单独记账** —— 它和"重复"是两件不同的事,混进 `_dup` 里,
+    #: 复盘时「今天挡了 20 条」会分不清是刷屏还是链死了(本仓「静默失败 = 假成功」那条)。
+    n_dead = 0
     for it in items:
+        #: ★★★ **死链闸排在最前面,不是排在豁免后面**(2026-12-01)。
+        #: `hot_rise_only` 的语义是"又火了就再推一遍"—— 但它推的必须是**能打开的链**。
+        #: 实测:12-01 06:09 判死的那条 `VP3imo7…`,06:26 / 09:16 两轮照样被推出去
+        #: (bilibili 播放 3731→72969、点赞 86→13590,增量 13504 > 该板块 10000 的下限
+        #: ⇒ 豁免放行)。豁免在上面、死链闸在下面,就是这个自相矛盾的结果。
+        #: ⇒ 已判死的链**无条件挡**,连"涨了就放行"也救不回来:那不是热度问题,是链没了。
+        #: ⚠️ 判的是 `_pan_of`(客户点开的那条),不是只看 `my_link` —— 见 `_is_dead_item`。
+        if dead is not None and _is_dead_item(it, dead):
+            n_dead += 1
+            continue
         key = _key_of(it)
         dup_item = key in seen
         title = _first(it, _TITLE_KEYS)
@@ -936,6 +988,9 @@ def drop_recent(session: Session, user_id: int, section: str, items: list[dict],
                     _batch_my[pk] = title
             except Exception:  # noqa: BLE001 - 取热度失败就按"已推过"处理
                 continue
+    if stats is not None:
+        #: 调用方给了 dict 就把两个数都交出去 —— 只报 `dropped` 的调用点看不出死链那部分。
+        stats.update({"dead": n_dead, "dropped": len(items) - len(kept)})
     return kept, len(items) - len(kept)
 
 

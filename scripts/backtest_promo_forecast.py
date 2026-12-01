@@ -45,7 +45,7 @@ from app.db import get_session_local                           # noqa: E402
 from app.db.models import PushLedger                           # noqa: E402
 from app.services.promo_forecast import (                       # noqa: E402
     is_cta as _is_cta, owned_keys as _owned_keys, src_type as _src_type)
-from app.services.push_surge import _bracket_names, _identity, _work_key  # noqa: E402
+from app.services.push_surge import _bracket_names, _corpus_names, _identity, _work_key  # noqa: E402,E501
 
 DIAG_DAYS = 7            # 至少观察这么久，否则「没爆」可能只是没看够
 RULES = (2, 3, 4, 5, 6, 8)
@@ -62,14 +62,15 @@ def _load(session, days: int):
         .order_by(PushLedger.pushed_at.asc())
     ).all()
 
-    #: 每个(用户, 盘链)的《…》语料 —— 与 `push_surge.detect_surges` 同一做法
+    #: 每个(用户, 盘链)的作品语料 —— 与 `push_surge.detect_surges` **同一个函数**组装
+    #: (抖音那档的 `《…》` 是账号名,规则见 `push_surge._corpus_names`)
     names: dict[tuple, list[str]] = defaultdict(list)
     for r in rows:
         pk = _identity(r)
         if not pk:
             continue
         bucket = names[(r.user_id, pk)]
-        for n in _bracket_names(str(r.title or "")):
+        for n in _corpus_names(str(r.title or ""), str(r.section or "")):
             if n not in bucket:
                 bucket.append(n)
     return now, rows, names
