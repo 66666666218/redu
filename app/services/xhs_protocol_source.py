@@ -259,9 +259,9 @@ def _fp_note() -> str:
             if not LAST_FP_OK else "")
 
 
-def _http_post(url: str, body: str, headers: dict, st, timeout: int = 25,
-               impersonate: str | None = None):
-    """★ **按"浏览器形状"发一个 POST** —— 指纹与出口都在这一层收口。
+def _http_request(method: str, url: str, body: str | None, headers: dict, st,
+                  timeout: int = 25, impersonate: str | None = None):
+    """★ **按"浏览器形状"发一个请求(GET/POST 都走这一支)** —— 指纹与出口都在这一层收口。
 
     ## 为什么要有它
     2026-10-12 第一次拿到真 `04` 登录凭据的实测:cookie 15 项 + `webSsk` 齐全,
@@ -287,11 +287,19 @@ def _http_post(url: str, body: str, headers: dict, st, timeout: int = 25,
 
     `impersonate`:调用方**已解析好**的指纹目标(推荐,这样它能按账号带 UA 推出来);
     不传则按 `headers["user-agent"]` + 配置**现解析**一次(兼容直接调用的老代码)。
+
+    ## 为什么要支持 GET(2026-12-01)
+    本模块原来叫 `_http_post`、只会 POST —— 拿它去打 GET 接口**一律 404**
+    (服务端没收到方法对应的路由,不是接口不存在)。要把只读接口收全
+    (`xhs_api.ENDPOINTS`),这一层必须能把方法透传下去。
+    ★ **GET 的 `body` 传 `None`**:签名用的 content 是"路径 + `?query`"
+    (见 `xhs_login._query`),与 POST 的"路径 + 紧凑 JSON"是两套拼法。
     """
     import requests
 
     from app.services import xhs_fingerprint as fp
 
+    method = str(method or "POST").upper()
     proxies = _xhs_proxies(st)
     if impersonate is None:
         #: 没显式传 ⇒ 按**这一次真正发出去的 UA** 解析(保证 UA 与 TLS 指纹同源)
@@ -304,8 +312,10 @@ def _http_post(url: str, body: str, headers: dict, st, timeout: int = 25,
 
             from app.services import xhs_net
 
-            kw: dict = dict(data=body.encode("utf-8"), headers=headers,
-                            timeout=timeout, impersonate=imp)
+            kw: dict = dict(headers=headers, timeout=timeout, impersonate=imp)
+            #: ⚠️ `data=None` 就**不传** —— 传空串会让 GET 变成"带一个空 body 的 GET"
+            if body is not None:
+                kw["data"] = body.encode("utf-8")
             if proxies:
                 kw["proxies"] = proxies
             #: ★★ **CA 证书包必须是"纯 ASCII 路径"** —— 否则 BoringSSL 打不开它,
@@ -315,10 +325,11 @@ def _http_post(url: str, body: str, headers: dict, st, timeout: int = 25,
             ca = xhs_net.ca_bundle()
             if ca:
                 kw["verify"] = ca
-            resp = cffi.post(url, **kw)
+            #: 同上:POST 走 `cffi.post`(保老行为与既有桩点),GET 才用通用 `request()`
+            resp = cffi.post(url, **kw) if method == "POST" else cffi.request(method, url, **kw)
             globals()["LAST_FP_OK"] = True
-            logger.debug("小红书请求:curl_cffi(impersonate=%s%s) → %s",
-                         imp, "+代理" if proxies else "", resp.status_code)
+            logger.debug("小红书请求:curl_cffi(%s impersonate=%s%s) → %s",
+                         method, imp, "+代理" if proxies else "", resp.status_code)
             return resp
         except Exception as exc:  # noqa: BLE001
             #: ⚠️ **故意用 warning 而不是 info**:这次事故的根因就是"指纹层悄悄失效了
@@ -340,8 +351,23 @@ def _http_post(url: str, body: str, headers: dict, st, timeout: int = 25,
                 logger.debug("  本次头部: %s", {k: len(str(v)) for k, v in (headers or {}).items()})
             except Exception:  # noqa: BLE001 - 诊断本身不许影响主流程
                 pass
-    return requests.post(url, data=body, headers=headers, timeout=timeout,
-                         proxies=proxies)
+    req_kw: dict = dict(headers=headers, timeout=timeout, proxies=proxies)
+    if body is not None:
+        req_kw["data"] = body
+    #: ⚠️ **旧行为是 `requests.post(url, data=..., ...)`** —— POST 那条要**逐字保持**
+    #: (仓库里有多条测试把 `requests.post` 换成桩来"记下请求体";改成
+    #: `requests.request("POST", ...)` 会让那些桩**一条都不被调用**,于是它们测的
+    #: 就悄悄变成"真发请求"了 —— 本仓的「替身压根没被调用」那种假绿)。
+    if method == "POST":
+        return requests.post(url, **req_kw)
+    return requests.request(method, url, **req_kw)
+
+
+def _http_post(url: str, body: str, headers: dict, st, timeout: int = 25,
+               impersonate: str | None = None):
+    """**发一个 POST**(= `_http_request("POST", ...)`,老调用点零改动)。"""
+    return _http_request("POST", url, body, headers, st, timeout=timeout,
+                         impersonate=impersonate)
 
 
 def cookie_bytes(ck: dict) -> int:
@@ -391,8 +417,6 @@ def _search_with(ck: dict, ssk: bytes, kws: list[str], st, pages: int,
     `hints`:`sec-ch-ua*` 客户端提示头(由 `pool.hints_of(ref)` 从存档取,可为 `None`)。
     真实浏览器发请求时一定带这一组;我们原来一个都不发 ⇒ 与 UA 那处是**同一类自曝**。
     """
-    import requests
-
     from app.services import xhs_fingerprint
 
     #: ★ **一次解析,全程复用** —— `ua` 进 Header,`impersonate` 进 TLS 层,两者同源。
