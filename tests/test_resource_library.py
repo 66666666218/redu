@@ -448,6 +448,53 @@ class Test同一资源的宽松判据:
         assert not same_resource("伪装直男", "伪装")
 
 
+class Test同构品牌名不许合并:
+    """★★ 2026-11-30 生产事变:有一整族资源叫 `X的梦` —— 白羊/白泽/白菜/白茶/江叙/江南
+
+    归一后它们**互相只差一个字**,`limit=1` 那条近似档正好放行 ⇒ 六个**不同资源**
+    全部互相判「同一个」。实际后果:一条 `白羊的梦` 的抖音线索被挂上了库里
+    `白泽的梦` 那条迅雷链(该链实测 `share_status=EXPIRED`,是死链),
+    随后 14 个推手被当成「都在推白羊的梦」报进管理群。
+
+    判据:近似档**不适用于「等长且差异字全是 CJK」**(`_is_cjk_swap`)。理由 ——
+    繁简在 `match_key` 那一层就归一了(`偽裝直男`≡`伪装直男`),能活到这里的
+    同位置换字就是**名字本身是另一个**,不是写法不同。
+    """
+
+    def test_同构品牌名不算同一资源(self) -> None:
+        from app.services.resource_library import claims_resource, same_resource
+
+        for a, b in (("白羊的梦", "白泽的梦"), ("白羊的梦", "白菜的梦"),
+                     ("白羊的梦", "白茶的梦"), ("江叙的梦", "江南的梦")):
+            assert not same_resource(a, b), f"「{a}」与「{b}」是两个资源"
+            assert not claims_resource(a, b), f"「{a}」不能声称是「{b}」"
+            assert not same_resource(b, a), "对称"
+
+    def test_英文单字母不同照旧放行(self) -> None:
+        """★ `伪装Z男`(实测数据里就有)的差异字是**拉丁字母** —— 不在这条判据里,
+        它仍靠编辑距离认成一个。`後宮`/`偽裝直男` 的繁简在 `match_key` 已归一,也不受影响。"""
+        from app.services.resource_library import same_resource
+
+        assert same_resource("伪装Z男", "伪装直男"), "拉丁字母换字仍走编辑距离"
+        assert same_resource("偽裝直男", "伪装直男"), "繁简"
+        assert same_resource("後宮", "后宫"), "繁简"
+
+    def test_多一字或少一字照旧放行(self) -> None:
+        """等长**且**有 CJK 换字才收紧 —— 「白羊的梦」vs「白羊梦」是少一个字,不算。"""
+        from app.services.resource_library import claims_resource, same_resource
+
+        assert same_resource("白羊的梦", "白羊梦")
+        assert claims_resource("白羊的梦", "白羊梦")
+        assert same_resource("白羊的梦", "白羊的梦"), "完全相同"
+
+    def test_书名号里精确点名仍放行(self) -> None:
+        """《…》【…】里**精确**写着它 —— 那是标题明确在说这个资源,不该被近似档的新判据拦住。"""
+        from app.services.resource_library import claims_resource
+
+        assert claims_resource("《白羊的梦》 网盘下载", "白羊的梦")
+        assert claims_resource("【白羊的梦】全集", "白羊的梦")
+
+
 def test_匹配键会把繁体字折成简体() -> None:
     """`match_key` 是**所有匹配**的入口 ⇒ 繁简在那一层就归一,下游不必各写一遍。"""
     from app.services.resource_library import match_key

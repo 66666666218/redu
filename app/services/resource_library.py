@@ -487,6 +487,11 @@ def claims_resource(first: str, name: str) -> bool:
     (用户 2026-10-17 口径),而描述短语**过不了**:它们既不在标题开头,
     也不是被《》【】点名的对象。
 
+    ⚠️ **等长且只差同位置 CJK 换字 ⇒ 判否**(2026-11-30,`_is_cjk_swap`):
+    实测 `X的梦` 那一族(白羊/白泽/白菜/白茶的梦 …)归一到只差一个字,
+    `白羊的梦` 的抖音线索就这样拿到了 `白泽的梦` 那条死链。
+    繁简在 `match_key` 早已归一 ⇒ 能活到这里的同位置换字 = **另一个资源名**。
+
     ⚠️ 短于 3 个字不做近似(与 `same_resource` 的 `_contains_fuzzy` 同一口径):
     2 个字太泛,会把无关的东西认成同一份。
     ⚠️ 这是**加在 `fuzzy_have` 上的一道闸**(那才是"要给客户出链"的入口),
@@ -499,6 +504,11 @@ def claims_resource(first: str, name: str) -> bool:
     a, b = resource_key(first), resource_key(name)
     if not a or not b or len(b) < 3:
         return False
+    if _is_cjk_swap(a, b):
+        #: ★ 2026-11-30:等长且只差同位置 CJK 换字 ⇒ **近似这一档判否**(`X的梦` 那一族)。
+        #: 但《…》【…】里**精确点名**的照样算(下面那个分支仍要走一遍)。
+        segs = [resource_key(m.group(1)) for m in _POINTING_RE.finditer(first)]
+        return any(s == b for s in segs)
     limit = 1 if min(len(a), len(b)) <= 6 else 2
     if a[0] != b[0]:
         #: 首字不同 ⇒ **只可能是点名**(中文资源名首字极少漂移,与 `same_resource` 同口径)
@@ -546,6 +556,40 @@ def _edit_distance(a: str, b: str, limit: int) -> int:
     return prev[-1]
 
 
+_CJK_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+
+
+def _is_cjk_swap(a: str, b: str) -> bool:
+    """**等长**的两个名字,差异**全是同位置的 CJK↔CJK 换字**吗?(2026-11-30)
+
+    ## 为什么要有这一条
+    `same_resource`/`claims_resource` 的近似档本来是给「繁简/异体/个别字不同」开的口子。
+    实测这条口子被**同构品牌名**吃掉了 —— 有一整族资源叫 `X的梦`:
+
+        白羊的梦 / 白泽的梦 / 白菜的梦 / 白茶的梦 / 江叙的梦 / 江南的梦 …
+
+    它们在 `resource_key` 归一后互相只差一个字(`limit=1` 正好放行),于是
+    **六个不同的资源全部互相判「同一个」**:生产事变 —— `白羊的梦` 的抖音线索被挂上了
+    `白泽的梦` 那条**迅雷链接**(该链还是 `share_status=EXPIRED` 的死链),
+    随后 14 个推手被当成「都在推白羊的梦」报进管理群。
+
+    这个差异**不是**繁简/异体:繁→简在 `match_key` 那一层就归一了
+    (`偽裝直男`≡`伪装直男`、`後宮`≡`后宫`),能活到这里的同位置 CJK 换字
+    就是**名字本身就是另一个**(`羊/泽/菜/茶/叙/南` 是品牌位,不是写法位)。
+    实测唯一依赖近似档的正当用例 `伪装Z男` vs `伪装直男` 的差异字是**拉丁字母**,
+    不落在这条判据里(**这条判据只认 CJK↔CJK**)。
+
+    ⚠️ 只在**等长**时判:插入/删除一个字(`白羊的梦` vs `白羊梦`)仍交给编辑距离 ——
+    那多半是写法长短,不是品牌位替换。等长但没有差异(同一个串)返回 False。
+    """
+    if not a or len(a) != len(b) or a == b:
+        return False
+    diffs = [(ca, cb) for ca, cb in zip(a, b) if ca != cb]
+    if not diffs:
+        return False
+    return all(_CJK_CHAR_RE.match(ca) and _CJK_CHAR_RE.match(cb) for ca, cb in diffs)
+
+
 def _contains_fuzzy(hay: str, needle: str, limit: int) -> bool:
     """`hay`(库里那条标题)里有没有**一段**与 `needle` 编辑距离 ≤ limit 的片段。
 
@@ -581,6 +625,12 @@ def same_resource(a: str, b: str) -> bool:
       ④ 长度差 ≤ limit 且整体编辑距离 ≤ limit(短名容 1 字、长名容 2 字),**或**
       ⑤ 短名能**近似地出现**在长标题里(`_contains_fuzzy`)—— 库里的标题是带装饰的。
 
+    ⚠️⚠️ **④/⑤ 的近似档不适用于「等长、差异字全是 CJK」**(2026-11-30 加,见
+    `_is_cjk_swap`):实测 `X的梦` 那一族(白羊/白泽/白菜/白茶的梦 …)在归一后只差一个字,
+    六个**不同资源**全部互相判 True —— 生产事变:`白羊的梦` 的线索被挂上 `白泽的梦` 的死链。
+    繁简在 `match_key` 那层已归一,**能活到这里的同位置换字就是另一个名字**。
+    ⚠️ 但 `④` 里**插入/删除一个字**(`白羊的梦` vs `白羊梦`)**照旧放行**,不清零。
+
     ⚠️ 它**只用于"要不要再搬一份"与"算不算同一个资源"**;
     **不用于给客户展示链**(展示仍走 `_title_claims` 那套严格判据)——「给错链比不给链更坏」。
     """
@@ -594,6 +644,8 @@ def same_resource(a: str, b: str) -> bool:
     if (dx and dy and dx != dy) or (nx and ny and nx != ny):
         return False                      #: ② 集数/季数/年份冲突
     limit = 1 if min(len(x), len(y)) <= 6 else 2
+    if _is_cjk_swap(x, y):
+        return False                      #: ★ 等长且只差同位置 CJK 换字 ⇒ 是另一个名字(`X的梦` 那一族)
     if abs(len(x) - len(y)) <= limit:
         #: ③ 长度接近 ⇒ 才谈"首字必须一样"(长标题常以拉丁/装饰开头,不能拿它首字来卡)
         if x[0] != y[0]:
