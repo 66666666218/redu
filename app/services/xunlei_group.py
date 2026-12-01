@@ -1010,6 +1010,14 @@ def transfer_pending(session, user_id: int, limit: int = 5, settings=None) -> di
                     if isinstance(_need, int) and (too_large_need is None or _need > too_large_need):
                         too_large_need, too_large_free = _need, out.get("free_size")
                     too_large_names.append(str(row.title or "")[:60])
+                    # ★★ **搬不动的重搬行必须让位**(2026-12-01 生产首轮实测):
+                    # 优先位按 `requeued_at` **升序**挑,而「单个资源比剩余空间大」的行
+                    # 转存不成、行保持 pending、`requeued_at` 纹丝不动 ⇒ 它俩**每轮都排最前**
+                    # (实测首轮正是 91.66 GiB / 2.93 GiB 两条),后面 18 条能搬的重搬行
+                    # 永远轮不到 —— 优先位成了饥饿位。刷成"现在" = 记下"下次再试",
+                    # 队伍里别人的先后不变。
+                    if row.requeued_at is not None:
+                        row.requeued_at = datetime.now()
                     # ★ **搬不进 ≠ 推不了**(2026-11-23):这条的源链是好的,客户点开就能拿。
                     # 原来它只被记进「单个太大跳过N」,一条都不推 —— 实测每轮都有 5~6 条
                     # 这样沉在队里(最大那个要 175 GiB),而客户那边整天看不到更新。

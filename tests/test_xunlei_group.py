@@ -1808,3 +1808,72 @@ def test_优先名额为零时重搬行照普通队列排队(session, monkeypatc
     assert "老死链资源2" not in picked, \
         f"关掉优先位后老行居然进了本轮(说明优先位不是配置生效的): {picked}"
     assert len(picked) == 6
+
+
+def _requeue_row(session, share_id: str, title: str, *, prio_age_minutes: int) -> XunleiGroupShare:
+    """造一条**已经打回重搬**的行(上一轮 `requeue_dead_links` 的产物)。
+
+    ⚠️ 必须是 `pending` + `our_url` 已清:造 `ok` 的话本轮开头那次重排会把它
+    再打回一遍、`requeued_at` 全刷成同一时刻,这里想测的排序就被冲掉了。
+    """
+    row = XunleiGroupShare(
+        user_id=1, group_id="g", share_id=share_id, title=title,
+        origin_url=f"https://pan.xunlei.com/s/SRC{share_id}", status="pending",
+        our_url="", pass_code="", fid="", moved_at=None,
+        msg_time=datetime.now() - timedelta(days=2),
+        requeued_at=datetime.now() - timedelta(minutes=prio_age_minutes),
+        message="我方链已死(命中死链快照)⇒ 打回重搬")
+    session.add(row)
+    session.commit()
+    return row
+
+
+def test_搬不动的重搬行不许每轮霸占优先位(session, monkeypatch) -> None:
+    """★★ **生产首轮实测**(2026-12-01 14:09):优先位按 `requeued_at` 升序,
+    最前面两条恰好是「单个资源比剩余空间大」的(91.66 GiB / 2.93 GiB)——
+    它们**转存不成、行保持 pending、`requeued_at` 纹丝不动** ⇒ 下一轮还是它俩
+    排最前,后面能搬的重搬行**永远轮不到**(饿死)。
+
+    修法:搬不动时把 `requeued_at` **刷到队尾**(记"下次再试"),把优先位让给别的重搬行。
+    """
+    from app.services import xunlei_transfer as xt
+    from app.services.resource_library import reset_dead_cache
+
+    reset_dead_cache()
+    _requeue_row(session, "HUGE", "超大包资源", prio_age_minutes=50)   #: 最先被打回 ⇒ 排最前
+    _requeue_row(session, "FINE", "正常大小资源", prio_age_minutes=40)
+    _requeue_row(session, "WAIT", "排第三的资源", prio_age_minutes=30)
+    session.add_all([XunleiGroupShare(
+        user_id=1, group_id="g", share_id=f"NEW{i}", title=f"新资源{i}",
+        origin_url=f"https://pan.xunlei.com/s/SRCN{i}", status="pending",
+        msg_time=datetime.now() - timedelta(hours=i)) for i in range(1, 11)])
+    session.commit()
+
+    def fake(url, parent_id="", settings=None, **kw):
+        if url == "https://pan.xunlei.com/s/SRCHUGE":
+            return {"status": "failed", "code": "space_insufficient",
+                    "required_size": 188_550_109_029, "free_size": 1_000_000,
+                    "message": "空间不足:这个包需要 175.6 GiB,盘上只剩 未知"}
+        return {"status": "ok", "share_url": f"https://pan.xunlei.com/s/OUR-{url[-4:]}",
+                "code": "c", "fid": "F"}
+
+    monkeypatch.setattr(xt, "quota_ratio", lambda cred=None, **kw: 0.3)
+    monkeypatch.setattr(xt, "transfer_and_share", fake)
+
+    out = xg.transfer_pending(session, 1, limit=6, settings=_PrioritySettings())
+    picked = [it["title"] for it in out["items"]]
+    assert "正常大小资源" in picked, f"能搬的重搬行被超大包挤掉了: {picked}"
+    assert "排第三的资源" not in picked, "优先位只有 2 个,第三条不该进本轮"
+
+    #: ★ 核心:搬不动的那条**必须让位** —— 它的 `requeued_at` 被刷到最新
+    rows = {r.share_id: r for r in session.scalars(select(XunleiGroupShare)).all()}
+    assert rows["HUGE"].status == "pending", "搬不动仍要保持 pending(清空间后还能搬)"
+    assert rows["HUGE"].requeued_at is not None
+    assert rows["HUGE"].requeued_at > rows["WAIT"].requeued_at, \
+        "搬不动的行 requeued_at 没被刷到队尾,下一轮还会霸占优先位"
+
+    #: 下一轮:它能搬的话照样会被挑中(不是被永久塞到队尾)
+    out2 = xg.transfer_pending(session, 1, limit=6, settings=_PrioritySettings())
+    assert "排第三的资源" in [it["title"] for it in out2["items"]], \
+        "上一轮没轮到的重搬行,下一轮必须排到"
+
