@@ -506,16 +506,28 @@ def _search_with(ck: dict, ssk: bytes, kws: list[str], st, pages: int,
                 raise XhsProtocolError(f"请求失败:{type(exc).__name__}: {str(exc)[:90]}",
                                        kind="network") from exc
             if r.status_code == 461:
-                # ⚠️ **461 其实是两种,必须分开**(2026-10-10 实测矩阵):
-                #   · 响应体 `code:300011 当前账号存在异常` ⇒ **账号级**,与签名无关
-                #     (换号 / 过验证才对,改代码是白折腾);
-                #   · 响应体 `code:0, data:{}`(**静默空**)⇒ **签名/指纹没通过**。
-                # 混成一句话的代价:账号被限时我们会一直去"比对签名常量"。
+                # ⚠️ **461 的响应体要分开读**(2026-10-10 实测矩阵):
+                #   · 响应体 `code:0, data:{}`(**静默空**)⇒ 多半是**签名/指纹没通过**;
+                #   · 带 `300011` ⇒ 这个码有**四族**(见 `doc` §14.1 与
+                #     `xhs_api._classify` 的同一段):签名格式 / 模板版本 / `x-rap-param`
+                #     没发 / **脚本请求密度**。⚠️ 2026-12-01 实测:前 4 发全 200 真数据、
+                #     第 5 发才 300011,而**同一时刻浏览器里那枚会话被销** ⇒ 最常见的成因
+                #     是「刚铸的会话 + 连发脚本请求」,**修法是重登,不是换号**
+                #     (更不是"账号级封禁、只能等解封" —— 那句 10-15 之后就不成立了:
+                #     两个不同号、两枚全新会话回的是同一个 300011)。
+                # 混成一句话的代价:会把"我们自己把会话打死"读成"账号被判了"。
                 _body = r.text[:300]
-                if "300011" in _body or "账号存在异常" in _body:
+                if "300011" in _body or "账号存在异常" in _body or "Account abnormal" in _body:
                     raise XhsProtocolError(
-                        f"小红书**账号异常**(HTTP 461;{_body[:110]})—— **账号级,与签名无关**。"
-                        f"修法:换号或过验证 `python tools/xhs_pass_verify.py <档案目录>`"
+                        f"小红书**账号异常**(HTTP 461;{_body[:110]})。⚠️ 这个码有**四族**,"
+                        f"别只看字面:\n"
+                        f"  · **脚本请求密度**:刚登录就连发协议请求 ⇒ 会话被销 —— 先去浏览器里"
+                        f"看那枚 `web_session` 是否已掉成游客档/空,**修法是重登**"
+                        f"(`tools/xhs_cdp_export.py` / `tools/xhs_browser_login.py <档案>`);\n"
+                        f"  · **签名/头集**:模板版本号过旧、或缺 `x-rap-param` ⇒ 数实际发出去的"
+                        f" `x-*` 是不是 8 个;\n"
+                        f"  · **真账号级处罚**:才轮到换号或过验证 "
+                        f"`python tools/xhs_pass_verify.py <档案目录>`"
                         + _fp_note(),
                         kind="restricted", needs_human=True)
                 raise XhsProtocolError(
