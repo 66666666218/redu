@@ -142,6 +142,114 @@ class TestFingerprintStore:
         assert A.load_fp(db, 987654) == {}
 
 
+class TestXsMaterialStore:
+    """★ `x-s-common` 素材的**存取与优先级**(2026-12-01)。
+
+    与指纹的关键差别:**空要覆盖写**(不是跳过)—— 跳过会留下**上一次**的 `b1`,
+    而它会被拼进**这一次** cookie 的头里,正是"看起来合理的错值"。
+    """
+
+    @pytest.fixture()
+    def db(self):
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+
+        from app.db import models  # noqa: F401
+        from app.db.database import Base
+
+        engine = create_engine("sqlite://")
+        Base.metadata.create_all(engine)
+        s = sessionmaker(bind=engine)()
+        try:
+            yield s
+        finally:
+            s.close()
+
+    def test_存了能读回来(self, db) -> None:
+        from app.services import xhs_accounts as A
+
+        mat = {"b1": "B" * 60, "dsllt": "1796", "dsl": "1793", "platform": "Windows",
+               "app_version": "6.62.3", "x0": "1", "sig_count": "3"}
+        A.save_xs_material(db, 1, mat)
+        db.commit()
+        got = A.load_xs_material(db, 1)
+        assert got["b1"] == "B" * 60 and got["app_version"] == "6.62.3"
+
+    def test_空要覆盖写_不许留上一次(self, db) -> None:
+        """★ 这是与 `save_fp` **相反**的取舍:旧的素材比没有更危险。"""
+        from app.services import xhs_accounts as A
+
+        A.save_xs_material(db, 1, {"b1": "OLD" * 20})
+        db.commit()
+        A.save_xs_material(db, 1, {})                 #: 这次采不到
+        db.commit()
+        assert A.load_xs_material(db, 1) == {}, "旧 b1 必须被清掉(否则会拼进新 cookie 的头)"
+
+    def test_没有_b1_整份当没有(self, db) -> None:
+        """`b1` 缺了 `x8`/`x9` 都算不出来 ⇒ 其余的留着也没用。"""
+        from app.services import xhs_accounts as A
+
+        A.save_xs_material(db, 1, {"dsllt": "1", "platform": "Windows"})
+        db.commit()
+        assert A.load_xs_material(db, 1) == {}
+
+    def test_读不到回空字典不抛(self, db) -> None:
+        from app.services import xhs_accounts as A
+
+        assert A.load_xs_material(db, 987654) == {}
+
+
+class TestXsMaterialOf:
+    """★ 素材与 cookie **同源**:存档优先、库里兜底(与 `fingerprint_of` 同一优先级)。"""
+
+    def test_存档里有就用存档(self, tmp_path) -> None:
+        import json
+
+        from app.services import xhs_accounts as A
+
+        p = tmp_path / "xhs_session_t.json"
+        p.write_text(json.dumps({"cookies": {"a1": "x"},
+                                 "xs_material": {"b1": "B" * 60, "platform": "Windows"}}),
+                     encoding="utf-8")
+        ref = A.AccountRef(key="session_file:t", kind="session_file", path=str(p))
+        got = A.xs_material_of(ref)
+        assert got["b1"] == "B" * 60 and got["platform"] == "Windows"
+
+    def test_存档没有才回落库里(self, monkeypatch) -> None:
+        from app.services import xhs_accounts as A
+
+        ref = A.AccountRef(key="cookie_store:1", kind="cookie_store", user_id=1)
+        monkeypatch.setattr(A, "load_xs_material", lambda s, u: {"b1": "库里" * 30})
+        assert A.xs_material_of(ref, object())["b1"] == "库里" * 30
+
+    def test_都没给_session_就不去碰库(self, monkeypatch) -> None:
+        """没有 session 就没有"库里那份" —— 不许拿它猜。"""
+        from app.services import xhs_accounts as A
+
+        called: list = []
+        monkeypatch.setattr(A, "load_xs_material", lambda s, u: called.append(u) or {})
+        ref = A.AccountRef(key="cookie_store:1", kind="cookie_store", user_id=1)
+        assert A.xs_material_of(ref, None) == {}
+        assert called == []
+
+    def test_老存档没有这字段回空(self, tmp_path) -> None:
+        import json
+
+        from app.services import xhs_accounts as A
+
+        p = tmp_path / "xhs_session_t.json"
+        p.write_text(json.dumps({"cookies": {"a1": "x"}}), encoding="utf-8")
+        ref = A.AccountRef(key="session_file:t", kind="session_file", path=str(p))
+        assert A.xs_material_of(ref) == {}
+
+    def test_存档坏了不炸(self, tmp_path) -> None:
+        from app.services import xhs_accounts as A
+
+        ref = A.AccountRef(key="session_file:t", kind="session_file",
+                           path=str(tmp_path / "nope.json"))
+        assert A.xs_material_of(ref) == {}
+
+
 class TestFingerprintOf:
     """★ **存档优先、库里兜底** —— 优先级只此一处写死。"""
 
@@ -185,11 +293,13 @@ class TestExportWritesBoth:
 
         written: dict = {}
         monkeypatch.setattr(CE, "read_profile",
-                            lambda p=None: ({"a1": "A", "web_session": "04x", "webId": "W", "id_token": "T"}, "真UA", {"h": "1"}))
+                            lambda p=None: ({"a1": "A", "web_session": "04x", "webId": "W", "id_token": "T"}, "真UA", {"h": "1"}, {}))
         monkeypatch.setattr("app.services.cookie_store.set_cookie",
                             lambda db, uid, plat, blob: written.update(cookie=blob))
         monkeypatch.setattr(A, "save_fp",
                             lambda db, uid, ua, hints=None: written.update(ua=ua, hints=hints))
+        monkeypatch.setattr(A, "save_xs_material",
+                            lambda db, uid, mat=None: written.update(mat=mat))
         msg = CE.export_from_profile(object(), 1)
         assert written["cookie"].startswith("a1=A")
         assert written["ua"] == "真UA" and written["hints"] == {"h": "1"}
@@ -199,7 +309,8 @@ class TestExportWritesBoth:
         from app.services import xhs_accounts as A
 
         monkeypatch.setattr(CE, "read_profile",
-                            lambda p=None: ({"a1": "A", "web_session": "04x", "webId": "W", "id_token": "T"}, "", {}))
+                            lambda p=None: ({"a1": "A", "web_session": "04x", "webId": "W", "id_token": "T"}, "", {}, {}))
         monkeypatch.setattr("app.services.cookie_store.set_cookie", lambda *a, **k: None)
         monkeypatch.setattr(A, "save_fp", lambda *a, **k: None)
+        monkeypatch.setattr(A, "save_xs_material", lambda *a, **k: None)
         assert "没读到指纹" in CE.export_from_profile(object(), 1)

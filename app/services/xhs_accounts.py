@@ -524,6 +524,42 @@ def hints_of(ref: AccountRef) -> dict[str, str]:
     return {str(k): str(v) for k, v in got.items() if k and v}
 
 
+#: `x-s-common` 素材里**必须有**的几项(缺 `b1` 就整份拼不出来 —— 见 `build_xs_common`)
+XS_MATERIAL_KEYS = ("b1", "dsllt", "dsl", "x0", "app_version", "platform", "sig_count")
+
+
+def xs_material_of(ref: AccountRef, session=None) -> dict:
+    """★ 取这个账号的 **`x-s-common` 素材**(2026-12-01)。读不到回 `{}`。
+
+    ## 为什么素材要跟着**凭据**存
+    `x-s-common` 的 15 个字段里,**8 个是这台机器/这次会话的现场值**
+    (本地存储里的 `b1` / `dsllt` / `b1b1`,页面上的 `_dsl` / 平台 / 版本,
+    会话计数 `sc`)—— 它们不来自 cookie,也不来自签名算法。
+    而它与 cookie **同源**:`x5` 就是这枚 cookie 的 `a1`。
+    ⇒ 和 `ua` / `client_hints` 同一条规矩:**与 cookie 同一次导出、同一处读齐**。
+
+    ## 两处来源,优先级与 `fingerprint_of` **一致**:存档优先、库里兜底
+    `kind=session_file` 的存档(`tools/xhs_cdp_export.py` / `xhs_browser_login` 写的,
+    带 `xs_material`)优先;没有才读 `save_xs_material` 存进 HDL 库的那份。
+
+    ## ⚠️ `b1` 会过期,这里**不做**新鲜度判断
+    实测它在一个活页面里 33 秒就能变 4 次(见 `xhs_sign_pure` 那一节)。
+    而"多久算凉"没有实测标定 ⇒ 编一个阈值会把可用素材提前扔掉
+    (与 [[falsification-needs-control-variables]] 同一条纪律)。
+    ⇒ 现在照读;等有了实测标定再谈"过期判据"。
+    """
+    def _norm(mat) -> dict:
+        if not isinstance(mat, dict):
+            return {}
+        out = {k: mat[k] for k in XS_MATERIAL_KEYS if mat.get(k)}
+        return out if out.get("b1") else {}      #: 没有 `b1` ⇒ 拼不出来,整份当没有
+
+    got = _norm(_session_meta(ref).get("xs_material"))
+    if got or session is None:
+        return got
+    return _norm(load_xs_material(session, ref.user_id))
+
+
 def fingerprint_of(ref: AccountRef, session=None) -> tuple[str, dict[str, str]]:
     """★ 这个账号的 **`(ua, sec-ch-ua*)`** —— **存档优先,库里兜底**。
 
@@ -547,6 +583,59 @@ def fingerprint_of(ref: AccountRef, session=None) -> tuple[str, dict[str, str]]:
 
 def _fp_key(user_id: int) -> str:
     return f"xhs_fp_{user_id}"
+
+
+def _xs_key(user_id: int) -> str:
+    return f"xhs_xs_material_{user_id}"
+
+
+def save_xs_material(db, user_id: int, mat: dict | None) -> None:
+    """写 `x-s-common` 素材(存 `system_config`),与指纹**同一规矩**:**覆盖写**,含空值。
+
+    ⚠️ 为什么空也要写:空意味着"这次导出采不到"(见 `xhs_cookie_export.read_profile`)。
+    如果跳过不写,库里会留着**上一次**的素材 —— 而 `b1` 是会自变、会凉的现场值,
+    "旧素材配新 cookie"就是本项目反复出现的那类**看起来合理的错值**
+    (与 `save_fp` 的空 UA 不写是**相反**的取舍:那里"没有"能被发现,
+    这里"旧的"不能 —— 所以宁可显式清空)。
+
+    ⚠️ 素材不是凭据,**丢掉不致命**:它只决定 `x-s-common` 发不发,不影响 cookie/ssk。
+    """
+    from sqlalchemy import select
+
+    from app.db.models import SystemConfig
+
+    payload = json.dumps({k: v for k, v in dict(mat or {}).items() if v},
+                         ensure_ascii=False)
+    row = db.scalar(select(SystemConfig).where(SystemConfig.key == _xs_key(user_id)))
+    if row is None:
+        db.add(SystemConfig(key=_xs_key(user_id), value=payload))
+    else:
+        row.value = payload
+
+
+def load_xs_material(session, user_id: int) -> dict:
+    """读回 `x-s-common` 素材;**读不到回 `{}`**(不抛 —— 调用方自己兜)。
+
+    ## ⚠️ 这里**不做**新鲜度判断(2026-12-01)
+    `b1` 在活页面里 33 秒就能变 4 次 ⇒ 一份存了几小时的素材**未必还是站点此刻的值**。
+    但"多久算凉"没有实测标定过,**编一个阈值比不判更糟**(会把可用素材提前扔掉)。
+    ⇒ 现在**照读**:协议路拿它拼 `x-s-common`,把"能不能用"留给"下一次实测"去定。
+    唯一确定的是**凭据已经死的情况它一定没用** —— 那由账号状态那层负责。
+    """
+    try:
+        from sqlalchemy import select
+
+        from app.db.models import SystemConfig
+
+        row = session.scalar(select(SystemConfig).where(
+            SystemConfig.key == _xs_key(user_id)))
+        if row is not None and row.value:
+            got = json.loads(str(row.value))
+            if isinstance(got, dict) and got.get("b1"):
+                return got
+    except Exception:  # noqa: BLE001 - 读不到就当没有
+        logger.debug("读 x-s-common 素材失败(按没有处理)", exc_info=True)
+    return {}
 
 
 def save_fp(db, user_id: int, ua: str, hints: dict | None = None) -> None:

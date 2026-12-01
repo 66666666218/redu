@@ -237,6 +237,59 @@ def read_hints(page) -> dict[str, str]:
                               str(got.get("platform") or ""))
 
 
+#: `x-s-common` 素材的**浏览器侧**键名 —— 与站点 bundle 里的常量逐字对齐:
+#: ```js
+#: K  = localStorage.getItem(w.br) + ";" + window._dsl   // br === "dsllt"
+#: x0 = localStorage.getItem(w.z7) || w.fI                // z7 === "b1b1", fI === "1"
+#: x8 = localStorage.getItem(w.q2)                        // q2 === "b1"
+#: x2 = window.mj  (= os_getOS())   x4 = window.xsecappvers
+#: ```
+#: ⚠️ `window._dsl` 在 bundle 里**只被读一次、从来没有赋值** —— 它是另一个更早的
+#: 脚本放上去的 ⇒ **读不到就是真的没有**,读不到整项留空(源码拼出来是 `"dsllt;"`)。
+XS_MATERIAL_JS = """() => {
+  const ls = k => { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } };
+  const sc = () => { try { return sessionStorage.getItem('sc') || '0'; } catch (e) { return '0'; } };
+  return {
+    b1: ls('b1'),
+    dsllt: ls('dsllt'),
+    dsl: String(window._dsl || ''),
+    x0: ls('b1b1'),
+    platform: String(window.mj || window.xsecplatform || ''),
+    app_version: String(window.xsecappvers || ''),
+    sig_count: sc(),
+  };
+}"""
+
+
+def read_xs_material(page) -> dict:
+    """★ 读 **`x-s-common` 的现场素材**(2026-12-01)—— 八个字段的浏览器那一半。
+
+    ## 为什么必须有这一步
+    `x-s-common` 的 15 个字段里,只有 `x5`(= cookie `a1`)、`x3`(常量 `xhs-pc-web`)、
+    `x1`(常量 `4.4.3`) 是能离线算出来的;其余**全是这一台机器这一次页面的现场值**
+    (`b1` 1904 字符的指纹串、`dsllt`、`_dsl`、平台、版本、会话计数)。
+    ⇒ 不采它们,协议路就只能放弃这个头;采了,导出后的一小段时间里就能发一份**同源**的。
+
+    ⚠️ **`b1` 会在页面里自变**(实测 33 秒内 sha 变 4 次)⇒ 它是**快照**,不是常量。
+    调用方按 `saved_at` 判新鲜度(见 `xhs_accounts.xs_material_of` 上方那段)。
+
+    ⚠️ 读不到就**回 `{}`**(或只缺某几项)—— 绝不编一份,理由见本模块头。
+
+    ⚠️ **本函数不导航**。`localStorage` 是**按源隔离**的 ⇒ 只有在页面**本来就在**
+    `xiaohongshu.com` 上时才能读到这些键(CDP 那条路/刚登录完的浏览器),
+    在 `about:blank` 上读到的只会是空白源的存储 ⇒ 自然回 `{}`。
+    "为了拿素材专门去开一次站点"是**新的风控动作**,本模块不干这种顺手的事。
+    """
+    try:
+        got = page.evaluate(XS_MATERIAL_JS)
+    except Exception:  # noqa: BLE001 - 读素材失败不该让整个导出失败
+        return {}
+    if not isinstance(got, dict):
+        return {}
+    out = {k: str(v or "").strip() for k, v in got.items() if str(v or "").strip()}
+    return out if out.get("b1") else {}      #: 没有 `b1` ⇒ 拼不出 `x9`/`x8`,整份当没有
+
+
 def read_from_page(page) -> tuple[str, dict[str, str]]:
     """**一次读齐** `(ua, sec-ch-ua*)` —— 就是"这份会话长什么样"的两个件。
 

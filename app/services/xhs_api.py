@@ -216,8 +216,14 @@ def _ref_for_call(settings=None, session=None, user_id: int = 1, exclude: set[st
 
 
 def _headers(method: str, signed_target: str, ck: dict, *, payload: dict | None,
-             ua: str, hints: dict | None, settings) -> dict[str, str]:
-    """造这次请求的头 —— **三档签名**,与 `_search_with` 同一口径,默认纯 Python。"""
+             ua: str, hints: dict | None, settings,
+             xs_material: dict | None = None) -> dict[str, str]:
+    """造这次请求的头 —— **三档签名**,与 `_search_with` 同一口径,默认纯 Python。
+
+    ★ `xs_material`(2026-12-01):`x-s-common` 的现场素材(`b1`/`dsllt`/…)。
+    只有纯 Python 那档能用上它 —— oracle 档的 `x-s-common` 是**页面自己**发的,
+    已经是最真的一份,拿素材去拼反而更差。
+    """
     from app.services import xhs_protocol_source as xp
 
     _rap = bool(getattr(settings, "xhs_sign_x_rap", True))
@@ -228,7 +234,8 @@ def _headers(method: str, signed_target: str, ck: dict, *, payload: dict | None,
             #: ★ GET 时 payload **必须传 None**:content 是"路径 + `?query`",
             #: 若把 params 当 payload 传进去,`sign_xyw` 会在后面再拼一遍 JSON
             #: ⇒ x1 的 md5 前提就变了 ⇒ 签名不符(症状 461)。
-            h = headers_xyw(signed_target, ck, payload=payload, ua=ua, x_rap=_rap)
+            h = headers_xyw(signed_target, ck, payload=payload, ua=ua, x_rap=_rap,
+                            xs_material=xs_material)
         elif bool(getattr(settings, "xhs_sign_oracle", True)):
             from app.services.xhs_sign_oracle import headers as _oracle_headers
 
@@ -397,8 +404,12 @@ def call(name: str, *, params: dict[str, Any] | None = None,
         #: ★ 指纹跟着凭据走(cookie / ssk / ua 三者同源,见 `xhs_fingerprint`)
         _ua, _hints = pool.fingerprint_of(ref, session)
         fp = xhs_fingerprint.resolve(_ua, settings)
+        #: ★ `x-s-common` 素材与 cookie **同源**读(见 `xs_material_of`);
+        #: 读不到就让它空着 —— 那一档的语义是"**不发这个头**",不是"发一份假的"。
+        _mat = pool.xs_material_of(ref, session)
         headers = _headers(method, signed_target, ck, payload=sign_payload,
-                           ua=fp.ua, hints=_hints, settings=settings)
+                           ua=fp.ua, hints=_hints, settings=settings,
+                           xs_material=_mat)
 
         from app.services import xhs_protocol_source as xp
 

@@ -97,29 +97,40 @@ def md5_hex(s: str) -> str:
 
 
 def crc32_variant(s: str) -> int:
-    """`ed.tb`(源码里叫 `w`)—— CRC32 变体。
+    """`ed.tb`(源码里叫 `w`)—— `x-s-common` 的 **`x9`**。返回**32 位无符号**。
 
     ⚠️ 与标准 CRC32 **只差最后一步**:标准是 `-1 ^ p`,这里是 `-1 ^ p ^ poly`。
-    用于 `x-s-common` 的 `x9`。逐字对照源码实现:
-    ```js
-    var w = function(poly){ ... return function(e){
-        var c = -1;
-        for (...) c = p[255 & c ^ e.charCodeAt(i)] ^ c >>> 8;
-        return -1 ^ c ^ a;      // ← a = 0xedb88320
-    }}();
-    ```
+
+    ## ★★ 2026-12-01 用**线上真实样本**对拍,修掉了两个真 bug
+    样本取自活的 `www.xiaohongshu.com` 页面自己发出的 `unread_count` 请求
+    (`data/_real_xscommon.txt`),其中 `x8 = "I38rHdgsjopgIvesdVwgIC+oIELmBZ5e3VwXLgFTIxS3bqw
+    ErFeexd0ek/L="`、`x9 = -1456122098`。旧实现算出 `-1389896186` —— **对不上**。逐位反推:
+
+    | # | 旧实现 | 真实 JS | 后果 |
+    |---|---|---|---|
+    | ① | 建表时**倒序**填 `table[0..255]`(照字面读 `for(u--; p[u]=r)`),实际存成了 `table[255-u]` | 下标必须是 `u` | 查表取到**另一个**表项 |
+    | ② | `c >> 8`(**算术右移**,负数补 1) | `c >>> 8`(**逻辑右移**) | 高位不断泄进低位 |
+
+    修完对同一样本得 `-1456122098` —— **逐字节一致**。
+    ⚠️ 这正说明本仓那条母题:常量/常量级函数只靠"读源码猜"是不够的,
+    **必须拿线上一手样本对拍**(本仓已有 `tools/xhs_sign_verify.py` 的位置)。
+
+    返回值:源码里 `-1 ^ c ^ a` 在 JS 中会落成 32 位有符号,而 `CryptoConfig` 侧
+    存的是无符号;线上样本是**有符号**。这里照 Python 习惯返回无符号,
+    **序列化时统一转有符号**(见 `xs_common_payload`)。
     """
     poly = 0xEDB88320
     table = []
-    for u in range(255, -1, -1):
+    for u in range(0, 256):          #: ★ 修①:下标就是 `u`,不能倒序
         r = u
         for _ in range(8):
             r = (r >> 1) ^ poly if (r & 1) else (r >> 1)
         table.append(r & 0xFFFFFFFF)
-    #: 源码建表是 `for(u--; p[u]=r>>>0; )`(从 255 递减到 0),这里按同样顺序
     c = -1
     for ch in s:
-        c = table[255 & (c ^ ord(ch))] ^ (c >> 8)
+        #: ★ 修②:`c` 当 32 位无符号容器,`>>> 8` 是**逻辑右移**
+        c = table[255 & (c ^ ord(ch))] ^ ((c & 0xFFFFFFFF) >> 8)
+        c &= 0xFFFFFFFF
     return (-1 ^ c ^ poly) & 0xFFFFFFFF
 
 
@@ -426,7 +437,9 @@ def _antispam_headers(signer, url: str, cookies: dict, payload: dict | None,
 
 def headers_xyw(url: str, cookies: dict[str, str], *, payload: dict | None = None,
                 env_flags: str = "", with_xs_common: bool = True,
-                ua: str = "", x_rap: bool = True) -> dict[str, str]:
+                ua: str = "", x_rap: bool = True,
+                xs_common: str = "", xs_material: dict | None = None,
+                signer=None) -> dict[str, str]:
     """★ **造一份可直接发的请求头** —— `x-s` 用**纯 Python 的 XYW_**(实测逐字节一致)。
 
     为什么它比 oracle 更适合已登录请求:
@@ -434,8 +447,28 @@ def headers_xyw(url: str, cookies: dict[str, str], *, payload: dict | None = Non
     与我们凭据里的 a1 **不是同一枚** ⇒ 设备标识对不上,很可能就是 `-100 登录已过期` 的成因。
     纯 Python 这一路 `x3` 用**我们自己的 a1**,没有这个错配。
 
-    `x-s-common`(指纹头)仍可由 `xhshow` 合成一份 —— 实测接口在**没有**它时也回 200,
-    所以它是"锦上添花",不是必需品;合成失败就直接不发,不阻塞。
+    ## ★★★ `x-s-common`(2026-12-01 重做:不再用 xhshow 合成)
+    它的真实字段来源已经逐条读出(见 `build_xs_common` 上方那张表),
+    而 xhshow 合成的那份在 `x1`/`x4`/`x8`/`x9`/`x10`/`x12`/`s0` **七项上都对不上** ——
+    尤其 `x8` 是**ARC4 编出来的假指纹**,而站点发的是 `localStorage["b1"]`(1904 字符的真串)。
+    ⇒ **发一份错的比不发更糟**(那等于主动自报"我是脚本")。所以现在的口径是:
+
+    | 优先级 | 来源 | 条件 |
+    |---|---|---|
+    | ① | `xs_common` 参数 —— **从活页面截获的真头** | 调用方拿到了就原样发 |
+    | ② | `xs_material` 参数 —— 归档下来的素材(`b1`/`dsllt`/`_dsl`/平台/版本) | 拼一份**同源**的 |
+    | ③ | 都不给 | **不发**这个头 |
+
+    ⚠️ **为什么不回落 xhshow 合成**:它对不上 7 个字段,而且 `b1` 性质不同(编的 vs 真的)。
+    实测"没有它也能 200"是过去的事 —— 但"**发错的**它会怎样"没人量过,不值得赌。
+    ⚠️ `b1` **本身也不可归档复用**(实测在页面生命周期内 60→1596 字符且自变),
+    所以 ② 只在"刚导出的那份还没凉"的窗口里才有意义;过期素材应被调用方判掉。
+
+    ★ `signer`(2026-12-01):**外部传入的签名器**。为什么加它 ——
+    过去这一节在 `with_xs_common=True` 时才去建 `_signer()`,于是"**要不要发 x-s-common**"
+    与"**要不要发 x-rap-param**"被**同一个开关**绑在了一起:设成 `False` 想关掉前者的合成,
+    会把实测证明必需的后三个头一起关掉。现在两者分开:
+    `with_xs_common` 只控制 `x-s-common`,反爬头**永远**发(它们的必要性见 `_antispam_headers`)。
 
     ⚠️ 返回的头里**已带 `Cookie`**(调用方不用自己加)。
 
@@ -468,19 +501,37 @@ def headers_xyw(url: str, cookies: dict[str, str], *, payload: dict | None = Non
         "Cookie": "; ".join(f"{k}={v}" for k, v in cookies.items() if v),
     }
     if with_xs_common:
-        try:
+        #: ① 真头优先 —— **原样发**,不动它一个字节(它来自站点自己)。
+        if xs_common:
+            out["x-s-common"] = str(xs_common)
+        elif xs_material:
+            #: ② 用归档素材拼一份**同源**的。`b1` 不在 ⇒ `build_xs_common` 回 `{}` ⇒ 不发。
+            got = build_xs_common(
+                a1=a1,
+                b1=str(xs_material.get("b1") or ""),
+                dsllt=str(xs_material.get("dsllt") or ""),
+                dsl=str(xs_material.get("dsl") or ""),
+                x0=str(xs_material.get("x0") or ""),
+                app_version=str(xs_material.get("app_version") or ""),
+                platform=str(xs_material.get("platform") or "Windows"),
+                sig_count=int(xs_material.get("sig_count") or 0),
+            )
+            header = xs_common_header(got)
+            if header:
+                out["x-s-common"] = header
+    #: ★★ **反爬头永远发,不受 `with_xs_common` 管辖** —— 少了 `x-rap-param` 就是
+    #: `461 + 300011`(本仓 2026-10-10 的矩阵;2026-10-12 换成纯 Python 签名器时**丢过它**)。
+    #: ⚠️ 只有"没有签名器"才发不出去:那是环境问题,别静默吞成"发了"(见 `_antispam_headers`)。
+    try:
+        if signer is None:
             from app.services.xhs_protocol_source import _signer
 
-            s = _signer()
-            out["x-s-common"] = s.sign_xs_common(cookies)
-            out["x-b3-traceid"] = s.get_b3_trace_id()
-            out["x-xray-traceid"] = s.get_xray_trace_id()
-            #: ★★ **反爬头必须一起发** —— 少了 `x-rap-param` 就是 `461 + 300011`
-            #: (本仓 2026-10-10 的矩阵;2026-10-12 换成纯 Python 签名器时**丢过它**)。
-            #: 详见 `_antispam_headers`。
-            out.update(_antispam_headers(s, url, cookies, payload, x_rap))
-        except Exception:  # noqa: BLE001 - 指纹头是可选增强,失败不该阻塞
-            pass
+            signer = _signer()
+        out["x-b3-traceid"] = signer.get_b3_trace_id()
+        out["x-xray-traceid"] = signer.get_xray_trace_id()
+        out.update(_antispam_headers(signer, url, cookies, payload, x_rap))
+    except Exception:  # noqa: BLE001 - 反爬头/追踪头拿不到不该阻塞整次请求
+        pass
     return out
 
 
@@ -489,6 +540,163 @@ def headers_xyw(url: str, cookies: dict[str, str], *, payload: dict | None = Non
 #: 说明那枚"从真签名里解出来的兜底值"是对的,且**跨调用稳定**。
 #: 仍建议优先用页面实时值(`xhs_sign_oracle` 会截获),这里只是纯 Python 侧的兜底。
 ENV_FLAGS_DEFAULT = "0|0|0|1|0|0|1|0|0|0|1|1|0|0|0|1|0|0|0"
+
+
+# ------------------------------------------------------------------ x-s-common(指纹头)
+#
+# ## ★★★ 2026-12-01:这一节是**照站点自己的源码**重写的,替换掉 xhshow 合成的那份
+#
+# 证据:`data/xhs_sign_dump/vendor-dynamic.7cd8cd04.js` 里的 `xsCommon(e,a)`;
+# 以及一枚**活的**线上样本(`data/_real_xscommon.txt`,取自 `unread_count` 的真实出站请求)。
+#
+# 真实源码(原样摘录,照按钮顺序就是字段顺序):
+#
+# ```js
+# er = { s0: SW(u), s1: "", x0: W=x0str, x1: w.i8, x2: u||"PC",
+#        x3: "xhs-pc-web", x4: "6.57.2" }            // ← x4 是**字面量**,见下
+# er.x5 = getCookieValue(e, w.o4)                     // o4 === "a1"
+# er.x6 = R; er.x7 = I; er.x8 = G;                    // R="", I="", G=localStorage["b1"]
+# er.x9 = ed.tb("".concat(R).concat(I).concat(G))     // ⇒ tb("" + "" + b1)
+# er.x10 = getSigCount(...)                           // sessionStorage["sc"] 递增
+# er.x11 = "normal"
+# er.x12 = localStorage.getItem("dsllt") + ";" + window._dsl
+# ```
+#
+# 与 `xhshow` 合成模板的**逐字段差异**(这就是为什么必须重写):
+#
+# | 字段 | 真实源码 | xhshow 合成 | 判 |
+# |---|---|---|---|
+# | `x1` | `w.i8` = **`4.4.3`**(`var eF="4.4.3"` 实测) | `4.3.5` | ❌ **值错** |
+# | `x4` | 字面量 **`6.57.2`**(而线上真发的**来自 `window.xsecappvers`**,实测 `6.62.3`) | `4.86.0` | ❌ **两头都错** |
+# | `x8` | `localStorage["b1"]` —— **1904 字符**的真实指纹串 | **ARC4 合成**的 760 字符假串 | ❌❌ **性质错** |
+# | `x9` | `tb("" + "" + b1)`(且我们的 `tb` 本身也有 bug,已修) | 拿假 b1 算 | ❌ |
+# | `x10` | `sessionStorage["sc"]` 的**递增计数** | 恒 `0` | ❌ |
+# | `x12` | `dsllt + ";" + window._dsl` | **这一项根本没有** | ❌ **缺字段** |
+# | `x2` | `window.xsecplatform`(实测 `"Windows"`) | `"Windows"` | ✅ 巧合一致 |
+# | `x0` | `localStorage["b1b1"] \|\| "1"` | `"1"` | ✅ |
+# | `x5` | cookie 的 `a1` | `a1` | ✅ |
+# | `x6`/`x7` | **恒 `""`**(不是 `buildEncSskSign` 的 x6/x7 —— 别搞混) | `""` | ✅ |
+# | `s0` | `getPlatformCode(platform)`:Windows 落 **`default` = 5**(见 `PLATFORM_CODES`) | `5` | ✅(我第一版按枚举写成 0,被真样本打红) |
+#
+# ⚠️ **`b1` 不是常量,也不是"档案级稳定值"** —— 2026-12-01 实测(同一页面连续轮询):
+#
+# ```
+# 重载后 t+3s  b1 长度  60   ← 初值是占位/半成品
+#       t+6s  b1 长度 1596   ← 真正的指纹,但内容每几秒还在变(sha 变 4 次/33 秒)
+# ```
+#
+# ⇒ **不能把它当一个"永久的"归档常量**。它只在**页面活着的那一小段时间**里有效,且会自变。
+#
+# ★ **那这一节到底有什么用**(别把它读成"白写了"):`x-s-common` 的**字段集与算法**现在
+# 与站点逐字节一致(用 `data/_real_xscommon.txt` 那枚真样本对拍过),所以
+# `build_xs_common` 的**产物质量只取决于素材新不新鲜**:
+#
+#   素材来自**刚导出的那份存档**(`xs_material`,见 `xhs_accounts.xs_material_of`)
+#   ⇒ 拼出来的头**与站点当时发的同源**;素材凉了 ⇒ 调用方判掉、**不发**(回 `{}`)。
+#
+# ⇒ 模块**不编造** `b1`,也**没有** xhshow 那套 ARC4 合成路径了 ——
+# "发一份编的"比"不发"更糟(那等于主动自报"我是脚本")。
+#
+# ⚠️ 另有一条硬事实:`LN`(`= w.LN`)导出的是 **`[]`(空数组)**,
+# 而 `xsCommon` 正是拿它 `.some(...)` 来决定要不要走 `getCurMiniUa` 分支:
+# ```js
+# en = w.LN.map(...).some(e => e.test(p))      // [] ⇒ **恒 false**
+# (window.xhsFingerprintV3?.getCurMiniUa && en) ? getCurMiniUa(...) : <直接发>
+# ```
+# ⇒ **`getCurMiniUa` 永远不会被调用**,`x8` **恒等于** `localStorage["b1"]`。
+# 于是"造一个正确的 x-s-common"唯一缺的素材就是那枚 `b1`,而它只在页面里活着。
+
+#: `s0` = `getPlatformCode(platform)`。**照源码 switch 抄,不是照枚举抄** ——
+#: ```js
+#: function getPlatformCode(e){switch(e){
+#:   case"Android":return PlatformCode.Android;   // 2
+#:   case"iOS":return PlatformCode.iOS;           // 1
+#:   case"Mac OS":return PlatformCode.MacOs;      // 3   ← 注意是 "Mac OS" 带空格
+#:   case"Linux":return PlatformCode.Linux;       // 4
+#:   default:return PlatformCode.other;           // 5   ← **Windows 走这里**
+#: }}
+#: ```
+#: ⚠️ 枚举里**确实定义了** `Windows=0`,但 `getPlatformCode` **没有这个 case** ⇒
+#: Windows 落到 `default` = **5**。线上真实样本的 `s0` 也**就是 5**(平台却是 `Windows`)
+#: —— 2026-12-01 我第一版按枚举写成了 0,被那枚真样本当场打红。
+PLATFORM_CODES = {"Android": 2, "iOS": 1, "Mac OS": 3, "Linux": 4}
+PLATFORM_OTHER = 5
+
+#: 源码里 `xsCommon` 写死的两个值(注意它和线上真发的不一定一样,见上表 `x1`/`x4`)
+XSCOMMON_X1_VERSION = "4.4.3"        #: = `w.i8`(`var eF="4.4.3"`)
+XSCOMMON_X4_LITERAL = "6.57.2"       #: 源码字面量
+XSCOMMON_TEMPLATE_KEYS = ("s0", "s1", "x0", "x1", "x2", "x3", "x4",
+                          "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12")
+
+
+def signed32(n: int) -> int:
+    """`-1 ^ c ^ poly` 在 JS 里是**32 位有符号**;线上样本也是负数。转有符号再发。"""
+    n &= 0xFFFFFFFF
+    return n - 2**32 if n >= 2**31 else n
+
+
+def build_xs_common(*, a1: str, b1: str, dsllt: str = "", dsl: str = "",
+                    x0: str = "", app_version: str = "", platform: str = "Windows",
+                    sig_count: int = 0) -> dict[str, Any]:
+    """按**站点源码**拼 `x-s-common` 的**字段字典**(不编码,便于测试与核对)。
+
+    每个参数都对应源码里一个**具体来源**:
+
+    | 参数 | 源码来源 | 拿不到时 |
+    |---|---|---|
+    | `a1` | cookie `a1` | **必填**(没有它整份头没有意义) |
+    | `b1` | `localStorage["b1"]` | **必填**,且**必须来自活页面** |
+    | `dsllt` | `localStorage["dsllt"]` | 可空 ⇒ `x12` 只拼 `_dsl` |
+    | `dsl` | `window._dsl` | 可空 |
+    | `x0` | `localStorage["b1b1"]` | 空 ⇒ 用 `"1"` |
+    | `app_version` | **线上真值来自 `window.xsecappvers`**;源码写死 `6.57.2` | 空 ⇒ 用字面量 |
+    | `platform` | `window.xsecplatform` | 默认 `"Windows"` |
+    | `sig_count` | `sessionStorage["sc"]` | 默认 0 |
+
+    ⚠️ **`x8` 是 `b1`,不是 `buildEncSskSign` 的 `x6`** —— 这两套"x6/x7"名字撞车但毫无关系:
+    `x-s-common` 里的 `x6`/`x7` **恒为空串**(源码 `R=""`, `I=""`)。
+    """
+    if not a1 or not b1:
+        return {}
+    return {
+        "s0": PLATFORM_CODES.get(str(platform or ""), PLATFORM_OTHER),
+        "s1": "",
+        "x0": str(x0 or "") or "1",
+        "x1": XSCOMMON_X1_VERSION,
+        "x2": str(platform or "") or "PC",
+        "x3": APP_ID,
+        "x4": str(app_version or "") or XSCOMMON_X4_LITERAL,
+        "x5": str(a1),
+        "x6": "",
+        "x7": "",
+        "x8": str(b1),
+        #: ★ 源码是 `tb("" + R + I + G)`,即 **`tb("" + "" + b1)` == `tb(b1)`**
+        "x9": signed32(crc32_variant("" + "" + str(b1))),
+        "x10": int(sig_count or 0),
+        "x11": "normal",
+        "x12": f"{dsllt};{dsl}",
+    }
+
+
+def xs_common_header(fields: dict[str, Any]) -> str:
+    """把字段字典编成**可直接发的 `x-s-common` 头**(`ed.xE(ed.lz(JSON))`)。
+
+    `ed.lz` = `encodeUtf8`、`ed.xE` = **自定义字母表 base64(带 `=` 补垫)** ——
+    与本模块 `custom_b64_encode` 同一套,已经被线上样本验证过(见 `decode_xs_common`)。
+    """
+    if not fields:
+        return ""
+    return custom_b64_encode(
+        encode_utf8(json.dumps(fields, separators=(",", ":"), ensure_ascii=False)))
+
+
+def decode_xs_common(header: str) -> dict[str, Any]:
+    """把一枚 `x-s-common` **解回字段**(验证/对拍用)。
+
+    用途:① 确认"我们发的"和"站点发的"字段集与值是否同源;
+    ② 拿真实样本反推 `crc32_variant` 之类的常量(2026-12-01 就是这么发现 `x9` 算错的)。
+    """
+    return json.loads(custom_b64_decode(str(header)).decode("utf-8"))
 
 # ------------------------------------------------------------------ 登录交换
 

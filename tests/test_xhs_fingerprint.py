@@ -406,14 +406,34 @@ class Test反爬头必须发:
 
         为什么单独立这条(2026-12-01):我拿 `xhshow.__version__`(上游硬编码的 `0.1.0`)
         判「`x-rap-param` 生成还落后」,写进了文档 —— 而实跑一次就能证伪
-        (`headers_xyw` 当场发出 **8 个** `x-*`)。⇒ **判「能力在不在」要看产物**,
-        不看自报版本号;这条守卫就是把「产物齐不齐」钉死。
+        ⇒ **判「能力在不在」要看产物**,不看自报版本号。
+
+        ★ 2026-12-01 改口径:`x-s-common` **不再由本模块合成** —— 素材(`b1`)是**现场值**,
+        调用方给了才发。所以这里分两半:① 反爬/追踪那 7 个**无条件**发;
+        ② `x-s-common` 只在**给了素材**时才在。
         """
         h = self._h()
-        eight = ("x-s", "x-t", "x-s-common", "x-b3-traceid", "x-xray-traceid",
-                 "x-mns", "xy-direction", "x-rap-param")
-        got = [k for k in eight if h.get(k)]
-        assert len(got) == 8, f"真浏览器 8 个头,只发出 {len(got)} 个:{sorted(set(eight) - set(got))}"
+        always = ("x-s", "x-t", "x-b3-traceid", "x-xray-traceid",
+                  "x-mns", "xy-direction", "x-rap-param")
+        missing = [k for k in always if not h.get(k)]
+        assert not missing, f"这 7 个头必须无条件发,缺:{missing}"
+        assert "x-s-common" not in h, "没给素材就不许自己编一份 —— 编错的 self-report 比不发更糟"
+
+        h2 = self._h(xs_material={"b1": "B" * 60, "platform": "Windows"})
+        assert h2.get("x-s-common"), "★ 给了素材就要拼出来(这是 8 个齐的唯一途径)"
+        got = [k for k in (always + ("x-s-common",)) if h2.get(k)]
+        assert len(got) == 8, f"真浏览器 8 个头,只发出 {len(got)} 个"
+
+    def test_关掉_x_s_common_不影响反爬头(self) -> None:
+        """★ 两个开关**不许再绑在一起**(2026-12-01 修)。
+
+        旧实现里反爬头与 `x-s-common` 都在同一个 `if with_xs_common:` 块里 ⇒
+        "想关掉合成的假指纹"会把**实测必需的后三个头一起关掉**,那正好复现 `461 + 300011`。
+        """
+        h = self._h(with_xs_common=False)
+        assert "x-s-common" not in h
+        for k in ("x-rap-param", "xy-direction", "x-mns"):
+            assert h.get(k), f"`{k}` 与 x-s-common 无关,不该被一起关掉"
 
     def test_生产路把配置传进来了(self) -> None:
         """★ 源码级守卫:修好的前提是**调用点真的把 `x_rap` 传进去**。"""

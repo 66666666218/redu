@@ -84,6 +84,10 @@ class LoginResult:
     #: 同样从浏览器抓(`navigator.userAgentData`)。抓不到就是空 dict ⇒ 采集时**不发**
     #: (宁可缺,也不编一份 —— 编错的 self-report 比不报更糟)。
     client_hints: dict = field(default_factory=dict)
+    #: ★ **`x-s-common` 的现场素材**(2026-12-01):`b1` / `dsllt` / `_dsl` / 平台 / 版本 / `sc`。
+    #: 与 `ua` 同一条"绑定"关系 —— 这些是**这枚会话当时**的现场值,协议路拼那份头时要用。
+    #: ⚠️ `b1` 会自变(33 秒内 sha 变 4 次)⇒ 它是**快照**;取不到就 `{}`(协议路不发那个头)。
+    xs_material: dict = field(default_factory=dict)
 
 
 def _read_cookies(ctx) -> dict[str, str]:
@@ -137,6 +141,20 @@ def _read_client_hints(page) -> dict:
 
         return read_hints(page)
     except Exception:  # noqa: BLE001
+        return {}
+
+
+def _read_xs_material(page) -> dict:
+    """★ 读 `x-s-common` 的**现场素材**(2026-12-01)。取不到回 `{}`。
+
+    ⚠️ 必须在一张**就在 `xiaohongshu.com` 上**的页面读(`localStorage` 按源隔离);
+    登录结束时的那张页面正是 —— 所以这一步**不需要额外导航**,零风控成本。
+    """
+    try:
+        from app.services import xhs_fingerprint as F
+
+        return F.read_xs_material(page)
+    except Exception:  # noqa: BLE001 - 采不到素材不该让登录整体失败
         return {}
 
 
@@ -244,7 +262,8 @@ def wait_for_login(profile_dir: str, *, timeout_s: float = 900.0, poll_s: float 
                 logger.info("小红书浏览器登录:档案 %s 已是真登录态,无需重登", prof.name)
                 return LoginResult(True, ck0, ssk0, str(prof), 0.0,
                                    egress_ip=_probe_egress(ctx), ua=_read_ua(page),
-                                   client_hints=_read_client_hints(page))
+                                   client_hints=_read_client_hints(page),
+                                   xs_material=_read_xs_material(page))
 
             if is_real_session(ck0) and not ssk0:
                 #: 说准是"哪种坏":不是没登过,是**登过但已经不健康** ⇒ 必须重登。
@@ -292,7 +311,8 @@ def wait_for_login(profile_dir: str, *, timeout_s: float = 900.0, poll_s: float 
                                        "登录态可能不稳定(已登录请求会缺 x6/x7)")
                     return LoginResult(True, ck, ssk, str(prof), waited,
                                       egress_ip=_probe_egress(ctx), ua=_read_ua(page),
-                                      client_hints=_read_client_hints(page))
+                                      client_hints=_read_client_hints(page),
+                                      xs_material=_read_xs_material(page))
 
             ck = _read_cookies(ctx)
             ws = str(ck.get("web_session") or "")
@@ -350,7 +370,19 @@ def export_to_store(session, user_id: int, res: LoginResult,
     except Exception as exc:  # noqa: BLE001
         logger.warning("写指纹失败(凭据已存,但协议路会退回硬编码 UA):%s", exc)
 
+    #: ★ **`x-s-common` 素材与指纹同一规矩:同一次写入、覆盖写**(2026-12-01)。
+    #: ⚠️ 空也写 —— 跳过会留下**上一次**的 `b1`,而它会被拼进**这一次**的 cookie 的头里,
+    #: 正是"看起来合理的错值"。见 `xhs_accounts.save_xs_material`。
+    try:
+        from app.services import xhs_accounts
+
+        xhs_accounts.save_xs_material(db or session, user_id, res.xs_material)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("写 x-s-common 素材失败(协议路将不发该头):%s", exc)
+
     n = len(res.cookies)
+    b1n = len(str((res.xs_material or {}).get("b1") or ""))
     return True, (f"已写入 {n} 项 cookie"
                   f"{' + ssk' if res.ssk_b64 else ' (**缺 ssk**)'}"
-                  f"{' + 指纹' if res.ua else ' (**缺指纹**)'}")
+                  f"{' + 指纹' if res.ua else ' (**缺指纹**)'}"
+                  f"{f' + x-s-common 素材(b1 {b1n} 字符)' if b1n else ' (无 x-s-common 素材)'}")
