@@ -115,10 +115,15 @@ def _library_link(session, user_id: int, name: str) -> dict:
     返回 `{"pan_url", "my_link", "pan_type", "source", "titles"}`;匹配不到返回空 dict。
     公众号那条优先(带"多少号同发"的验证强度),发现链只补缺口 —— 与资源库同一套口径。
     """
-    from app.services.resource_library import dead_links, search_resources
+    from app.services.resource_library import dead_links, pan_links_of, search_resources
 
     dead = dead_links(session, user_id)
-    for r in search_resources(session, user_id, name, limit=5):
+    _hits = search_resources(session, user_id, name, limit=5)
+    #: ★★ 2026-12-01(用户口径「迅雷和夸克都推一个」):同一资源**多盘都有**时把
+    #: 所有盘的活链一起带上去,渲染层逐盘可点;单盘那档靠这个字段把盘名标准。
+    #: 零额外查询 —— 这批 `_hits` 就是上面那一次检索的结果。
+    _pans = pan_links_of(_hits, dead)
+    for r in _hits:
         #: ★ 2026-11-30:已判死的我方链不配出去(`my_link` 留空、`pan_url` 保留)。
         #: `search_resources` 内部已剔过一遍(`_alive_link`),这里**再过一道**是因为
         #: 配链这层不能只靠库的过滤(将来多加一档来源、或有人直接喂 `my_link` 就会漏);
@@ -134,7 +139,7 @@ def _library_link(session, user_id: int, name: str) -> dict:
             pass
         return {"pan_url": r["pan_url"], "my_link": my,
                 "pan_type": r["pan_type"], "source": r["source"],
-                "titles": r["titles"]}
+                "titles": r["titles"], "links": _pans}
     return {}
 
 
@@ -858,8 +863,18 @@ def push_items(items: list[dict], settings, detail: dict | None = None,
 
             _when = publish_mark(it.get("publish_at"))
             if url:
+                #: ★★ 2026-12-01(用户口径「迅雷和夸克都推一个」):同一资源多盘都有时,
+                #: **每个盘各挂一个可点标签**(`🔴夸克 · 🔴迅雷`),客户点哪个盘都能取;
+                #: 单盘/源链那档照旧只写一个盘名(与 2026-10-04「只写网盘名」同一口径)。
+                _lnks = link.get("links") or []
+                _tags = " · ".join(
+                    ("⏳" if _p.get("url") == link.get("pan_url")
+                     and not link.get("my_link") else "🔴") + _p["pan"]
+                    for _p in _lnks if _p.get("pan") and _p.get("url"))
+                if not _tags and _pan:            #: 没有多盘字段(旧数据/空)= 退回首行口径
+                    _tags = f"{_icon}{_pan}"
                 cell = (f"[{name}]({_md_safe(url)})"
-                        + (f" · {_icon}{_pan}" if _pan else "")) + (f" {_when}" if _when else "")
+                        + (f" · {_tags}" if _tags else "")) + (f" {_when}" if _when else "")
             else:
                 # ★★ **空链必须说明原因**(2026-11-23,口径「未搬要说明原因」)。
                 # 原来这里只给一个 `—` —— 客户看到的是"有资源但点不了",我们事后也查不出

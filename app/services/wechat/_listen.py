@@ -2045,6 +2045,9 @@ def _push_listen(session: Session, user_id: int, settings: Settings, rows: list[
     _dead = _dead_links(session, user_id)
     _my_of: dict[int, str] = {}
     _src_of: dict[int, str] = {}
+    #: ★ 2026-12-01:文章 id → 库里这条资源的**全部可用盘**(`pan_links_of` 的形状)。
+    #: 由 `_render_article` 里那次 `strict_have` 顺手填 —— 零额外查询(只在有库命中时)。
+    _have_pans: dict[int, list[dict]] = {}
     for r in rows:
         _my_of[r.id] = _live_my_of(replacements.get(r.id), r.my_pan_urls, _dead)
         _src_of[r.id] = _first_pan_link(r.pan_urls)[0]
@@ -2187,6 +2190,15 @@ def _push_listen(session: Session, user_id: int, settings: Settings, rows: list[
                     if not link:
                         link, code = _raw, ""
                     my_link = bool(link)
+                    #: ★★ 2026-12-01(用户口径「迅雷和夸克都推一个」):这条资源的
+                    #: **全部可用盘名** —— 渲染时网盘列写它们(而不是原文盘类型)。
+                    #: 单盘就一个、双盘就两个,客户一眼看出哪个盘能取。
+                    try:
+                        from app.services.resource_library import pan_links_of
+
+                        _have_pans[r.id] = pan_links_of([have])
+                    except Exception:  # noqa: BLE001 - 判不动就退回原文盘名,不挡推送
+                        pass
                 if not my_link:
                     link, code = _first_pan_link(r.pan_urls)
                     src_link = bool(link)
@@ -2243,7 +2255,15 @@ def _push_listen(session: Session, user_id: int, settings: Settings, rows: list[
         # 网盘列同时交代"点标题会去哪":🔴=我方转存链;⏳=有源链但还没转好(点进去是原文);
         # ⛔=对方分享已被封,永远转不了。员工不必点开才发现进的是公众号文章。
         types = _md_safe(r.pan_types)[:8] if r.pan_types else ""
-        if my_link:
+        #: ★★ 2026-12-01(用户口径「迅雷和夸克都推一个」):有了**库里这条资源的全部盘**,
+        #: 「网盘」列就写**它们**(`🔴夸克 · 🔴迅雷`),而不是文章原文的 `pan_types`。
+        #: 为什么原来那种写法不对:文章标的盘类型是**原文作者带的盘**,而我们给客户的
+        #: 标题链接是**我方链**,它可能搬到了别的盘(实测 600 篇里 1 篇源链夸克、我方链迅雷);
+        #: 客户按"夸克"去找,点开却是迅雷。⇒ 盘名必须跟着**实际给出去的那条链**走。
+        _have = [p for p in (_have_pans.get(r.id) or []) if p.get("pan")]
+        if my_link and _have:
+            pan = " · ".join("🔴" + str(p["pan"]) for p in _have)
+        elif my_link:
             pan = f"🔴{types}" if types else "🔴我方链"
         elif "41031" in (r.my_pan_urls or ""):
             pan = f"⛔源失效{types}"

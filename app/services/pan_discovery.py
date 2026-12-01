@@ -1474,8 +1474,16 @@ def sync(session, user_id: int, settings=None) -> dict:
         session.commit()
         if status == "ok":
             ok += 1
+            #: ★★ 2026-12-01(用户口径「迅雷和夸克都推一个」):复用/转存成功时,
+            #: 若**同一资源库里其它盘也有活链**,把它们的盘名一起带上
+            #: (`share_url` 仍是这一条主链,客户点开的位置不变)。
+            #: 零额外查询:`already_have`/`reuse_if_have` 返回的就是本次检索的命中。
+            from app.services.resource_library import pan_links_of as _pan_links_of
+
+            _pans = _pan_links_of([have] if have else [])
             items.append({"title": c["title"], "author": c["author"],
                           "source_url": c["source_url"], "share_url": our, "code": code,
+                          "pan_links": _pans,
                           # ★ **原帖发布时间**(2026-10-29):推送侧新鲜度闸门要用它。
                           "publish_at": c.get("publish_at"),
                           # ★ 互动数带进卡(2026-10-16):三个候选源(知乎/微博/贴吧)都给了,
@@ -1653,6 +1661,12 @@ def push_items(items: list[dict], settings, session=None, user_id: int = 0) -> b
              #: 「可用链」,但客户仍要能一眼分出手里这条是**我们的**还是**别人**的 ——
              #: 别人的链可能哪天被撤掉,我们的不会。码取不到时**不显示 🔑**(不猜、不装)。
              + (" (源链,未转存)" if it.get("source_only") else "")
+             #: ★★ 2026-12-01(用户口径「迅雷和夸克都推一个」):逐行也写**盘名** ——
+             #: 原来只有卡头数盘名、逐行一个盘名都没有。同一资源多盘都有时**每个盘都写**
+             #: (`🔴夸克 · 🔴迅雷`);`pan_links` 为空(老数据/纯源链)则不写,不装。
+             + (" · " + " · ".join(
+                 ("🔴" if not it.get("source_only") else "⏳") + str(_p.get("pan"))
+                 for _p in (it.get("pan_links") or []) if _p.get("pan")))
              + (f" 🔑{_md_safe(it.get('code') or '')}" if it.get("code") else ""), 3)]))
     card = {"config": {"wide_screen_mode": True},
             "header": {"template": "turquoise", "title": {"tag": "plain_text",

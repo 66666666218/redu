@@ -842,6 +842,43 @@ def search_resources(session: Session, user_id: int, query: str,
                   key=lambda r: _pan_rank(str(r.get("my_link") or r.get("pan_url") or "")))[:limit]
 
 
+def pan_links_of(hits: list[dict], dead: Any = None) -> list[dict]:
+    """一次 `search_resources` 的命中 → **这个资源可用的全部我方链,每个盘一条**。
+
+    ## 为什么要有它(2026-12-01,用户口径)
+    用户要的是「**迅雷和夸克都推一个**,免得客户只想要其中一个盘却拿不到」。
+    先量了现状:`resource_key` 身份下夸克 5472 份 vs 迅雷 2842 份,**重叠只有 32 份(0.58%)**;
+    公众号 11081 篇带我方链的文章里同篇夸克+迅雷 **0 篇** ⇒ **同一个资源两盘都有是极少数**。
+    ⇒ 真实落点是:能拿到几个盘的链就**给几个盘**,只有单盘就**把那个盘标清楚**(别只标一个盘名)。
+
+    ⚠️ 调用方本来就已经调过一次 `search_resources`(它返回的是**多条**命中)——
+    这里只是把里面**所有**盘的活链收起来,**不新增任何查询**(热路径纪律)。
+    ⚠️ **同盘多条只留第一条**:同一篇可以有多个同盘链、且它们**不保证位置对应**
+    (`_my_link_of` 头注那场「39 行共用一条链」的事故就是乱猜盘内对应)⇒ 同盘内不猜。
+    ⚠️ 认不出盘的 URL 直接跳过(不是网盘就别给客户点)。
+
+    返回 `[{url, pan, source, titles}]`,按 `_pan_order`(夸克优先)排。
+    """
+    if dead is None:
+        dead = object()          #: 调用方没给快照时不额外判活(库内入口已判过一遍)
+    out: list[dict] = []
+    seen_pan: set[str] = set()
+    seen_url: set[str] = set()
+    for r in hits or []:
+        url = str(r.get("my_link") or "").strip()
+        if not url or url in seen_url:
+            continue
+        pan = _pan_kind(url)
+        if pan == "其他" or pan in seen_pan:
+            continue                 #: 认不出盘 / 同盘已有一条 ⇒ 不再给(盘内不猜)
+        seen_url.add(url)
+        seen_pan.add(pan)
+        out.append({"url": url, "pan": pan,
+                    "source": str(r.get("source") or ""),
+                    "titles": list(r.get("titles") or [])})
+    return sorted(out, key=lambda x: _pan_rank(x["url"]))
+
+
 def resonance_resources(session: Session, user_id: int, days: int = 30,
                         min_accounts: int = 2, limit: int = 15,
                         order: str = "resonance") -> list[dict]:

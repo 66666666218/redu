@@ -2166,7 +2166,7 @@ def _library_link(db, user_id: int, title: str, *, days: int = 90) -> dict | Non
     的两个 for 循环),挡在别处(比如渲染层)会让死链以别的形状漏出去。
     """
     from app.services.resource_library import search_resources, title_claims
-    from app.services.resource_library import dead_links
+    from app.services.resource_library import dead_links, pan_links_of
 
     _dead = dead_links(db, user_id)
 
@@ -2209,7 +2209,12 @@ def _library_link(db, user_id: int, title: str, *, days: int = 90) -> dict | Non
             first = titles[0] if titles else ""
             if not any(title_claims(t, name) for t in titles):
                 continue
-            return {"name": name, "link": link, "title": first[:80]}
+            #: ★★ 2026-12-01(用户口径「迅雷和夸克都推一个」):同一资源**多盘都有**时
+            #: **把所有盘的活链一起给**,别只挑优先级最高的那条。实测双盘只有 0.58%,
+            #: 所以真实落点是:单盘就把那个盘标清楚、双盘就把两条都列出来。
+            #: ⚠️ 零额外查询:判过护栏的这批 `hits` 就是本次检索结果,只挑出不同盘的链。
+            return {"name": name, "link": link, "title": first[:80],
+                    "links": pan_links_of(hits)}
         # 该候选名的命中都过不了护栏 ⇒ 换下一个候选名(不拿"次优"凑数)
     # ★★ **第二遍:前缀窗口**(2026-10-14)。只在第一遍**全空**时才走。
     #    与第一遍的差别只有护栏:**窗口候选必须让库里标题「以它开头」**——
@@ -2229,7 +2234,13 @@ def _library_link(db, user_id: int, title: str, *, days: int = 90) -> dict | Non
             first = str((h.get("titles") or [""])[0] or "")
             if not match_key(first).startswith(match_key(name)):
                 continue          # 只有"库里的名字**以它开头**"才算命中(反而更严)
-            return {"name": name, "link": link, "title": first[:80]}
+            #: ★ 与第一遍同一件(2026-12-01):多盘都给。窗口匹配更弱,所以这里
+            #: **只收开头也成立的那些命中** —— 别把一道弱判据放出去挂第二个盘的链。
+            _ok_hits = [x for x in hits
+                        if match_key(str((x.get("titles") or [""])[0] or "")).startswith(
+                            match_key(name))]
+            return {"name": name, "link": link, "title": first[:80],
+                    "links": pan_links_of(_ok_hits)}
     return None
 
 
@@ -2312,6 +2323,53 @@ def _pan_link_of(ld: dict) -> tuple[str, str]:
     if gurl.startswith("http") and "group_id=" in gurl:
         return gurl, "group"
     return "", ""
+
+
+def _pan_links_of_lead(ld: dict) -> list[dict]:
+    """这条线索**能直接取用**的链,**每个盘一条** → `[{url, pan, kind}]`(2026-12-01)。
+
+    用户口径「**迅雷和夸克都推一个**」:同一资源两盘都有时就两条都给客户。
+    数据:`resource_key` 身份下两盘重叠只有 0.58%,所以**绝大多数是单盘** ——
+    这一步不制造双盘,它只保证「有几个盘就给几个盘」,并让单盘那档把盘名标准。
+
+    口径(优先级与 `_pan_link_of` 一致,**它的结果永远排第一**):
+      ① 口令已解出来的我方链(`kouling.our_url`);
+      ② 资源库匹配到的**全部盘**的活链(`library.links`,见 `resource_library.pan_links_of`);
+      ③ 作者原始链(`kouling.share_url`)与正文直链(`pan_url`),每个盘各一条(标 `author`)。
+    ⚠️ 只认真网盘域名(`_is_pan_url`);迅雷**群聊链接**不是分享链,不进这个列表
+       (它仍走 `_pan_link_of` 的 `kind="group"` 那档)。
+    """
+    info = ld.get("kouling") or {}
+    lib = ld.get("library") or {}
+    out: list[dict] = []
+    seen_pan: dict[str, str] = {}          #: pan 名 → 已收的 url(盘内不猜,第一条算)
+
+    def _put(url, kind: str) -> None:
+        u = str(url or "").strip()
+        if not _is_pan_url(u):
+            return
+        pan = _pan_name(u)
+        if not pan or pan in seen_pan:
+            return
+        seen_pan[pan] = u
+        out.append({"url": u, "pan": pan, "kind": kind})
+
+    #: ① **先放 `_pan_link_of` 选中的那条** —— 卡片"作品标题点开"用的就是它,
+    #:    不能因为下面多列了一个盘就换了客户习惯的那条链。
+    _primary, _pkind = _pan_link_of(ld)
+    if _primary and _is_pan_url(_primary):
+        _put(_primary, _pkind)
+    #: ② 库里其它盘(同资源的现成链)
+    for x in (lib.get("links") or []):
+        _put(x.get("url"), "our")
+    #: ③ 作者原始链 / 正文直链(每盘一条)
+    if not _primary or not _is_pan_url(_primary):
+        _put(info.get("share_url"), "author")
+        _put(ld.get("pan_url"), "author")
+    elif _pkind == "author":
+        #: 主链已经是作者链 ⇒ 正文那条也给它一次机会(不同盘时才有意义;`_put` 会去重)
+        _put(ld.get("pan_url"), "author")
+    return out
 
 
 def _has_usable_pan(ld: dict) -> bool:
@@ -2859,13 +2917,21 @@ def push_leads(leads: list[dict], settings, platform: str = "douyin",
         else:
             _m.pop("share_count", None)
         _heat = metrics_md(_m, aligned=True)
-        # 「资源」列 = **只写盘名**(有链 ⇒ 🔴夸克/🔴迅雷/🔴百度;没链 ⇒ —)。
-        _pan = _pan_name(_raw_our)
+        # 「资源」列 = **只写盘名**、且**每个可用盘都写上**(有链 ⇒ 🔴夸克/🔴迅雷/🔴百度;没链 ⇒ —)。
+        #: ★★ 2026-12-01(用户口径「**迅雷和夸克都推一个**」):同一资源两盘都有时
+        #: **两个盘名都写**(`🔴夸克 · 🔴迅雷`),客户一眼看出两盘都有 —— 别只写主链那个盘。
+        #: ⚠️ **保持纯文本**(用户 2026-10-04 定的版式:「资源不要直接是链接形式」,
+        #: `tests/test_douyin_leads.py::test_资源列是纯文本不带链接` 钉着)。链接只挂在
+        #: 「作品」列(`_raw_our` 主链,客户习惯的入口不变)。
         #: ★ **区分我方链 / 作者链**(2026-10-30 用户「可以加上,但一定要确保是网盘链接」):
         #: 🔴 = 我方转存链或资源库现成链;⏳ = 作者原始分享链(还没搬成,但可以直接取)。
-        #: 🟢 = **迅雷群聊链接**(2026-10-31 用户:进群聊的链接也算带网盘)。
-        _icon = {"our": "🔴", "group": "🟢"}.get(_kind, "⏳")
-        res = (_icon + _pan) if _pan else "—"
+        _links = _pan_links_of_lead(ld)
+        if _links:
+            res = " · ".join(
+                ("🔴" if _l["kind"] == "our" else "⏳") + _l["pan"] for _l in _links)
+        else:
+            #: 🟢 = **迅雷群聊链接**(2026-10-31 用户:进群聊的链接也算带网盘)。
+            res = "🟢迅雷群" if _kind == "group" else "—"
         #: ★ **「条数/账号数」两段**(2026-11-30 用户口径「同一个资源有多少人在推」):
         #: `3条/12号` = 本轮 3 条视频在推、近 7 天 12 个不同账号推过。
         #: ⚠️ 账号数**等于本轮条数**时只写条数(那是同一批号,写两遍是噪音)。
@@ -2893,7 +2959,13 @@ def push_leads(leads: list[dict], settings, platform: str = "douyin",
         order = sorted(groups, key=lambda n: (n == category_topics.NICHE_OTHER,
                                               len(groups[n]), n))
         n_link = sum(1 for x in subset if _link_of(x))
-        pan_cnt = Counter(_pan_name(_link_of(x)) for x in subset if _link_of(x))
+        #: ★ 2026-12-01:卡头的盘统计改成**每行所有可用盘**(与逐行「资源」列同源)。
+        #: 原来只数主链 ⇒ 双盘的行在卡头只贡献一个盘名,与卡面（资源列列两个盘）打架。
+        pan_cnt = Counter()
+        for x in subset:
+            if _link_of(x):
+                for _l in _pan_links_of_lead(x):
+                    pan_cnt[_l["pan"]] += 1
         pan_txt = " / ".join(f"{k or '网盘'} {v}" for k, v in pan_cnt.most_common())
         #: ★★ **这句的计数仍按原始条数**(2026-11-30 用户原话:「卡头那句**在推同类资源的视频**
         #: 的计数仍按原始 16 条说清楚」)。折叠只改**下面列几行**,不改"这一轮发现了几条视频"。

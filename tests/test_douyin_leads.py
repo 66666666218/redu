@@ -1017,6 +1017,25 @@ class TestSixColumnCard:
                        our_url="https://pan.quark.cn/s/OUR")])
         row = str([e for e in card["elements"] if e.get("tag") == "column_set"][1])
         assert "🔴夸克" in row, row[:220]
+
+    def test_同一资源夸克和迅雷都有时两个盘名都写(self, monkeypatch) -> None:
+        """★ 2026-12-01 用户口径:「**迅雷和夸克都推一个**」——
+
+        库里同一资源若同时有夸克和迅雷两条活链,「资源」列要把**两个盘名都写出来**
+        (`🔴夸克 · 🔴迅雷`),别只写主链那个盘 —— 否则只要另一个盘的客户以为没有。
+        ⚠️ 仍是**纯文本盘名**(遵守 2026-10-04 那条版式),链接只挂在「作品」列。
+        """
+        _ld = self._lead("x", "某资源标题", 10, kind="share", status="ok",
+                         our_url="https://pan.xunlei.com/s/OUR_XL")
+        _ld["library"] = {"links": [
+            {"url": "https://pan.quark.cn/s/OUR_QK", "pan": "夸克",
+             "source": "公众号", "titles": ["某资源标题"]},
+            {"url": "https://pan.xunlei.com/s/OUR_XL", "pan": "迅雷",
+             "source": "迅雷盘", "titles": ["某资源标题"]}]}
+        card = self._render(monkeypatch, [_ld])
+        row = str([e for e in card["elements"] if e.get("tag") == "column_set"][1])
+        assert "🔴夸克" in row and "🔴迅雷" in row, row[:220]
+        assert "[夸克]" not in row, "资源列仍是纯文本,不挂链接"
         assert "[🔴夸克]" not in row, "资源列不该是可点链接"
 
     def test_没搬的_标题不硬链视频(self, monkeypatch) -> None:
