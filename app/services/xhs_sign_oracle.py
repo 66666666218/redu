@@ -68,6 +68,29 @@ class OracleUnavailable(Exception):
     """oracle 起不来(缺依赖/页面结构变了)。调用方应回落到 `xhshow`。"""
 
 
+def _grab_into(caught: list) -> Any:
+    """返回一个"抓第一份 `x-s-common`"的 request 监听器。
+
+    ⚠️ **抓到的这一份只能当兜底**(2026-12-01 实测):它是**匿名页面**发的,
+    而 `x-s-common` 的 `x5` 是**发这条请求那枚 cookie 的 `a1`**
+    (实测:两个真样本里 `x5 == cookie jar 的 a1`,52 字符逐字节相等)。
+    匿名页面的 `a1` 与我们的凭据 `a1` 不是同一枚 ⇒ 原样发出去就是
+    「头说设备 A、Cookie 说设备 B」。已修复路:见 `sign()` 下方那段 `v_a1` 校验。
+    """
+
+    def _grab(req) -> None:
+        if caught or "xiaohongshu.com" not in req.url:
+            return
+        try:
+            v = (req.headers or {}).get("x-s-common") or ""
+        except Exception:  # noqa: BLE001
+            return
+        if v:
+            caught.append(v)
+
+    return _grab
+
+
 def _fresh() -> Any:
     """**匿名**开一个页面(不注入任何登录态),并截获页面自己发的真实头。"""
     global _page, _ctx, _browser, _pw, _calls, _born, _a1, _xs_common
@@ -88,19 +111,7 @@ def _fresh() -> Any:
         page = _ctx.new_page()
 
         caught: list[str] = []
-
-        def _grab(req) -> None:
-            """截获页面**自己**发的真实 `x-s-common` —— 最权威的"真浏览器"样本。"""
-            if caught or "xiaohongshu.com" not in req.url:
-                return
-            try:
-                v = (req.headers or {}).get("x-s-common") or ""
-            except Exception:  # noqa: BLE001
-                return
-            if v:
-                caught.append(v)
-
-        page.on("request", _grab)
+        page.on("request", _grab_into(caught))
         page.goto(HOME, wait_until="domcontentloaded", timeout=45000)
         page.wait_for_timeout(SETTLE_MS)
     except Exception as exc:  # noqa: BLE001
@@ -152,6 +163,39 @@ def _ensure(a1: str) -> Any:
     return _page
 
 
+def _xs_common_for(a1: str) -> str:
+    """★ 选一份**与这枚 `a1` 同源**的 `x-s-common`(2026-12-01)。
+
+    ## 为什么不能直接用截获的那份
+    `x-s-common.x5` **就是发这条请求那枚 cookie 的 `a1`**(实测:两个线上真样本里
+    `x5 == cookie jar 的 a1`,52 字符逐字节相等)。而 oracle 的页面是**匿名**的,
+    它的 `a1` 与我们的凭据 `a1` 不是同一枚 ⇒ 把那份头原样发出去,等于
+    「头里的设备标识说 A、Cookie 说 B」—— 这正是我们已定性过的
+    「登录设备 ≠ 调用设备」那一族。
+
+    ## 两档
+    - 能解出来、且 `x5 == a1` ⇒ **原样用**(它是真浏览器发的,最权威);
+    - 对不上 ⇒ 回 **`""`**(= 不发这个头)。⚠️ **不拿假素材去拼**:这条路的页面是匿名的,
+      它的 `b1` 也是匿名设备的指纹,拼出来一样是"设备对不上"。
+      (有同源素材的那条路在 `xhs_api` 的纯 Python 档,那里素材与 cookie 一起导出。)
+    """
+    if not _xs_common:
+        return ""
+    if not a1:
+        return ""                                  #: 没有 a1 就无从核对 ⇒ 不发
+    try:
+        from app.services.xhs_sign_pure import decode_xs_common
+
+        got = str(decode_xs_common(_xs_common).get("x5") or "")
+    except Exception:  # noqa: BLE001 - 解不出来就按"对不上"处理
+        return ""
+    if got != a1:
+        logger.info("小红书签名 oracle:截获的 x-s-common 与本枚 a1 不同源(x5 %d / a1 %d 字符),"
+                    "改为不发该头", len(got), len(a1))
+        return ""
+    return _xs_common
+
+
 def sign(uri: str, payload: dict | None = None, *, a1: str = "",
          params: dict | None = None) -> dict[str, str]:
     """**让站点自己的 JS 签**这个请求,返回 `x-s` / `x-t` / `x-s-common`。
@@ -180,7 +224,7 @@ def sign(uri: str, payload: dict | None = None, *, a1: str = "",
     if not isinstance(out, dict) or not out.get("X-s"):
         raise OracleUnavailable(f"_webmsxyw 没返回签名:{str(out)[:100]}")
     return {"x-s": str(out["X-s"]), "x-t": str(out.get("X-t") or ""),
-            "x-s-common": _xs_common or ""}
+            "x-s-common": _xs_common_for(a1)}
 
 
 def headers(uri: str, cookies: dict[str, str], *, payload: dict | None = None,
