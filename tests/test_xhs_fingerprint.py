@@ -401,6 +401,20 @@ class Test反爬头必须发:
         assert "x-rap-param" not in h
         assert h.get("xy-direction"), "另外两个与 x_rap 无关,不该被一起关掉"
 
+    def test_真浏览器那_8_个头必须一次全齐(self) -> None:
+        """★★ **数总数**,不是数"有没有那一两个":缺任何一个都是 300011 的嫌疑。
+
+        为什么单独立这条(2026-12-01):我拿 `xhshow.__version__`(上游硬编码的 `0.1.0`)
+        判「`x-rap-param` 生成还落后」,写进了文档 —— 而实跑一次就能证伪
+        (`headers_xyw` 当场发出 **8 个** `x-*`)。⇒ **判「能力在不在」要看产物**,
+        不看自报版本号;这条守卫就是把「产物齐不齐」钉死。
+        """
+        h = self._h()
+        eight = ("x-s", "x-t", "x-s-common", "x-b3-traceid", "x-xray-traceid",
+                 "x-mns", "xy-direction", "x-rap-param")
+        got = [k for k in eight if h.get(k)]
+        assert len(got) == 8, f"真浏览器 8 个头,只发出 {len(got)} 个:{sorted(set(eight) - set(got))}"
+
     def test_生产路把配置传进来了(self) -> None:
         """★ 源码级守卫:修好的前提是**调用点真的把 `x_rap` 传进去**。"""
         from pathlib import Path
