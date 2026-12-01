@@ -456,6 +456,30 @@ def _render(a: dict, nl: str) -> str:
     return nl.join(lines)
 
 
+def _render_customer(a: dict, nl: str) -> str:
+    """客户群版:**只发资源/作品名与热度**。
+
+    ⚠️ 推手打码名、板块分布、源链 `pan_url` 都是内部口径,不进客户群
+    (用户 2026-12-01 拍板)。
+    """
+    head = a.get("work_key") or a["title"][:40] or a["pan_key"][:40]
+    return nl.join([f"🔥 热门资源升温:{head[:40]}",
+                    f"👥 推手 **{a['prev_hands']} → {a['hands']} 人**"])
+
+
+def _customer_hook(settings) -> str:
+    """客户群去向:抖音客户群专属 webhook(判据只此一处,同 `ADMIN_SECTIONS` 纪律)。
+
+    未配专属群返回空串(不发);与 admin 群同群时也返回空串(避免同群双发)。
+    """
+    from app.services.feishu_client import platform_webhook, webhook_for
+
+    hook = platform_webhook(settings, "douyin")
+    if not hook or hook == webhook_for(settings, "admin"):
+        return ""
+    return hook
+
+
 def _recently_alerted(session, user_id: int, key: str, cooldown_hours: float) -> bool:
     """**纯读**预检:这条(盘链+作品)在冷却期内发过没有?
 
@@ -494,7 +518,7 @@ def _mark_alerted(session, user_id: int, key: str, cooldown_hours: float,
 
 
 def push_surge_tick(settings=None) -> int:
-    """定时入口(每小时):找出推手数突增的盘链 → **管理群**。返回发送成功数。"""
+    """定时入口(每小时):找出推手数突增的盘链 → **管理群**(客户群发简版,见 `_customer_hook`)。返回发送成功数。"""
     from config.settings import get_settings
 
     settings = settings or get_settings()
@@ -512,6 +536,9 @@ def push_surge_tick(settings=None) -> int:
           "top": int(getattr(settings, "push_surge_top", 5) or 5)}
     cooldown = float(getattr(settings, "push_surge_cooldown_hours", 24) or 24)
     client = FeishuClient(hook, getattr(settings, "feishu_secret", ""))
+    cust_hook = _customer_hook(settings)
+    cust_client = (FeishuClient(cust_hook, getattr(settings, "feishu_secret", ""))
+                   if cust_hook else None)
     session = get_session_local()()
     nl = chr(10)
     sent = 0
@@ -542,6 +569,13 @@ def push_surge_tick(settings=None) -> int:
                 if client.send(_render(a, nl)):
                     sent += 1
                     n_sent += 1
+                    #: 客户群简版:同一条冷却闸,**管理群发成功才发**,不单独占冷却
+                    if cust_hook and cust_client is not None:
+                        try:
+                            cust_client.send(_render_customer(a, nl))
+                        except Exception:  # noqa: BLE001 - 客户群失败不挡主流程
+                            logger.warning("推手突增客户群发送失败 %s", key,
+                                           exc_info=True)
                     _mark_alerted(session, uid, key, cooldown,
                                   f"{a['prev_hands']}->{a['hands']} 人")
             #: 运行记录:不写的话「今天没突增」与「作业没跑」在库里长得一样
