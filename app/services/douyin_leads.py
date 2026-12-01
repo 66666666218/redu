@@ -2713,8 +2713,11 @@ def push_leads(leads: list[dict], settings, platform: str = "douyin",
 
     ★ `ai_section`(2026-11-19,用户口径「我们资源的监控,和大瓜的监控分开,不要互占资源」):
     **AI 分数线按来源分家**。默认 `""` = 旧行为(资源线索走 `douyin_peer`);
-    大瓜专轮传 `douyin_dagua` ⇒ 它自己一条线(库值缺省 = `ai_filter_min_score`),
+    大瓜专轮传 `douyin_dagua` ⇒ 它自己一条线(缺省 = `ai_filter_dagua_min_score`,
+    库值 `ai_min_score:douyin_dagua` 优先),
     **不再被资源线校准出来的分数线挡**(那是按资源线索的搬成率/热度算的,与吃瓜无关)。
+    ★★ 2026-12-01(用户口径「大瓜线索可以放宽」):这条线不只是分数线低,还**换了判据**
+    (`llm_client.DAGUA_VALUE_*`)—— 不再拿「无具体文件/单号在发」当否定理由,见 `ai_filter`。
     ⚠️ **只分 AI 这一层**:飞书群与推送台账(`section='douyin_peer'`)仍然共用 ——
     用户要的是"不互占名额",不是"分成两个群"。
     """
@@ -2788,7 +2791,11 @@ def push_leads(leads: list[dict], settings, platform: str = "douyin",
     #: 近 30 天各赛道真实搬成率(软件 93% / 资料 87% / 影视 57% / 小游戏 54%…)
     #: 与每条线索自己的关键词历史有效率,一起喂给模型 —— 让它按数据评分。
     _rates = value_prior.niche_rates(session, user_id)
-    _prior_note = value_prior.prompt_note(_rates)
+    #: ⚠️ **大瓜线不喂这句先验**(2026-12-01):`prompt_note` 的最后一句是
+    #: 「低的赛道要求更硬的证据(具体资源+多号在发)」—— 与 `DAGUA_VALUE_CRITERIA`
+    #: 「不许拿无文件/单号发压低分」**正面打架**,模型同时收到会两种口径各听一半。
+    #: 每条自己那句 `赛道历史x%` 仍照常拼(那是事实,不是指令)。
+    _prior_note = "" if ai_section == "douyin_dagua" else value_prior.prompt_note(_rates)
     _kw_yield = keyword_yield(session, user_id) if session is not None else {}
 
     def _prior_of(ld_: dict) -> str:
@@ -2987,7 +2994,11 @@ def push_leads(leads: list[dict], settings, platform: str = "douyin",
             intro += ("\n**这些条暂无可直取链,只能看对标作品**(「资源」列全为 —);"
                       "先看别人怎么推,等转存成功再取用。")
         if _ai.summary():
-            intro += f"\n**{_ai.summary()}**:已挡掉纯广告 / 无具体资源 / 过时的那些。"
+            #: ★★ 2026-12-01:大瓜线的尺子换了(`DAGUA_VALUE_CRITERIA`),这句说明也得跟着换 ——
+            #: 否则卡上写着"已挡掉无具体资源",而这条线**恰恰不再拿无文件当理由**(两处口径打架)。
+            intro += (f"\n**{_ai.summary()}**:已挡掉广告 / 教程 / 无事件的那些。"
+                      if _ai_sec == "douyin_dagua" else
+                      f"\n**{_ai.summary()}**:已挡掉纯广告 / 无具体资源 / 过时的那些。")
         if _dup:
             intro += (f"\n已跳过 {_dup} 条 "
                       f"{int(getattr(settings, 'push_dedupe_hours', 24) or 0)} 小时内推过的。")

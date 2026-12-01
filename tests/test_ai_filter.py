@@ -22,6 +22,7 @@ class _S:
     ai_filter_enabled = True
     ai_filter_sections = ""
     ai_filter_min_score = 6
+    ai_filter_dagua_min_score = 4
     ai_filter_min_keep = 1
     ai_filter_max_items = 40
     ai_filter_timeout = 5
@@ -151,3 +152,80 @@ def test_extra_context_is_passed_to_the_model(monkeypatch) -> None:
     ai_filter.filter_items("douyin_peer", _items("真题"), _S(),
                            extra_context="历史经验:软件93% 影视57%")
     assert seen["extra"] == "历史经验:软件93% 影视57%"
+
+
+# ---------------------------------------------------------------- 大瓜线放宽(2026-12-01)
+
+def test_大瓜线换尺子_其余线不传(monkeypatch) -> None:
+    """★★ 用户口径「大瓜线索可以放宽」—— 大瓜线必须拿到**瓜尺子**,资源线一个字不动。
+
+    起因是实测假阴:`douyin_leads` #2293/#2294/#2334 三条**带口令链**的
+    杭州豆包双子星/刚子瓜,被资源尺子判「转发368但仅1号发,无具体资源」3 分 keep=0。
+    ⚠️ 参数**只在换尺子时才传** —— 无条件传会让一圈既有替身
+    (`judge_value(b,k,m,s,items,timeout=,extra=)`) 当场 `TypeError`(本仓栽过)。
+    """
+    from app.services import llm_client
+
+    #: 按调用顺序记,别猜 `section_label` 的文案(那是给模型看的上下文,会变)
+    seen: list[dict] = []
+
+    def _fake(base, key, model, section, items, timeout=45, extra="",
+              system="", criteria=""):
+        seen.append({"section": section, "system": system, "criteria": criteria})
+        return [{"i": it["i"], "score": 9, "keep": True, "why": ""} for it in items]
+
+    monkeypatch.setattr(llm_client, "judge_value", _fake)
+    ai_filter.filter_items("douyin_dagua", _items("刚子事件"), _S())
+    ai_filter.filter_items("douyin_peer", _items("真题"), _S())
+
+    assert len(seen) == 2, seen
+    dagua, peer = seen
+    assert dagua["system"] == llm_client.DAGUA_VALUE_SYSTEM
+    assert dagua["criteria"] == llm_client.DAGUA_VALUE_CRITERIA
+    #: 核心那句必须在 —— 没有它这条改造只是换了个皮肤
+    assert "不要" in dagua["criteria"] and "1 个账号" in dagua["criteria"]
+    #: 资源线仍用默认尺子(空串 = `judge_value` 内部回落 `_VALUE_SYSTEM`)
+    assert not peer["system"] and not peer["criteria"], peer
+
+
+def test_大瓜线用自己的低分数线(monkeypatch) -> None:
+    """大瓜线缺省 = `ai_filter_dagua_min_score`(4),不再是全局 6 —— 两线不互占资源。"""
+    from app.services import llm_client
+
+    monkeypatch.setattr(llm_client, "judge_value", lambda *a, **k: [
+        {"i": 0, "score": 4, "keep": True, "why": ""},
+        {"i": 1, "score": 4, "keep": True, "why": ""}])
+
+    res = ai_filter.filter_items("douyin_dagua", _items("甲瓜", "乙瓜"), _S())
+    assert [x["title"] for x in res.items] == ["甲瓜", "乙瓜"], "4 分在资源线(6)过不了,大瓜线该过"
+
+    res2 = ai_filter.filter_items("douyin_peer", _items("丙资源", "丁资源"), _S())
+    assert res2.kept == 1, "资源线仍按 6 分挡掉 4 分 —— 大瓜的放宽不许传染给资源线"
+
+
+def test_大瓜线库值仍然优先(monkeypatch) -> None:
+    """`system_config: ai_min_score:douyin_dagua` 一旦存在 = 显式拍板,优先于配置默认值。"""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db import models  # noqa: F401
+    from app.db.database import Base
+    from app.db.models import SystemConfig
+    from app.services import llm_client
+
+    eng = create_engine("sqlite://")
+    Base.metadata.create_all(eng)
+    db = sessionmaker(bind=eng, autoflush=False, expire_on_commit=False)()
+    try:
+        db.add(SystemConfig(key="ai_min_score:douyin_dagua", value="9"))
+        db.commit()
+        monkeypatch.setattr(llm_client, "judge_value", lambda *a, **k: [
+            {"i": 0, "score": 5, "keep": True, "why": ""}])
+        res = ai_filter.filter_items("douyin_dagua", _items("甲瓜"), _S(), session=db, user_id=1)
+        #: 5 分 < 库值 9 ⇒ 本该挡住;`min_keep=1` 把它补回来(别发空卡),所以条数看不出线
+        assert res.kept == 1, "全被挡光时 min_keep 会补回一条"
+        rows = db.query(models.AiFilterDecision).all()
+        assert rows and rows[0].score == 5        # 判过就落库(校准样本),与挡不挡无关
+        assert ai_filter._effective_min_score(db, _S(), "douyin_dagua") == 9
+    finally:
+        db.close()

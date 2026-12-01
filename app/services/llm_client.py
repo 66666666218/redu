@@ -445,13 +445,42 @@ _VALUE_SYSTEM = (
     "只按要求的格式输出,不要解释。"
 )
 
+#: ★★ **大瓜线的尺子**(2026-12-01,用户口径「大瓜线索可以放宽」)。
+#: 与 `_VALUE_SYSTEM` 的根本区别:那条问「能不能变成网盘资源」,这条问「这是不是一件瓜」。
+#: **起因是实测的假阴**(不是措辞偏好):杭州豆包双子星/刚子 3 条**带口令链**的瓜
+#: (`douyin_leads` #2293/#2294/#2334),被资源尺子判「转发368但仅1号发,无具体资源」
+#: 3 分 keep=0 ⇒ 零推送;而用户要的恰恰是这类「很热、但未必有资源」的瓜。
+#: ⚠️ 大瓜**没法预先喂词**(靠热榜/微博百度/被求名自主发现)⇒ 放宽只能落在判据这一层,
+#: 不能靠"人记得搜这个词"。
+DAGUA_VALUE_SYSTEM = (
+    "你是吃瓜热点筛选员,负责从抖音搜索里挑**值得推给客户的瓜**。"
+    "判断标准:这条是不是一件**有人物、有事件、正在被很多人讨论**的事"
+    "(网红/主播/明星/知名企业家的绯闻、争议、突发,或一大批人围观的网络事件)。"
+    "**明确不算**:纯商品广告、纯下载教程、与事件无关的工具分享、陈年旧闻、"
+    "没有具体人物事件的泛泛标题。只按要求的格式输出,不要解释。"
+)
+#: ⚠️ **这一句是放宽的核心**:资源线拿「无具体文件/单号在发/缺转发数」当否定理由,
+#: 而瓜的形态本来就常常是「一个号发、没文件、只有热度」—— 照资源尺子判,好瓜全被挡。
+DAGUA_VALUE_CRITERIA = (
+    "分数 = **瓜的热度与可吃性**:转发/点赞高、多个视频在讲同一件事、"
+    "事件具体到「谁 + 发生了什么」= 高分;纯广告/教程/无事件 = 低分。"
+    "⚠️ **不要以「没有具体网盘文件」「只有 1 个账号在发」「转发数据缺失」为由压低分** —— "
+    "那是资源推广线的判据;大瓜线只问「这瓜热不热、讲不讲得清」。")
+
 
 def judge_value(base_url: str, api_key: str, model: str, section: str,
-                items: list[dict], timeout: int = 45, extra: str = "") -> list[dict] | None:
+                items: list[dict], timeout: int = 45, extra: str = "",
+                system: str = "", criteria: str = "") -> list[dict] | None:
     """逐条判断「这条内容对网盘拉新有没有价值」→ `[{i, score, keep, why}]`。
 
     `items`: `[{"i": 序号, "text": "标题/作者/热度"}]`;`section` = 板块中文名(给模型上下文)。
     输出行格式:`序号|0-10|是/否|不超过20字理由`。
+
+    ★★ `system` / `criteria`(2026-12-01):**换尺子**。空串 = 默认的「资源尺子」
+    (资源发的多、转存人数多)。大瓜线(见 `douyin_leads.push_leads` 的 `ai_section`)
+    传「瓜尺子」:判这条是不是一件有事件/人物/争议的瓜,**不许拿「没有具体文件资源」
+    「只有 1 个号在发」当否定理由** —— 那是资源线的判据,会把明明很热的瓜挡掉
+    (实测:杭州豆包双子星/刚子 3 条带口令的瓜被判 3 分 keep=0,零推送)。
 
     ⚠️ **失败返回 None** —— 调用方(`ai_filter`)必须退回"全部放行并说出这件事",
     绝不允许因为模型挂了就把整批内容静默丢掉(本仓最忌讳的假成功)。
@@ -462,20 +491,22 @@ def judge_value(base_url: str, api_key: str, model: str, section: str,
         return None
     nl = chr(10)
     numbered = nl.join(f"{it['i']}|{str(it.get('text') or '')[:120]}" for it in items)
+    criteria_text = criteria or (
+        "分数 = 价值(**资源发的多、转存人数多**):同一资源被很多号在发 / 转发·转存·想要数高 / "
+        "有具体文件可交付 / 不过时 = 高分;纯广告、没有具体资源、无人转存、过时 = 低分。")
     prompt = (
         f"板块:{section}{nl}{numbered}{nl}"
         + (f"{nl}{extra}{nl}" if extra else nl)
         + "请逐条输出,严格每行一条:`序号|0-10|是/否|不超过 20 字理由`。"
-        "分数 = 价值(**资源发的多、转存人数多**):同一资源被很多号在发 / 转发·转存·想要数高 / "
-        "有具体文件可交付 / 不过时 = 高分;纯广告、没有具体资源、无人转存、过时 = 低分。"
-        "不要输出别的任何内容。"
+        + criteria_text
+        + "不要输出别的任何内容。"
     )
     try:
         resp = requests.post(
             base_url.rstrip("/") + "/chat/completions",
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
             json={"model": model,
-                  "messages": [{"role": "system", "content": _VALUE_SYSTEM},
+                  "messages": [{"role": "system", "content": system or _VALUE_SYSTEM},
                                {"role": "user", "content": prompt}],
                   "temperature": 0.1, "max_tokens": 1200},
             timeout=timeout,

@@ -2297,6 +2297,70 @@ def test_push_leads_single_niche_has_no_group_headers(monkeypatch) -> None:
     assert "本轮赛道" not in elements[0]["text"]["content"]
 
 
+def test_大瓜线的AI摘要说明不再说无具体资源(monkeypatch) -> None:
+    """★★ 2026-12-01:大瓜线换了尺子,卡头那句说明**也得跟着换**。
+
+    原来不分线一律写「已挡掉纯广告 / 无具体资源 / 过时的那些」——
+    而大瓜线**恰恰不再拿无文件当理由**(`DAGUA_VALUE_CRITERIA`),两处口径打架。
+    资源线那句话一个字不许动(客户看的就是它)。
+    """
+    from app.services import ai_filter
+    from app.services import douyin_leads as dl
+
+    sent = _push_capture(monkeypatch)
+    lead = {"mark": "爆漫宝库", "title": "《爆漫宝库》全126集 追剧", "url": "https://d/1",
+            "author": "甲", "keyword": "k"}
+
+    class _AI:
+        items = [lead]          # 放行这条,下面断言卡头文案
+        total = 2
+        kept = 1
+
+        def summary(self) -> str:
+            return "AI筛1/2"
+
+    monkeypatch.setattr(ai_filter, "filter_items", lambda *a, **k: _AI())
+
+    dl.push_leads([lead], _Settings(), ai_section="douyin_dagua")
+    intro = sent["card"]["elements"][0]["text"]["content"]
+    assert "无具体资源" not in intro, intro
+    assert "无事件" in intro, intro
+
+    sent.clear()
+    dl.push_leads([lead], _Settings())
+    intro = sent["card"]["elements"][0]["text"]["content"]
+    assert "无具体资源" in intro, intro
+
+
+def test_大瓜线不喂资源赛道的先验话术(monkeypatch) -> None:
+    """★★ 2026-12-01:`value_prior.prompt_note` 结尾是「低的赛道要求更硬的证据
+    (具体资源+多号在发)」—— 与瓜尺子「不许拿无文件/单号发压低分」**正面打架**。
+    大瓜线必须把手上的 `extra_context` 置空;资源线照旧拿到那句先验。
+    """
+    from app.services import ai_filter, value_prior
+    from app.services import douyin_leads as dl
+
+    #: 无 session 时 `niche_rates` 返回 {} ⇒ 天然空;这里钉成一句哨兵,
+    #: 免得这条用例只验证到"本来就没数据"而漏掉真正的分支。
+    monkeypatch.setattr(value_prior, "prompt_note", lambda *a, **k: "先验哨兵:软件92%")
+    seen: list[str] = []
+
+    class _AI:
+        items: list[dict] = []
+        total = 0
+        kept = 0
+
+    monkeypatch.setattr(ai_filter, "filter_items",
+                        lambda sec, items, st, **k: seen.append(k.get("extra_context", "")) or _AI())
+    lead = {"mark": "爆漫宝库", "title": "《爆漫宝库》全126集 追剧", "url": "https://d/1",
+            "author": "甲", "keyword": "k"}
+
+    dl.push_leads([lead], _Settings(), ai_section="douyin_dagua")
+    dl.push_leads([lead], _Settings())
+    assert seen[0] == "", f"大瓜线不该收到资源赛道的先验:{seen[0]!r}"
+    assert seen[1] != "", "资源线必须继续拿到先验"
+
+
 def test_niche_summary_is_ordered_rare_first() -> None:
     from app.services import douyin_leads as dl
     """运行记录里的赛道构成与卡片同一顺序(稀缺在前、其他垫底)—— 两处读起来是一份东西。"""

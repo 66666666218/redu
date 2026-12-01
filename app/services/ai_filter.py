@@ -82,8 +82,15 @@ def _effective_min_score(session, settings, section: str) -> int:
     校准见 `ai_calibration`:它不是"拍脑袋调参",而是用**历史分数 ↔ 真实搬成**
     算出来的(用户口径「可以根据之前的数据来进行策略决策」)。
     ⚠️ 库值只接受 0~10 的整数;脏值/读不到一律回默认(绝不让配置把筛选弄挂)。
+    ★★ **大瓜线(`douyin_dagua`)另有默认线**(2026-12-01,用户口径「大瓜线索可以放宽」):
+    缺省走 `ai_filter_dagua_min_score`(4),不再顺带吃资源线的 6。
+    ⚠️ 库值(`ai_min_score:douyin_dagua`)一旦存在**仍然优先** —— 那是显式拍板的值;
+    而校准作业(`ai_calibration.calibrate_all`)的板块名单里**没有**它,不会自己长出来。
     """
-    base = int(getattr(settings, "ai_filter_min_score", 6) or 0)
+    if section == "douyin_dagua":
+        base = int(getattr(settings, "ai_filter_dagua_min_score", 4) or 0)
+    else:
+        base = int(getattr(settings, "ai_filter_min_score", 6) or 0)
     if session is None:
         return base
     try:
@@ -210,13 +217,29 @@ def filter_items(section: str, items: list[dict], settings=None, *,
             section_label = board_label(section)
         except Exception:  # noqa: BLE001 - 只为提示词好看,取不到不影响筛选
             pass
-        got = llm_client.judge_value(
-            str(getattr(settings, "deepseek_base_url", "https://api.deepseek.com")),
-            api_key,
-            str(getattr(settings, "deepseek_model", "deepseek-chat")),
-            section_label, to_judge,
+        #: ★★ **大瓜线换尺子**(2026-12-01,用户口径「大瓜线索可以放宽」)。
+        #: 资源线的提示词问「能不能变成值得转存的网盘资源」,拿它判瓜会把
+        #: 「转发368但仅1号发、无具体文件」的刚子/豆包双子星(带口令链)判 3 分挡掉 ——
+        #: 而大瓜**没法预先喂词**、只能靠自主发现,挡掉就是全丢。
+        #: 换 `DAGUA_VALUE_SYSTEM` / `DAGUA_VALUE_CRITERIA`:只问「这瓜热不热、讲不讲得清」,
+        #: 并**明令不许**用「无文件/单号发/缺转发数」压低分。
+        #: ⚠️ **只换这一条线**:其余板块(含 `douyin_peer` 资源线)的判据一字不动。
+        #: ⚠️ 参数**只在换尺子时才传**:`system`/`criteria` 是后加的关键字参数,
+        #: 老调用方的替身(测试里 `judge_value(base, key, model, section, items, timeout=, extra=)`)
+        #: 收不了它们 —— 无条件传会让一圈既有用例同时 `TypeError`(本仓栽过的"替身漂移")。
+        _common = dict(
             timeout=int(getattr(settings, "ai_filter_timeout", 45) or 45),
             extra=extra_context)
+        _base = str(getattr(settings, "deepseek_base_url", "https://api.deepseek.com"))
+        _model = str(getattr(settings, "deepseek_model", "deepseek-chat"))
+        if section == "douyin_dagua":
+            got = llm_client.judge_value(
+                _base, api_key, _model, section_label, to_judge,
+                system=getattr(llm_client, "DAGUA_VALUE_SYSTEM", ""),
+                criteria=getattr(llm_client, "DAGUA_VALUE_CRITERIA", ""), **_common)
+        else:
+            got = llm_client.judge_value(
+                _base, api_key, _model, section_label, to_judge, **_common)
         if got is None:
             #: ⚠️ 模型失败 ⇒ **全放行**并说出这件事(纪律 1)。
             logger.warning("AI筛选[%s]失败 ⇒ 本轮**不筛**,%d 条全部照推", section, total)
