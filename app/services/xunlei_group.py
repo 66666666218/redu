@@ -670,6 +670,73 @@ def _transfer_with_account_fallback(session, user_id: int, row, chosen):
     return first, chosen
 
 
+def requeue_dead_links(session, user_id: int, settings=None) -> int:
+    """把 `status='ok'` 但**我方链已经死了**的行**打回 pending**,让本函数重新搬。
+
+    ## 为什么必须单独做(2026-12-01 实测)
+    `transfer_pending` 只挑 `status='pending'`。而实测全库 **2480 行** `status='ok'`
+    的 `our_url` 命中死链快照(161 条不同链,近 7 天 141 行);它们**永远不会自愈**:
+      · `fid` 为空(2480 行里只有 7 行有)→ 这些根本不是转存的产物,是
+        **三盘互通 `reuse_if_have` 复用来的链** —— 当初库里那条 `my_link` 还活着,
+        后来死了(有效期通过/账号封禁/源文件被清),复用行却停在 `ok` 上;
+      · 它们的 `origin_url`(群主原链)**全部非空且都是迅雷链**,一条都没被判死
+        ⇒ 重搬在数据上成立(不是"拿一条死源去搬")。
+
+    ## 判据与边界
+    - 只重排 `mod_stale` 窗口内(`xunlei_group_transfer_max_age_days`,默认 7 天)的:
+      排队也只有这些会被 `transfer_pending` 挑中,窗口外的打回 pending 是**假承诺**
+      (下一轮就被 age 过滤掉,队列看着有、永远不搬)。
+    - 打回时**清 `our_url` / `pass_code` / `fid` / `moved_at`**,`message` 写明原因。
+      ⚠️ `source_pushed_at` **保留** —— 它是"源链推过"的事实,清了会让同一批人
+      在 72h 窗口内再收一遍同样的源链。
+    - 死链快照取不到(**空集**)时**什么都不做** —— 与 `dead_links()` 同一纪律:
+      判据故障不许把一批好行打回重搬(那会白烧转存额度和盘空间)。
+    - `limit` 每轮最多重排几条(默认 20):这是**旁路**,不许把一轮转存名额全占掉。
+
+    返回重排条数(供运行记录)。
+    """
+    from app.services.resource_library import dead_links
+
+    try:
+        dead = dead_links(session, user_id)
+    except Exception:  # noqa: BLE001 - 判据故障 ⇒ 本轮不动
+        logger.info("迅雷群:死链快照取不到,跳过重搬重排")
+        return 0
+    if not dead:
+        return 0
+
+    age_days = int(getattr(settings, "xunlei_group_transfer_max_age_days", 7) or 0)
+    stmt = select(XunleiGroupShare).where(
+        XunleiGroupShare.user_id == user_id,
+        XunleiGroupShare.status == "ok",
+        XunleiGroupShare.our_url != "",
+    )
+    if age_days > 0:
+        _cut = datetime.now() - timedelta(days=age_days)
+        stmt = stmt.where(or_(XunleiGroupShare.msg_time.is_(None),
+                              XunleiGroupShare.msg_time >= _cut))
+    n = 0
+    for row in session.scalars(stmt.order_by(XunleiGroupShare.msg_time.desc())).all():
+        try:
+            if not dead.is_dead(str(row.our_url or "")):
+                continue
+        except Exception:  # noqa: BLE001 - 判不动某一条就当它活着(不重搬)
+            continue
+        if n >= 20:
+            break
+        row.status = "pending"
+        row.our_url, row.pass_code, row.fid = "", "", ""
+        row.moved_at = None
+        row.requeued_at = datetime.now()
+        row.message = ("我方链已死(命中死链快照)⇒ 打回重搬"
+                       f"({row.requeued_at.strftime('%m-%d %H:%M')})")[:200]
+        n += 1
+    if n:
+        session.commit()
+        logger.info("迅雷群:我方链已死的 ok 行打回 pending %d 条(窗口 %d 天内)", n, age_days)
+    return n
+
+
 def transfer_pending(session, user_id: int, limit: int = 5, settings=None) -> dict:
     """把 pending 的群分享**限量转存**到我方盘,回填我方分享链。
 
@@ -701,19 +768,42 @@ def transfer_pending(session, user_id: int, limit: int = 5, settings=None) -> di
             expired = len(stale)
             logger.info("迅雷群:过期分诊 %d 条 pending → skipped(>%d 天)", expired, expire_days)
 
+    # ★ **死链重搬**(2026-12-01):`status='ok'` 但我方链已死的行打回 pending。
+    # 放在挑行之前 ⇒ 本轮的 6 个名额就会轮到它们(客户已经点过死链,比新分享更急)。
+    # ⚠️ 这是旁路:快照空 / 判据故障时它自己返回 0,不影响下面的正常流程。
+    requeued = requeue_dead_links(session, user_id, settings=settings)
+
     # ★ **新鲜优先**(同日):只挑最近 `xunlei_group_transfer_max_age_days`(默认 7 天)的;
     # 更老的永远轮不到,留给上面的分诊处理。判不了时间(NULL)的照旧放行。
+    # ⚠️ 窗口**按 `requeued_at` 或 `msg_time` 里更新的那个算**(2026-12-01):重搬行
+    # 是"老了才发现链死了"的,按 msg_time 算它可能已经贴着窗口边缘 ⇒ 打回后
+    # 有完整的 `max_age_days` 好搬(否则刚打回就过期,又是一次假承诺)。
     age_days = int(getattr(settings, "xunlei_group_transfer_max_age_days", 7) or 0)
     _stmt = select(XunleiGroupShare).where(
         XunleiGroupShare.user_id == user_id,
         XunleiGroupShare.status == "pending",
     )
     if age_days > 0:
+        _cut = datetime.now() - timedelta(days=age_days)
         _stmt = _stmt.where(or_(
             XunleiGroupShare.msg_time.is_(None),
-            XunleiGroupShare.msg_time >= datetime.now() - timedelta(days=age_days)))
-    rows = session.scalars(
-        _stmt.order_by(XunleiGroupShare.msg_time.desc()).limit(limit)).all()
+            XunleiGroupShare.msg_time >= _cut,
+            XunleiGroupShare.requeued_at >= _cut))
+    # ★★ **重搬行排最前**(2026-12-01):按 `msg_time` 新的优先,一条 11-24 的重搬行
+    # 会排在约 485 条更新的 pending 后面(实测 604 条积压、每轮 6 条 ⇒ 100 轮/33.6h),
+    # 而客户**已经点过它现在那条死链** —— 它比任何新分享都急。
+    # 每轮给它留 `xunlei_group_requeue_priority_per_round`(默认 2)个名额,
+    # 剩下的名额照旧给新分享(**不许让重搬把一轮全占掉** —— 新鲜度仍是这条链的主线)。
+    prio = int(getattr(settings, "xunlei_group_requeue_priority_per_round", 2) or 0)
+    rows = list(session.scalars(
+        _stmt.where(XunleiGroupShare.requeued_at.is_not(None))
+        .order_by(XunleiGroupShare.requeued_at.asc()).limit(max(min(prio, limit), 0))).all()) \
+        if prio > 0 else []
+    rest = limit - len(rows)
+    if rest > 0:
+        rows += session.scalars(
+            _stmt.where(XunleiGroupShare.requeued_at.is_(None))
+            .order_by(XunleiGroupShare.msg_time.desc()).limit(rest)).all()
     # ★★ **多账号择一:满了就换下一个**(2026-10-14 用户口径:「一个网盘账号内存不足
     #   增加多个账号补上」)—— 池里挑**最空的**;它满了**换下一个**;**全满才停**
     #   (与从前"一个满就停"相比是**严格推广**)。⚠️ 没配池 ⇒ 池只返回一个"默认账号"
@@ -851,7 +941,8 @@ def transfer_pending(session, user_id: int, limit: int = 5, settings=None) -> di
                 logger.info("迅雷群分享暂停转存(盘满):%s;本轮直推源链 %d 条", why, _pushed)
                 session.commit()
                 return {"status": "disk_full", "picked": 0, "ok": 0, "failed": 0, "skipped": 0,
-                        "expired": expired, "quota_ratio": ratio, "quota_limit": _gate_limit(settings),
+                        "expired": expired, "requeued": requeued,
+                        "quota_ratio": ratio, "quota_limit": _gate_limit(settings),
                         "gate_mismatch": False,      # 预闸门**按设计**挡下的,不是失准
                         "source_only": source_only, "source_skipped": source_skipped,
                         "message": why, "items": source_items}
@@ -945,7 +1036,7 @@ def transfer_pending(session, user_id: int, limit: int = 5, settings=None) -> di
                 session.commit()
                 return {"status": "disk_full", "picked": len(rows), "ok": len(ok_items),
                         "failed": failed, "skipped": skipped, "too_large": too_large,
-                        "expired": expired,
+                        "expired": expired, "requeued": requeued,
                         "too_large_names": too_large_names,
                         "source_only": source_only, "source_skipped": source_skipped,
                         "blocked_names": [str(r.title or "")[:60] for r in rows
@@ -964,7 +1055,7 @@ def transfer_pending(session, user_id: int, limit: int = 5, settings=None) -> di
     session.commit()
     return {"status": "ok", "picked": len(rows), "ok": len(ok_items),
             "failed": failed, "skipped": skipped, "too_large": too_large,
-            "expired": expired,
+            "expired": expired, "requeued": requeued,
             #: ★ **直推的条数单独报**(2026-11-23):它**没转存**、不花转存额度,
             #: 混进 `ok` 会让「转存 N 条」这个数再次骗人(与 pan_discovery 同一条纪律)。
             "source_only": source_only, "source_skipped": source_skipped,
@@ -1209,6 +1300,9 @@ def xunlei_group_tick(settings=None) -> int:
                 if out.get("expired"):
                     #: 过期分诊了多少条要写出来 —— 否则"队列怎么突然少了 7000 条"没人解释得了。
                     note += f" 过期{int(out.get('expired') or 0)}"
+                if out.get("requeued"):
+                    #: ★ 死链重搬(2026-12-01):不写出来,「今天怎么多了 N 条 pending」同样没人解释得了。
+                    note += f" 死链重搬{int(out.get('requeued') or 0)}"
                 if got.get("failed_groups"):
                     note += f" 失败群{len(got['failed_groups'])}"
                 # ⚠️ **"单个资源太大"必须留痕,否则会被读成"今天群里真没这条"**(2026-10-04):

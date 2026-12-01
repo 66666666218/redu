@@ -1258,6 +1258,17 @@ def test_transfer_pending_expires_old_and_skips_stale(session, monkeypatch) -> N
 
 # ---------------------------------------------------------------- 盘满直推(2026-11-23)
 
+class _PrioritySettings(_GateSettings):
+    """死链重搬优先队列(id 走 `requeued_at`)相关的最小配置面。
+
+    ⚠️ `_PushSettings` 的 `xunlei_group_transfer_max_age_days = 0` 会把窗口全开,
+    这里的用例要的恰恰是「窗口 = 7 天」,所以必须单独给一个类,别借用。
+    """
+    xunlei_group_requeue_priority_per_round = 2
+    xunlei_group_transfer_max_age_days = 7
+    xunlei_group_pending_expire_days = 0        # 本组用例只看重搬优先,别让过期分诊掺进来
+
+
 class _PushSettings(_GateSettings):
     """盘满直推相关的最小配置面。"""
     xunlei_group_source_push_limit = 15
@@ -1563,3 +1574,237 @@ def test_手动转存接口剥掉内部键(session, monkeypatch) -> None:
     assert all(not k.startswith("_") for it in out["items"] for k in it), \
         "内部键必须剥掉,否则会被当成对外字段"
     assert out["items"][0]["share_url"] == "http://pan.xunlei.com/s/A"
+
+
+# ---------------------------------------------------------------- 死链重搬(2026-12-01)
+#: 实测背景:全库 `status='ok'` 且 `our_url` 命中死链快照的有 **2480 行**
+#: (161 条不同链,近 7 天 141 行),`fid` 空 2473/2480 ⇒ 它们是**三盘互通复用**
+#: 来的链,不是自己转存的产物。`transfer_pending` 只挑 `pending` ⇒ 这批**永远不重搬**。
+
+def _dead_url(session, url: str) -> None:
+    """把一条链登记成**已一手探实**的死链(测试里直接写登记表)。"""
+    from app.services import pan_link_health as plh
+    from app.services.resource_library import reset_dead_cache
+
+    assert plh.mark_dead(session, 1, url, "share_status=EXPIRED", commit=True)
+    reset_dead_cache()
+
+
+def test_我方链已死的ok行要打回pending再搬(session, monkeypatch) -> None:
+    """★ 核心回归:复用来的链死了 ⇒ 行必须回到 `pending`,下一轮重新转存拿新链。
+
+    原来这批停在 `ok` 上:客户点开是死链,**而且没有任何机制会让它自愈**
+    (`transfer_pending` 只挑 pending)。这里证明重排之后真的会去转存、并换成活链。
+    """
+    from app.services import xunlei_transfer as xt
+    from app.services.resource_library import reset_dead_cache
+
+    reset_dead_cache()                       # 别的用例可能留了缓存
+    old_url = "https://pan.xunlei.com/s/DEADOUR1?pwd=x1"
+    session.add(XunleiGroupShare(
+        user_id=1, group_id="g", share_id="S1", title="资源甲",
+        origin_url="https://pan.xunlei.com/s/SRC1?pwd=s1",
+        status="ok", our_url=old_url, pass_code="x1", fid="",
+        msg_time=datetime.now() - timedelta(hours=3),
+        moved_at=datetime.now() - timedelta(hours=2)))
+    session.commit()
+    _dead_url(session, old_url)
+
+    monkeypatch.setattr(xt, "quota_ratio", lambda cred=None, **kw: 0.3)
+    monkeypatch.setattr(xt, "transfer_and_share",
+                        lambda url, parent_id="", settings=None, **kw: {
+                            "status": "ok", "share_url": "https://pan.xunlei.com/s/NEW1",
+                            "code": "nc", "fid": "F-NEW"})
+    out = xg.transfer_pending(session, 1, limit=5)
+
+    assert out["requeued"] == 1, "死链 ok 行没有被打回 pending ⇒ 永远不会重搬"
+    row = session.scalars(select(XunleiGroupShare)).one()
+    assert row.status == "ok" and row.our_url == "https://pan.xunlei.com/s/NEW1"
+    assert row.fid == "F-NEW"
+    assert out["ok"] == 1 and out["items"][0]["share_url"].endswith("/NEW1")
+
+
+def test_重搬前不许把死链当成已有链去复用(session, monkeypatch) -> None:
+    """打回 pending 之后,**不许再走三盘互通复用同一条死链** —— 那条链还在库里挂着。
+
+    `fuzzy_have` 的 `_alive_link` 会剔掉死链(2026-11-24 修的),这里端到端证明
+    重搬路径真的拿到**新链**而不是绕一圈回到原来的死链。
+    """
+    from app.services import xunlei_transfer as xt
+    from app.services.resource_library import reset_dead_cache
+    from app.db.models import DiscoveredPanLink
+
+    reset_dead_cache()
+    old_url = "https://pan.xunlei.com/s/DEADOUR2?pwd=x2"
+    session.add(DiscoveredPanLink(user_id=1, platform="xunlei", origin_url=old_url,
+                                  title="资源乙", our_url=old_url, status="ok",
+                                  found_at=datetime.now() - timedelta(days=1)))
+    session.add(XunleiGroupShare(
+        user_id=1, group_id="g", share_id="S2", title="资源乙",
+        origin_url="https://pan.xunlei.com/s/SRC2?pwd=s2",
+        status="ok", our_url=old_url, pass_code="x2", fid="",
+        msg_time=datetime.now() - timedelta(hours=3)))
+    session.commit()
+    _dead_url(session, old_url)
+
+    monkeypatch.setattr(xt, "quota_ratio", lambda cred=None, **kw: 0.3)
+    seen: list[str] = []
+
+    def _fake(url, parent_id="", settings=None, **kw):
+        seen.append(url)
+        return {"status": "ok", "share_url": "https://pan.xunlei.com/s/NEW2",
+                "code": "nc", "fid": "F2"}
+
+    monkeypatch.setattr(xt, "transfer_and_share", _fake)
+    xg.transfer_pending(session, 1, limit=5)
+
+    row = session.scalars(select(XunleiGroupShare)).one()
+    assert seen == ["https://pan.xunlei.com/s/SRC2?pwd=s2"], \
+        f"应该照着群主原链转存,实际: {seen}"
+    assert row.our_url == "https://pan.xunlei.com/s/NEW2"
+
+
+def test_窗口外的死链不打回pending(session, monkeypatch) -> None:
+    """7 天窗口外的行**不许**打回 pending —— `transfer_pending` 本来就不挑它们,
+    打回只会让队列看起来有活、实际永远不搬(假承诺)。"""
+    from app.services.resource_library import reset_dead_cache
+
+    reset_dead_cache()
+    old_url = "https://pan.xunlei.com/s/DEADOUR3?pwd=x3"
+    session.add(XunleiGroupShare(
+        user_id=1, group_id="g", share_id="S3", title="老资源",
+        origin_url="https://pan.xunlei.com/s/SRC3?pwd=s3",
+        status="ok", our_url=old_url, pass_code="x3", fid="", source_pushed_at=None,
+        msg_time=datetime.now() - timedelta(days=30)))
+    session.commit()
+    _dead_url(session, old_url)
+
+    assert xg.requeue_dead_links(session, 1) == 0
+    row = session.scalars(select(XunleiGroupShare)).one()
+    assert row.status == "ok" and row.our_url == old_url, "窗口外的行不许被改动"
+
+
+def test_判据故障时一条都不动(session, monkeypatch) -> None:
+    """死链快照取不到(**空集**)时不许把一批好行打回重搬 —— 会白烧转存额度。"""
+    from app.services import xunlei_group as _xg
+    from app.services import resource_library as rl
+
+    session.add(XunleiGroupShare(
+        user_id=1, group_id="g", share_id="S4", title="好资源",
+        origin_url="https://pan.xunlei.com/s/SRC4?pwd=s4",
+        status="ok", our_url="https://pan.xunlei.com/s/GOOD4?pwd=g4", pass_code="g4",
+        msg_time=datetime.now() - timedelta(hours=2)))
+    session.commit()
+
+    class _Empty:
+        def __bool__(self) -> bool:
+            return False
+
+        def is_dead(self, url: str) -> bool:
+            return False
+
+    monkeypatch.setattr(rl, "dead_links", lambda *a, **kw: _Empty())
+    assert _xg.requeue_dead_links(session, 1) == 0
+    row = session.scalars(select(XunleiGroupShare)).one()
+    assert row.status == "ok" and row.our_url.endswith("/GOOD4?pwd=g4")
+
+
+def test_重搬保留源链已推过的痕迹(session) -> None:
+    """`source_pushed_at` 是"这条源链推过"的事实,**重搬不许清** ——
+    清了会让同一批客户在 72h 窗口内再收一遍同样的源链。"""
+    from app.services.resource_library import reset_dead_cache
+
+    reset_dead_cache()
+    old_url = "https://pan.xunlei.com/s/DEADOUR5?pwd=x5"
+    _pushed = datetime.now() - timedelta(hours=5)
+    session.add(XunleiGroupShare(
+        user_id=1, group_id="g", share_id="S5", title="资源丙",
+        origin_url="https://pan.xunlei.com/s/SRC5?pwd=s5",
+        status="ok", our_url=old_url, pass_code="x5", fid="",
+        msg_time=datetime.now() - timedelta(hours=6), source_pushed_at=_pushed))
+    session.commit()
+    _dead_url(session, old_url)
+
+    assert xg.requeue_dead_links(session, 1) == 1
+    row = session.scalars(select(XunleiGroupShare)).one()
+    assert row.status == "pending" and row.our_url == "" and row.fid == ""
+    assert row.moved_at is None, "moved_at 要清:下一次搬成才是真的首次搬成"
+    assert row.source_pushed_at == _pushed, "源链推过的痕迹必须保留"
+    assert "死链" in row.message
+
+
+def test_重搬行排最前但只占部分名额(session, monkeypatch) -> None:
+    """★ 核心回归(2026-12-01 实测):窗口内 pending 积压 604 条、挑行按 `msg_time`
+    **新的优先** ⇒ 一条 11-24 的重搬行排在约 485 条更新的行后面(100 轮/33.6h),
+    而它的 7 天窗口按 msg_time 只剩几小时 —— **光打回不排优先就是假承诺**。
+
+    这里:重搬行(老 msg_time + `requeued_at`)**必须**进本轮、
+    且**不许把 6 个名额全占掉**(新分享照旧有份)。
+    """
+    from app.services import xunlei_transfer as xt
+    from app.services.resource_library import reset_dead_cache
+
+    reset_dead_cache()
+    #: 10 条更新的新分享(它们按 msg_time 本来会赢过下面那条老的重搬行)
+    session.add_all([XunleiGroupShare(
+        user_id=1, group_id="g", share_id=f"NEW{i}", title=f"新资源{i}",
+        origin_url=f"https://pan.xunlei.com/s/SRCN{i}", status="pending",
+        msg_time=datetime.now() - timedelta(hours=i)) for i in range(1, 11)])
+    #: 1 条老的重搬行(6 天前,已在窗口里)
+    deed = "https://pan.xunlei.com/s/DEADPRIO?pwd=p"
+    session.add(XunleiGroupShare(
+        user_id=1, group_id="g", share_id="OLD-DEAD", title="老死链资源",
+        origin_url="https://pan.xunlei.com/s/SRCOLD", status="ok", our_url=deed,
+        fid="", msg_time=datetime.now() - timedelta(days=6)))
+    session.commit()
+    _dead_url(session, deed)
+
+    monkeypatch.setattr(xt, "quota_ratio", lambda cred=None, **kw: 0.3)
+    monkeypatch.setattr(xt, "transfer_and_share",
+                        lambda url, parent_id="", settings=None, **kw: {
+                            "status": "ok", "share_url": "https://pan.xunlei.com/s/OK",
+                            "code": "c", "fid": "F"})
+    out = xg.transfer_pending(session, 1, limit=6, settings=_PrioritySettings())
+
+    picked_titles = [it["title"] for it in out["items"]]
+    assert "老死链资源" in picked_titles, \
+        f"重搬行没排到最前,本轮挑的是: {picked_titles}"
+    #: ⚠️ 名额 2(配置)+ 余下 4 给新分享 ⇒ 恰好 6,且新分享没被挤掉
+    assert len(picked_titles) == 6, f"本轮条数不对: {picked_titles}"
+    assert sum(1 for t in picked_titles if t.startswith("新资源")) == 5, \
+        f"重搬不许占满一轮: {picked_titles}"
+
+
+def test_优先名额为零时重搬行照普通队列排队(session, monkeypatch) -> None:
+    """`requeue_priority_per_round=0` = 退回旧行为:重搬行和别的 pending 一起按
+    `msg_time` 排 ⇒ 那条老行**排不进**本轮(证明优先位是那个配置给的,不是巧合)。"""
+    from app.services import xunlei_transfer as xt
+    from app.services.resource_library import reset_dead_cache
+
+    reset_dead_cache()
+    session.add_all([XunleiGroupShare(
+        user_id=1, group_id="g", share_id=f"N{i}", title=f"新资源{i}",
+        origin_url=f"https://pan.xunlei.com/s/SRCN{i}", status="pending",
+        msg_time=datetime.now() - timedelta(hours=i)) for i in range(1, 11)])
+    deed = "https://pan.xunlei.com/s/DEADPRIO2?pwd=q"
+    session.add(XunleiGroupShare(
+        user_id=1, group_id="g", share_id="OLD-DEAD2", title="老死链资源2",
+        origin_url="https://pan.xunlei.com/s/SRCOLD2", status="ok", our_url=deed,
+        fid="", msg_time=datetime.now() - timedelta(days=6)))
+    session.commit()
+    _dead_url(session, deed)
+
+    class _NoPrio(_PrioritySettings):
+        xunlei_group_requeue_priority_per_round = 0
+
+    monkeypatch.setattr(xt, "quota_ratio", lambda cred=None, **kw: 0.3)
+    monkeypatch.setattr(xt, "transfer_and_share",
+                        lambda url, parent_id="", settings=None, **kw: {
+                            "status": "ok", "share_url": "https://pan.xunlei.com/s/OK",
+                            "code": "c", "fid": "F"})
+    out = xg.transfer_pending(session, 1, limit=6, settings=_NoPrio())
+
+    picked = [it["title"] for it in out["items"]]
+    assert "老死链资源2" not in picked, \
+        f"关掉优先位后老行居然进了本轮(说明优先位不是配置生效的): {picked}"
+    assert len(picked) == 6

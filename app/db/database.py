@@ -522,7 +522,12 @@ ADDITIONS: dict[str, list[str]] = {
     # 行仍保持 `pending`(空间出来还要补搬)⇒ **判"推过没"只能靠这一列**;
     # 没有它,每 20 分钟一轮会把同几条反复推(卡片侧 24h 去重只挡一部分,
     # 积压几百条时后面的永远轮不到)。存量行 NULL = 上线前没直推过,语义正确。
-    "xunlei_group_shares": ["moved_at DATETIME", "source_pushed_at DATETIME"],
+    # `requeued_at`(2026-12-01,死链重搬):我方链已死的 `ok` 行被打回 `pending` 的时刻。
+    # ⚠️ 选集/排队**要用它**:按 `msg_time` 挑行是"新的优先",打回的老行排在几百条
+    # 更新的行后面,7 天窗口按 msg_time 算它反而先过期 ⇒ 重搬变成假承诺
+    # (见 `transfer_pending` 那段与 `XunleiGroupShare.requeued_at` 的头注)。
+    "xunlei_group_shares": ["moved_at DATETIME", "source_pushed_at DATETIME",
+                            "requeued_at DATETIME"],
     "alerts": ["section VARCHAR(32) DEFAULT ''"],
     # 探针词**喂给 douyin_leads 搜索的时刻**(2026-11-12):NULL=还没喂过。
     # 存量行 NULL 语义正确(旧词确实没走过搜索链)。

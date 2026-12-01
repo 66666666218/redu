@@ -1003,6 +1003,17 @@ class XunleiGroupShare(Base):
     #: ⚠️ 与 `moved_at` 分开记:`moved_at` = **搬成我国盘**的时刻,这一列 = **没搬但推过**。
     #: 两件事混成一列,"搬成率"和"直推量"就都算不准了。
     source_pushed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    #: ★★ **打回重搬**的时刻(2026-12-01)。`our_url` 命中死链快照的 `ok` 行会被
+    #: `xunlei_group.requeue_dead_links` 打回 `pending`,这里记下"什么时候打回的"。
+    #:
+    #: ⚠️ **不能靠 `msg_time` 当重搬窗口**:实测窗口内 pending 积压 604 条、挑行按
+    #: `msg_time` **新的优先** ⇒ 一条 11-24 的老行被打回后排在约 485 条更新的行后面,
+    #: 要排 ~100 轮(33.6 小时)才轮得到,而它的 7 天窗口按 msg_time 只剩几小时 ——
+    #: 光打回不排优先,**重搬就成了假承诺**。有了这一列,挑选时它走优先队列
+    #: (`transfer_pending` 每轮前 `xunlei_group_requeue_priority_per_round` 个名额),
+    #: 窗口也按 `requeued_at` 算(打回后有完整的 7 天)。
+    #: NULL = 从没打回过(存量行/正常行),语义正确。
+    requeued_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class DiscoveredPanLink(Base):
