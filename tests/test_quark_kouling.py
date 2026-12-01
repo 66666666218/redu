@@ -52,7 +52,12 @@ def _lead(session, aweme_id: str, title: str) -> DouyinLead:
 
 
 class _FakeQt:
-    """假的 QuarkTransfer:记下调用,返回固定分享链。"""
+    """假的 QuarkTransfer:记下调用,返回固定分享链。
+
+    ⚠️ **故意不带** `transfer_and_share` —— 本文件大多数测试用的就是这条"纯协议走不通
+    ⇒ 回落 UI"的被测路径。要测纯协议成功,请用下面的 `_FakeQtProto`(2026-12-01 踩过:
+    往这里加上它,11 个测试一起把路径换掉了)。
+    """
 
     def __init__(self, *a, **k):
         self.shared: list = []
@@ -81,6 +86,17 @@ class _FakeQt:
         self.shared.append((list(fids), title))
         return {"share_url": f"https://pan.quark.cn/s/OUR{len(self.shared)}",
                 "password": "abcd", "share_id": f"sid{len(self.shared)}"}
+
+
+class _FakeQtProto(_FakeQt):
+    """同一份替身,但**带纯协议那条** `transfer_and_share` —— 只给走纯协议路径的测试用。"""
+
+    def transfer_and_share(self, share_url: str, save_dir: str = "", password: str = "",
+                           expire_days: int = 0, intro_dir: str = "") -> dict:
+        self.shared.append(([share_url], save_dir))
+        return {"share_url": f"https://pan.quark.cn/s/OUR{len(self.shared)}",
+                "password": "abcd", "share_id": f"sid{len(self.shared)}",
+                "names": [share_url.rsplit("/", 1)[-1]]}
 
 
 class TestResolveFailuresAreStructured:
@@ -274,6 +290,36 @@ class TestMarkOf:
         assert qk.mark_of(t) == "/~dda43bGyER~"
 
 
+class TestShieldCode:
+    """`亝…忛` 型口令(2026-12-01 实测)。
+
+    它与 `咐置…叩苓` 的关键差别:**全程没有一个可读提示词**(`口令`/`网盘`/`提取码` 都不在),
+    所以 `_KOU_HINTS` 那类判据一条都命中不了,采集侧会把它当成普通文案丢掉。
+    它**不是**推广号编出来的替换字:服务端能解(库里 45 条令牌 **45/45** 解出 `pwd_id`),
+    而换任一字就回 `INVALID_UTOKEN`(控制变量做过:改首字/第 5 字/末字、截短都失败)。
+    """
+
+    def test_取出整段(self) -> None:
+        assert qk.shield_code("亝七五及三并闭侬未娃无忛") == "亝七五及三并闭侬未娃无忛"
+        assert qk.shield_code("前缀 亝七五及三并闭侬未娃无忛 后缀") == "亝七五及三并闭侬未娃无忛"
+
+    def test_夹在标题里也能取到(self) -> None:
+        t = "亝二森一及并闭让品符页忛 《错惹合欢》送审版1-60集抢先看，一口气看完了"
+        assert qk.shield_code(t) == "亝二森一及并闭让品符页忛"
+
+    def test_mark_of_认得它(self) -> None:
+        assert qk.mark_of("亝七五及三并闭侬未娃无忛 最新免费网盘搜索神器") == "亝七五及三并闭侬未娃无忛"
+
+    def test_普通标题不要误认(self) -> None:
+        assert qk.shield_code("《三岁分享》#时代峰峻 #投票入口") == ""
+        assert qk.shield_code("") == ""
+
+    def test_标记优先级不变(self) -> None:
+        """`/~令牌~/` 仍是第一优先 —— 它是 App 自己写的,最可靠。"""
+        t = "亝七五及三并闭侬未娃无忛 /~dda43bGyER~:/"
+        assert qk.mark_of(t) == "/~dda43bGyER~"
+
+
 class TestFindLeadsAcceptsQuark:
     def test_只有夸克标记的帖也能进库(self, monkeypatch) -> None:
         from app.services import douyin_leads as dl
@@ -427,6 +473,68 @@ class TestEmptyTitleFallback:
     def test_空标题走兜底而不是直接判失败(self, session) -> None:
         assert qk._find_saved_fid(_FakeQt(), "", session, 1) == "NEWEST"
         assert qk._find_saved_fid(_FakeQt(), None, session, 1) == "NEWEST"
+
+
+class TestProtoFallsBackToShieldCode:
+    """★ **整段标题解不出来时,再拿口令段试一次**(2026-12-01 实测)。
+
+    服务端的模糊匹配覆盖"口令夹在句子里"(粘前缀/后缀都能解),但**标题里的干扰词一多
+    就失灵** —— 库里 38 条真标题整段只有 **14 条**可解;把 `亝…忛` 段抽出来单独送,
+    **38/38** 全部解出。所以 `drain` 必须把口令段作为第二候选,否则 24/38 的线索
+    会带着「纯协议没解出来」的原因白白走一次兜底/失败。
+    """
+
+    def _patch(self, monkeypatch, calls: list, *, first: dict, second: dict | None):
+        """把 `parse_via_protocol` 换成"按调用次序返回不同结果"。"""
+        from app.services import quark_kouling_proto as proto
+
+        def fake(text, **k):
+            calls.append(text)
+            return first if len(calls) == 1 else (second or first)
+
+        monkeypatch.setattr(proto, "parse_via_protocol", fake)
+        monkeypatch.setattr("app.services.cookie_store.get_cookie", lambda s, u, p: "CK")
+        monkeypatch.setattr("app.services.quark_transfer.QuarkTransfer", _FakeQtProto)
+        monkeypatch.setattr("app.services.pan_discovery.already_have", lambda s, u, t: None)
+
+        class _P(_S):
+            quark_kouling_ui_fallback = False        # 纯协议路:别让 UI 分支把结论搅浑
+
+        return _P()
+
+    def test_整段失败后拿口令段重试(self, session, monkeypatch) -> None:
+        calls: list = []
+        settings = self._patch(
+            monkeypatch, calls,
+            first={"ok": False, "reason": "INVALID_UTOKEN"},
+            second={"ok": True, "pwd_id": "adf72aa00bf8"})
+        lead = _lead(session, "a1", "亝并词枫已并闭娃符走七忛 想看《伪装直男》23集无删减无雾的终于找到了")
+        out = qk.drain(session, 1, settings)
+        assert out["done"] == 1, out
+        assert calls[0] == lead.title, "第一次必须是整段标题(保持既有口径)"
+        assert calls[1] == "亝并词枫已并闭娃符走七忛", f"第二次应该只送口令段:{calls}"
+        session.refresh(lead)
+        assert lead.our_url.startswith("https://pan.quark.cn/s/")
+        assert lead.last_error == ""
+
+    def test_整段能解就不再多问一次(self, session, monkeypatch) -> None:
+        calls: list = []
+        settings = self._patch(monkeypatch, calls, first={"ok": True, "pwd_id": "x"}, second=None)
+        _lead(session, "a1", "亝并词枫已并闭娃符走七忛 《伪装直男》")
+        assert qk.drain(session, 1, settings)["done"] == 1
+        assert len(calls) == 1, f"整段已能用就不该再烧一次解析:{calls}"
+
+    def test_环境故障不做无谓重试(self, session, monkeypatch) -> None:
+        """签名机/网络挂了(`env=True`)时换候选也没用 —— 别把一次环境抖动放大成两次。"""
+        calls: list = []
+        settings = self._patch(
+            monkeypatch, calls, first={"ok": False, "env": True, "reason": "签名服务不可用"}, second=None)
+        lead = _lead(session, "a1", "亝并词枫已并闭娃符走七忛 《伪装直男》")
+        out = qk.drain(session, 1, settings)
+        assert out["failed"] == 1
+        assert len(calls) == 1, f"env 故障不该再解析一次:{calls}"
+        session.refresh(lead)
+        assert lead.kouling_tried_at is None, "环境故障不盖章(既有纪律)"
 
 
 @pytest.fixture(autouse=True)

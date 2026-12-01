@@ -67,6 +67,22 @@ _QUARK_HINTS = ("咐置", "叩苓", "/~")
 
 _RE_TOKEN = re.compile(r"/~[A-Za-z0-9]{6,16}~")
 _RE_KOU = re.compile(r"咐置[^，。｜#\s]{1,14}叩苓")
+#: ★ **夸克口令的第二种规避写法**(2026-12-01 实测):`亝`+10 个替换字+`忛`(共 12 字),
+#: 例 `亝七五及三并闭侬未娃无忛`。与 `咐置…叩苓` 的区别是**它不含任何可读词**,
+#: 所以 `_KOU_HINTS` 那类提示词一个都命中不了;服务端能解它就是"口令本体"。
+#: ⚠️ 库里 45 条令牌**长度全是 12**、第 2 字随机、第 5 字恒为 `并` —— 但那只作背景,
+#: 判据只看首尾(更短/更长的样本一旦出现也不至于被强行套模板)。
+_RE_SHIELD = re.compile(r"亝[^ \n《》｜/]{1,14}忛")
+
+
+def shield_code(text: str) -> str:
+    """从文本里取出 `亝…忛` 段;没有就返回空串。
+
+    整段标题交给服务端时**不一定**能模糊命中(实测同一批 38 条里只有 14 条整段可解,
+    取出口令段后 **38/38**),所以这是纯协议的第二候选。
+    """
+    m = _RE_SHIELD.search(str(text or ""))
+    return m.group(0) if m else ""
 
 
 def mark_of(text: str) -> str:
@@ -75,6 +91,7 @@ def mark_of(text: str) -> str:
     两种形态都是**实测**来的(2026-10-06):
       · `/~xxxx~:/` —— App 拼分享文案时写的令牌,**最可靠**(不是人手打的);
       · `咐置…叩苓` —— 推广号的规避写法(`咐置`≈复制、`叩苓`≈口令)；
+    2026-12-01 补第三种:`亝…忛`(纯替换字、无任何提示词)—— 见 `shield_code`。
     取到标记 ⇒ 这条帖子值得交给夸克 App 去解(它能做模糊匹配)。
     """
     s = str(text or "")
@@ -82,7 +99,9 @@ def mark_of(text: str) -> str:
     if m:
         return m.group(0)
     m = _RE_KOU.search(s)
-    return m.group(0) if m else ""
+    if m:
+        return m.group(0)
+    return shield_code(s)
 
 
 def _looks_like_quark(title: str) -> bool:
@@ -351,6 +370,14 @@ def drain(session, user_id: int, settings=None, limit: int | None = None) -> dic
         if _proto_enabled(settings):
             from app.services import quark_kouling_proto
             pr = quark_kouling_proto.parse_via_protocol(lead.title or lead.mark or "")
+            if not pr.get("ok"):
+                # ★ **整段没解出来就再试「口令段」**(2026-12-01 实测):
+                #   服务端的模糊匹配覆盖"口令夹在句子里",但**标题里的干扰词一多就失灵**
+                #   (38 条真标题整段只解 14 条;改送抽出来的 `亝…忛` 段后 38/38)。
+                #   ⚠️ `env`(签名机/网络)故障**不重试** —— 那是环境问题,换候选也没用。
+                code = shield_code(lead.title or lead.mark or "")
+                if code and not pr.get("env"):
+                    pr = quark_kouling_proto.parse_via_protocol(code)
             if pr.get("ok") and pr.get("pwd_id"):
                 try:
                     sh = qt.transfer_and_share(
