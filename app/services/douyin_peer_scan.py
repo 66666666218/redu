@@ -40,6 +40,7 @@
 """
 from __future__ import annotations
 
+import json
 import re
 import time
 import urllib.parse
@@ -396,6 +397,404 @@ def grow_pool_from_leads(session, user_id: int, settings) -> dict:
             a.status = "paused"
             retired.append({"uid": a.uid, "name": a.name})
     return {"added": added, "retired": retired, "skipped": skipped}
+
+
+# ---------------------------------------------------------------- 号池第二生长源(线索作者)
+
+#: 探测结果台账的键前缀。**键按用户分**(与 `douyin_verify_until_{uid}` 同口径)。
+#: 值是一张 JSON 表 `{作者名: {"a": 最近失败时刻, "u": 最近成功 uid, "name": 页面真名}}`。
+_PROBE_STATE_KEY = "douyin_peer_probe_{uid}"
+
+#: 这张表**会无限长** —— 每个失败都记一笔,几轮下来十几 KB。
+#: 上限按"每个作者一条"估:**800 个作者 ≈ 60KB**,远小于 Text 列,进程内也就几十 KB。
+#: 超了按更新时间丢最老的(它们本来也不会再被选中 —— 名字早过了 grow 窗口)。
+_PROBE_STATE_MAX = 800
+
+#: 视频页 → 作者 uid 的**试过时刻**。两个窗口:
+#:   · 失败 **7 天**不重试(失败多半是"这个作者的视频删了 / 页面空白"),同一条反复开就是送风控;
+#:   · 成功 **30 天**不重试(名字→uid 的关系几乎不会变,30 天足够)。
+_PROBE_RETRY_FAIL_H = 24 * 7
+_PROBE_RETRY_OK_H = 24 * 30
+
+#: 名字候选的**吸收上限**:同一轮通过"用户搜索撞出一条视频页"能吸收多少条视频证据。
+#: 3 个作者 × 每人最多看 2 页 = 6 页。⚠️ 别调大 —— 一次灌太多名字会变成"用户搜索刷屏"。
+_PROBE_NAME_VIDEOS_PER_AUTHOR = 2
+
+
+def _probe_state_load(session, user_id: int) -> dict:
+    from app.db.models import SystemConfig
+
+    row = session.scalar(select(SystemConfig).where(
+        SystemConfig.key == _PROBE_STATE_KEY.format(uid=user_id)))
+    if row is None or not str(row.value or "").strip():
+        return {}
+    try:
+        got = json.loads(row.value)
+    except (TypeError, ValueError):
+        #: 坏 JSON 不许炸整轮(它是旁路状态,掉了只会多重开一页)。
+        logger.warning("对标号探测台账不是合法 JSON,按空表处理")
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def _probe_state_save(session, user_id: int, state: dict) -> None:
+    from app.db.models import SystemConfig
+
+    #: 只保留有内容的那几条 + 超过上限按**最近一次活动**裁(见 `_PROBE_STATE_MAX`)。
+    keep = {k: v for k, v in state.items() if isinstance(v, dict) and v}
+    if len(keep) > _PROBE_STATE_MAX:
+        keep = dict(sorted(keep.items(),
+                           key=lambda kv: max(str(kv[1].get("a") or ""),
+                                              str(kv[1].get("u") or "")))[-_PROBE_STATE_MAX:])
+    payload = json.dumps(keep, ensure_ascii=False, separators=(",", ":"))
+    row = session.scalar(select(SystemConfig).where(
+        SystemConfig.key == _PROBE_STATE_KEY.format(uid=user_id)))
+    if row is None:
+        session.add(SystemConfig(key=_PROBE_STATE_KEY.format(uid=user_id), value=payload))
+    else:
+        row.value = payload
+
+
+def _probe_ts(v) -> datetime | None:
+    """台账里的时间值是 ISO 串;坏了返回 None(当"从没试过")。"""
+    try:
+        return datetime.fromisoformat(str(v))
+    except (TypeError, ValueError):
+        return None
+
+
+def _probe_tried_recently(state: dict, name: str, *, now: datetime,
+                          fail_hours: float = _PROBE_RETRY_FAIL_H) -> bool:
+    """这个名字**最近试过吗**(失败/无作者那档)。
+
+    成功的名字不会出现在候选里(它们已经在池里了),所以这里只需要查失败栏 `a`。
+    """
+    ent = state.get(str(name or ""))
+    if not isinstance(ent, dict):
+        return False
+    ts = _probe_ts(ent.get("a"))
+    return ts is not None and (now - ts) < timedelta(hours=fail_hours)
+
+
+def _sec_uid_shape_ok(s: str) -> bool:
+    """与 `douyin_leads._SEC_UID_RE` **同一口径**(这里只做形态过滤,解析由那边负责)。"""
+    return bool(_SEC_UID_RE.match(str(s or "").strip()))
+
+
+def _probe_mark_failed(state: dict, cand: dict, now: datetime) -> None:
+    """给候选写**失败档** `a`(7 天冷却,见 `_PROBE_RETRY_FAIL_H`)。
+
+    ⚠️ 这是**能见度**而不是惩罚:候选里同一作者按条数排在前面,`picked` 又取
+    `aweme_ids[0]` —— 不冷却的话「页打开了但认不出人」会变成每轮重开同一支视频,
+    第二支证据永远轮不到;7 天后窗口滚动,那时换下一支再试才是有信息的。
+    """
+    key = str(cand.get("key") or "")
+    if not key:
+        return
+    ent = state.get(key) or {}
+    ent["a"] = now.isoformat(timespec="seconds")
+    state[key] = ent
+
+
+def _probe_candidates(session, user_id: int, settings, state: dict, *,
+                      now: datetime | None = None) -> list[dict]:
+    """**纯读库**挑出本轮值得开视频页的作者 → `[{key, name, aweme_ids}]`。
+
+    身份口径(2026-12-02):候选**按作者名归并**,不按 `author_uid` ——
+    线索表那列 100% 空(CDP 路给不出 sec_uid),按 uid 挑等于挑不出任何东西。
+    名字必须是**干净名**(带 `*` 的是 MediaCrawler 脱敏过的,拿它去用户搜索必然搜空);
+    同名号的风险由**视频页校验**兜住:视频页 HTML 的 JSON-LD 里写的就是这支视频的作者,
+    对不上就丢(见 `apply_probe_results`)。
+
+    排除:
+      · 名字已在号池(任何状态,含 paused —— 自动复活是有意不做的事);
+      · 名字撞上池里别的号的干净名(`_fold_name` 相同),两个作者同名会互相冒领;
+      · 失败冷却内的(见 `_PROBE_RETRY_FAIL_H` 与 `_probe_tried_recently`);
+      · 本轮已到 `douyin_peer_probe_max_per_round` 上限。
+    """
+    from sqlalchemy import func
+
+    from app.db.models import CrossPlatformAccount, DouyinLead
+
+    if not bool(getattr(settings, "douyin_peer_probe_enabled", True)):
+        return []
+    days = max(1, int(getattr(settings, "douyin_peer_grow_days", 14) or 14))
+    cap = max(0, int(getattr(settings, "douyin_peer_probe_max_per_round", 3) or 0))
+    if cap <= 0:
+        return []
+    now = now or datetime.now()
+
+    #: 号池里已有的名字(任何状态)⇒ 不再为它花一次用户搜索。
+    known_names = {_fold_name(n) for n in session.scalars(
+        select(CrossPlatformAccount.name).where(
+            CrossPlatformAccount.user_id == user_id,
+            CrossPlatformAccount.platform == "douyin")).all() if str(n or "").strip()}
+    rows = session.execute(
+        select(DouyinLead.author, func.count(DouyinLead.id))
+        .where(DouyinLead.user_id == user_id,
+               DouyinLead.author != "",
+               DouyinLead.found_at >= now - timedelta(days=days),
+               (DouyinLead.mark != "") | (DouyinLead.our_url != ""))
+        .group_by(DouyinLead.author)
+        #: 条数多的先试 —— 它们**已证明**在持续推盘,长进池里产出概率最高。
+        .order_by(func.count(DouyinLead.id).desc())
+        .limit(200)).all()
+
+    out: list[dict] = []
+    for name, n in rows:
+        if len(out) >= cap:
+            break
+        name = str(name or "").strip()
+        if not name or "*" in name:             #: 脱敏名,用户搜索找不到
+            continue
+        if _fold_name(name) in known_names:     #: 已在池 / 与池里某号撞名
+            continue
+        if _probe_tried_recently(state, name, now=now):
+            continue
+        #: 证据 = 该作者**每个视频一条**,只要它还带真凭据/资源迹象(离线判,零请求)。
+        vids = list(session.scalars(
+            select(DouyinLead.aweme_id).where(
+                DouyinLead.user_id == user_id,
+                DouyinLead.author == name,
+                DouyinLead.found_at >= now - timedelta(days=days),
+                (DouyinLead.mark != "") | (DouyinLead.our_url != "")),
+        ).all())
+        ev = [v for v in vids if str(v or "").strip()]
+        if not ev:
+            continue
+        #: ⚠️ 证据只取**带真凭据**的线索(上面的 `mark/our_url` 条件已经筛过):
+        #: 标题看着像资源但抽不出任何凭据的行**不算证据** —— 拿它开页拿到的 uid,
+        #: 与"这个号在推盘"之间没有因果关系。
+        out.append({"key": name, "name": name,
+                    "aweme_ids": ev[:_PROBE_NAME_VIDEOS_PER_AUTHOR],
+                    "leads": int(n or 0)})
+    return out
+
+
+def fetch_author_uids(videos: list[dict], settings, *, user_id: int = 1,
+                      limit: int = 3) -> dict[str, dict]:
+    """打开视频页拿**作者 sec_uid**(`{aweme_id: {uid, name, ok}}`)。**慢活,不写库**。
+
+    与 `fetch_work_pan` 走**同一段页面逻辑**(同一个 `_GRAB_DESC_JS` + `author_of_html`),
+    区别只在用途:那边为读描述里的网盘凭据,这边为拿作者身份。
+    `ok=False` 表示页打开了但没读到作者 JSON-LD(改版/页面空白),调用方**不许把它当"这个号没发"**。
+    """
+    todo = [v for v in (videos or []) if str(v.get("aweme_id") or "").strip()][:max(0, int(limit))]
+    if not todo:
+        return {}
+
+    def _run(page) -> dict[str, dict]:
+        out: dict[str, dict] = {}
+        for i, v in enumerate(todo):
+            if i:
+                time.sleep(_BETWEEN_ACCOUNTS_S)
+            vid = str(v["aweme_id"])
+            try:
+                page.goto(f"https://www.douyin.com/video/{vid}",
+                          wait_until="domcontentloaded", timeout=_GOTO_TIMEOUT_MS)
+                time.sleep(_PAGE_WAIT_S)
+                info = page.evaluate(_GRAB_DESC_JS) or {}
+                html = str(info.get("html") or "") if isinstance(info, dict) else ""
+                auth = author_of_html(html)
+                out[vid] = {"uid": str(auth.get("uid") or ""),
+                            "name": str(auth.get("name") or ""),
+                            "ok": bool(str(auth.get("uid") or "").strip())}
+            except Exception as exc:  # noqa: BLE001 - 单条失败不影响其余
+                logger.debug("视频页取作者失败 %s:%s", vid, str(exc)[:120])
+                #: 异常页**不写台账**(它不是"这个号没有"的证据,下轮还该再试)。
+                out[vid] = {"uid": "", "name": "", "ok": False, "error": str(exc)[:120]}
+        return out
+
+    return _with_page(settings, _run, user_id=user_id)
+
+
+def _fold_name(s: str) -> str:
+    """名字的比较键:去空白 + 统一小写(中文全角/半角空格都算空白)。
+
+    ⚠️ 只做**保守**归一 —— 不做繁简/字形替换(那是 2026-10 那次"白羊的梦/白泽的梦"
+    误并的教训,见「近似名的边界」)。宁可漏一个号,也不许把两人并成一人。
+    """
+    return re.sub(r"\s+", "", str(s or "")).lower()
+
+
+def apply_probe_results(session, user_id: int, state: dict, cand: dict,
+                        got: dict[str, dict]) -> dict:
+    """把探测结果**落库** —— 返回 `{added: [...], absorbed: [...], skipped: [...]}`。
+
+    ## 两条身份判据,缺一不可
+
+    ① **作者名对得上**:视频页读到的作者名(真名)折名后要与候选名一致;
+       脱敏名的歧义、同名号的冒领都在这里被挡掉。
+    ② **形态对得上**:uid 必须是 `MS4wLjABAAAA…`(`_sec_uid_of` 同口径)。
+
+    ## 证据吸收(**不是**入池)
+
+    命中后把这支视频的 aweme_id 回填进 `DouyinLead.author_uid` —— 该行的**真作者已确定**。
+    回填只加不改(空 uid 才写),于是 `grow_pool_from_leads` 的「≥2 条带盘线索」判据
+    从今往后就能吃到这批数据;但**入池不依赖它** —— 入池 = 有证据 + 名字对得上 + 池里没有。
+    """
+    from app.db.models import CrossPlatformAccount, DouyinLead
+
+    now = datetime.now()
+    added: list[dict] = []
+    absorbed: list[str] = []
+    skipped: list[str] = []
+    claimed: set[str] = set()
+    for vid in (cand.get("aweme_ids") or []):
+        r = (got or {}).get(str(vid)) or {}
+        uid = str(r.get("uid") or "").strip()
+        page_name = str(r.get("name") or "")
+        if not r.get("ok") and r.get("error"):
+            #: 页面异常 ⇒ 不进台账(下轮再试)
+            continue
+        if not uid:
+            #: 页打开了但没读到作者 JSON-LD ⇒ 进失败冷却(理由同下面名字对不上那条);
+            #: `_probe_mark_failed` 是**合并写** —— 直接赋值会把已有的成功档 `u` 抹掉。
+            _probe_mark_failed(state, cand, now)
+            skipped.append(str(vid))
+            continue
+        if not _sec_uid_shape_ok(uid) or _fold_name(page_name) != _fold_name(cand.get("name")):
+            #: ★ 名字对不上 ⇒ **不猜**(这条视频的 JSON-LD 作者与候选名不一致,
+            #: 可能是缓存页/相关推荐;宁可丢,也不用它开主页)。
+            logger.info("视频页作者对不上:候选「%s」但页面是「%s」(uid %s)",
+                        cand.get("name"), page_name, uid[:24])
+            #: ⚠️ 也要进冷却:候选按条数重排后每轮都会再被选中,而 `picked` 取的是
+            #: `aweme_ids[0]` ⇒ 不冷却就是**每轮重开同一支视频**,永远试不到第二支。
+            #: 7 天后窗口里往往已换了一批视频,那时再试。
+            _probe_mark_failed(state, cand, now)
+            skipped.append(str(vid))
+            continue
+        ent = state.get(str(cand.get("key") or "")) or {}
+        ent["u"] = now.isoformat(timespec="seconds")
+        ent["name"] = page_name[:64]
+        state[str(cand.get("key") or "")] = ent
+        if uid in claimed:
+            continue
+        claimed.add(uid)
+        row = session.scalar(select(CrossPlatformAccount).where(
+            CrossPlatformAccount.user_id == user_id,
+            CrossPlatformAccount.platform == "douyin",
+            CrossPlatformAccount.uid == uid))
+        if row is not None:
+            #: 池里已有这号(可能是另一路加进去、或前几轮刚加的)⇒ 只补证据,不重复加,
+            #: **也不动它的状态**(paused 不复活,由人工决定)。
+            #: ⚠️ 但**必须写成功台账**:候选过滤只跳"名字在池里"的,而这个号的
+            #: `CrossPlatformAccount.name` 与线索作者名可能不一致(改名/加 emoji)⇒
+            #: 不写就会每轮重开同一支视频(同上面名字对不上的那条)。
+            ent = state.get(str(cand.get("key") or "")) or {}
+            ent["u"] = now.isoformat(timespec="seconds")
+            ent["name"] = page_name[:64]
+            state[str(cand.get("key") or "")] = ent
+            skipped.append(str(vid))
+        else:
+            session.add(CrossPlatformAccount(
+                user_id=user_id, platform="douyin", uid=uid,
+                name=page_name[:128] or str(cand.get("name") or "")[:128],
+                url=_PROFILE_URL.format(uid=uid),
+                #: 来源与 `grow_pool_from_leads` 的 `线索作者` 分栏 —— 体检要能回答
+                #: "这个号是怎么进池的":视频页拿身份 vs 纯读库算出来的。
+                hit_keyword="线索作者·视频页",
+                #: 精确配对写进 snippet —— 6 个月前说"线索2条"会骗人(那时是当时窗口)。
+                snippet=f"视频页认脸:{str(vid)[:32]}",
+                status="active"))
+            added.append({"uid": uid, "name": page_name[:128], "aweme_id": str(vid)})
+        #: ★ 证据行回填(只加不改):这条 aweme 的**真作者已确定**,线索表的 group 从
+        #: 空串变成 uid。多处命中同一行时**只补空**,不覆盖(与 `_save_leads` 同一条纪律)。
+        n = 0
+        for lrow in session.scalars(select(DouyinLead).where(
+                DouyinLead.user_id == user_id,
+                DouyinLead.aweme_id == str(vid),
+                DouyinLead.author_uid == "")).all():
+            lrow.author_uid = uid[:128]
+            n += 1
+        if n:
+            absorbed.append(str(vid))
+    return {"added": added, "absorbed": absorbed, "skipped": skipped}
+
+
+def grow_pool_from_probe(session, user_id: int, settings) -> dict:
+    """号池的**第二生长源**:按"线索作者名"开视频页，拿 **真 sec_uid** 再入池。
+
+    ## 为什么要它 —— 第一生长源在生产里**从未成功过一次**
+
+    2026-12-02 实测:`grow_pool_from_leads` 跑了 240 个 `douyin_peer` 轮次、新增 **0** 个号,
+    根因是结构性的 —— 它认 `DouyinLead.author_uid`,而那张表 **2352 行 100% 为空**:
+    `.env` 里 `DOUYIN_LEADS_USE_PROTOCOL=false` ⇒ 生产走 CDP,`douyin_cdp_source._rows_of`
+    的 `uid` 字段装的是**视频 id**,被 `_sec_uid_of` 正确地滤成空。判据没错,是这条路
+    **根本不产这个字段**。
+
+    ## 为什么是"视频页"而不是"用户搜索"
+
+    用户搜索只给**名字** ⇒ 同名号一大堆(实测「阿杰」8 个),而视频页 HTML 的 JSON-LD
+    写着 `"name":作者, "item":"…/user/MS4w…"` —— 那就是**这支视频的作者**,零歧义。
+    视频 id 我们有(线索表 `aweme_id` 2352/2352 全非空),所以整条链是:
+    线索作者名 → 该作者的一条视频 → 视频页拿 uid → 拿名字校验 → 入池 + 回填证据行。
+
+    ## 边界(与第一生长源共用)
+
+    · **paused 不复活**、**清退判据**仍只在 `grow_pool_from_leads` 里(两边不各写一份);
+    · 每轮 `douyin_peer_probe_max_per_round`(默认 3)个候选、每个最多 2 页;
+    · 失败/成功冷却见 `_PROBE_RETRY_*`;台账存在 `system_config`,**不建新表**;
+    · 候选窗口 `douyin_peer_grow_days`、脱敏名跳过、池里已有的名字跳过。
+
+    返回 `{added, absorbed, skipped, candidates, failed, note}` —— `failed` 是页面异常,
+    **与"没有任何需要探测的候选"分开**报(本仓最恨的假成功)。
+    """
+    from sqlalchemy import func
+
+    from app.db.models import DouyinLead
+
+    if not bool(getattr(settings, "douyin_peer_probe_enabled", True)):
+        return {"added": [], "absorbed": [], "skipped": [], "candidates": 0,
+                "failed": 0, "note": ""}
+    now = datetime.now()
+    state = _probe_state_load(session, user_id)
+    cands = _probe_candidates(session, user_id, settings, state, now=now)
+    if not cands:
+        #: ⚠️ **不是"没长号"就静默**:候选为空本身是有信息量的(要么池已覆盖,
+        #: 要么窗口内没有干净名的带盘作者),写进记录以便体检区分。
+        days = max(1, int(getattr(settings, "douyin_peer_grow_days", 14) or 14))
+        n_leads = int(session.scalar(
+            select(func.count(DouyinLead.id)).where(
+                DouyinLead.user_id == user_id,
+                DouyinLead.found_at >= now - timedelta(days=days))) or 0)
+        note = f"候选0(近{days}天线索{n_leads}条,无可用干净名)" if n_leads else "候选0"
+        _probe_state_save(session, user_id, state)
+        return {"added": [], "absorbed": [], "skipped": [], "candidates": 0,
+                "failed": 0, "note": note}
+
+    #: 每轮开页上限 = `douyin_peer_probe_max_per_round`(默认 3);候选多于名额时,
+    #: 每个候选各出 1 条视频,凑满名额为止 —— 3 个作者各试一次,风险最低(见 `_PROBE_*`)。
+    cap = max(0, int(getattr(settings, "douyin_peer_probe_max_per_round", 3) or 0))
+    picked = [(c, vid) for c in cands for vid in c["aweme_ids"]][:cap]
+    if not picked:
+        return {"added": [], "absorbed": [], "skipped": [], "candidates": len(cands),
+                "failed": 0, "note": ""}
+    videos = [{"aweme_id": vid} for _, vid in picked]
+    failed = 0
+    got: dict[str, dict] = {}
+    try:
+        got = fetch_author_uids(videos, settings, user_id=user_id, limit=cap)
+    except Exception:  # noqa: BLE001 - 浏览器起不来 / 全页失败不该挡住扫描主线
+        failed = len(videos)
+        logger.warning("对标号探测:视频页整体失败(本轮不长号)", exc_info=True)
+    #: ⚠️ 只把**本轮真的开过页**的那些证据交给 `apply_probe_results` —— 名额外的证据
+    #: 没去过页面,拿它回填等于把"没验过"当成"验过了"。
+    grouped: dict[str, dict] = {}
+    for c, vid in picked:
+        grouped.setdefault(c["key"], {"key": c["key"], "name": c["name"],
+                                      "aweme_ids": [], "leads": c.get("leads", 0)})
+        grouped[c["key"]]["aweme_ids"].append(str(vid))
+    res = {"added": [], "absorbed": [], "skipped": [], "candidates": len(cands),
+           "failed": failed, "note": ""}
+    for part_cand in grouped.values():
+        part = apply_probe_results(session, user_id, state, part_cand, got)
+        res["added"] += part["added"]
+        res["absorbed"] += part["absorbed"]
+        #: ⚠️ 逐作者独立:一个作者对不上名字不该让别的作者也白跑
+        res["skipped"] += part.get("skipped", [])
+    _probe_state_save(session, user_id, state)
+    return res
 
 
 # ---------------------------------------------------------------- 账号目标
@@ -824,6 +1223,31 @@ def author_of_html(html: str) -> dict:
     return {"uid": m.group(2), "name": m.group(1)}
 
 
+def _backfill_lead_author_uids(session, user_id: int, found: dict[str, dict]) -> int:
+    """把视频页读到的作者 sec_uid **按 aweme_id 精确回填**到 `douyin_leads`。
+
+    ★ 为什么这是白拿的(2026-12-02):`fetch_work_pan` 为了读描述本来就开了那一页,
+    JSON-LD 里的作者 uid 就在同一份 HTML 里;不回填的话,线索表那 100% 空的
+    `author_uid` 永远空着,`grow_pool_from_leads` 的判据也就永远吃不到数据。
+    ⚠️ **只补空、不改已值** —— 与 `_save_leads` 同一条纪律(空 = "这次没拿到")。
+    ⚠️ 只按 aweme_id 配对:那支视频就是那条线索本尊,身份同源;不拿作者名反查。
+    """
+    from app.db.models import DouyinLead
+
+    n = 0
+    for k, v in (found or {}).items():
+        uid = str(v.get("author_uid") or "").strip()
+        if not _is_sec_uid(uid):
+            continue
+        for row in session.scalars(select(DouyinLead).where(
+                DouyinLead.user_id == user_id,
+                DouyinLead.aweme_id == str(k),
+                DouyinLead.author_uid == "")).all():
+            row.author_uid = uid[:128]
+            n += 1
+    return n
+
+
 def fetch_work_pan(works: list[dict], settings, *, user_id: int = 1,
                    limit: int = 8) -> dict[str, dict]:
     """**只为新作品**打开视频页,读描述里的网盘凭据。返回 `{aweme_id: {mark, pan_url}}`。
@@ -1166,6 +1590,8 @@ def run_for_user(session, user_id: int, settings) -> dict:
     enrich += [w for w in pending(session, user_id)
                if w["aweme_id"] not in enrich_ids and not _has_pan_credential(w)]
     enriched_n = 0
+    #: ★ 视频页回填的线索 `author_uid` 条数 —— 富化没发生时恒 0(不能留成未赋值)。
+    backfilled_uids = 0
     found: dict[str, dict] = {}
     if enrich:
         limit = int(getattr(settings, "douyin_peer_max_enrich", 8) or 0)
@@ -1186,6 +1612,13 @@ def run_for_user(session, user_id: int, settings) -> dict:
                 p = got_pan[row.aweme_id]
                 row.mark = str(p.get("mark") or row.mark or "")[:64]
                 row.pan_url = str(p.get("pan_url") or row.pan_url or "")[:500]
+        #: ★ **视频页读到的作者 sec_uid 回填线索表**(2026-12-02):这条页本来就是为了
+        #: 读描述开的,JSON-LD 里的作者 uid 是**白拿的** —— 不回填,线索表那 100% 空的
+        #: `author_uid` 就永远空着,`grow_pool_from_leads` 也就永远长不出号。
+        #: ⚠️ 只按 **aweme_id 精确配对**写(那条线索就是这支视频,身份同源);
+        #: 不拿作者名反查(脱敏名/同名号会认错人,见 `_sec_uid_of`)。
+        #: 空 uid 不覆盖已有值(与 `_save_leads` 同一条纪律)。
+        backfilled_uids = _backfill_lead_author_uids(session, user_id, found)
 
     works_total = 0
     new_works: list[dict] = []
@@ -1344,6 +1777,9 @@ def run_for_user(session, user_id: int, settings) -> dict:
             #: 没读到描述、留到下轮的条数(要显形,否则"扫到 12 条一条没推"看不出原因)。
             "deferred": len(deferred),
             "enriched": enriched_n,
+            #: ★ 视频页顺手回填的线索 `author_uid` 条数(2026-12-02):白拿的身份,
+            #: 但它是第一生长源的**唯一数据来源** —— 不显形就不知道它有没有在生效。
+            "uid_backfilled": backfilled_uids,
             "baselines": baselines, "failed": failed, "pending": len(todo)}
 
 
@@ -1378,6 +1814,18 @@ def douyin_peer_tick(settings=None) -> int:
                 except Exception:  # noqa: BLE001 - 长池失败不该挡住扫描本身
                     db.rollback()
                     logger.warning("对标号池自动生长失败(本轮照常扫已有号)", exc_info=True)
+                #: ★ **第二生长源:按线索作者开视频页拿 sec_uid**(2026-12-02)。
+                #: 第一生长源(纯读库)在生产里从没长出一个号 —— 线索表 `author_uid`
+                #: 100% 空,判据没错、是那条数据不存在。这条路**要开页**,所以它
+                #: 同样必须排在 `run_for_user` 之前、并且**自己单独 commit**。
+                #: ⚠️ 与 `grow_pool_from_leads` 同一个理由:先把写落盘,再进慢活。
+                probe: dict = {}
+                try:
+                    probe = grow_pool_from_probe(db, uid, settings)
+                    db.commit()
+                except Exception:  # noqa: BLE001 - 探测失败不该挡住扫描本身
+                    db.rollback()
+                    logger.warning("对标号池探测扩池失败(本轮照常扫已有号)", exc_info=True)
                 res = run_for_user(db, uid, settings)
                 db.commit()
                 #: ⚠️ **没配号时不要把 `作品0` 写进记录** —— 体检把「连续几轮 作品=0」判黄,
@@ -1397,6 +1845,21 @@ def douyin_peer_tick(settings=None) -> int:
                 if _retired:
                     note += " · 停用零产出:%s" % ",".join(
                         str(r.get("name") or r.get("uid")) for r in _retired)
+                #: ★ **探测扩池也必须显形**(2026-12-02):加了几个、回填了几条证据、
+                #: 页面失败几个 —— 三者分开报,"长不出号"才查得清是哪一环。
+                _p_add = (probe or {}).get("added") or []
+                if _p_add:
+                    note += " · 探测新增:%s" % ",".join(
+                        str(a.get("name") or a.get("uid")) for a in _p_add)
+                _p_abs = (probe or {}).get("absorbed") or []
+                if _p_abs:
+                    note += f" · 回填作者uid{len(_p_abs)}条"
+                if (probe or {}).get("failed"):
+                    #: ⚠️ 页面异常**与"候选0"分开说**:一个是风控/打不开,一个是没人可探。
+                    note += f" · 探测页面失败{(probe or {}).get('failed')}页"
+                _p_note = (probe or {}).get("note") or ""
+                if _p_note:
+                    note += f" · {_p_note}"
                 if res.get("baselines"):
                     #: ⚠️ **必须写出来**:首次扫描只建基线、不推,不说就会被读成"没扫到"。
                     note += f" **建基线:{','.join(res['baselines'])}**"
@@ -1433,6 +1896,10 @@ def douyin_peer_tick(settings=None) -> int:
                 if res.get("enriched"):
                     #: 读作品描述补到的盘链条数(主页卡片看不到描述,这一步是 require_pan 的前提)。
                     note += f" 补盘链{res['enriched']}条"
+                if res.get("uid_backfilled"):
+                    #: ★ 视频页**顺手**回填的作者 uid(2026-12-02):白拿的,但它是
+                    #: 第一生长源(`grow_pool_from_leads`)**唯一的数据来源**,必须显形。
+                    note += f" 回填作者{res['uid_backfilled']}条"
                 if res.get("note"):
                     note += f" · {res['note']}"
                 sent_total += int(res.get("pushed_n") or 0)

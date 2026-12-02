@@ -1393,6 +1393,20 @@ class Settings(BaseSettings):
     #: 每轮**最多新增几个号**。扫描成本是线性的(每号一页),一次灌进去会把单轮
     #: 时长顶爆、也难看出是哪个号带来的变化 ⇒ 小步长跑,每轮都会再长。
     douyin_peer_grow_max_new: int = 3
+    #: ---- **第二生长源:按线索作者开视频页拿 sec_uid**(2026-12-02)----
+    #: 为什么要它:第一生长源(`grow_pool_from_leads`)在生产里**跑了 240 轮、新增 0 个号**
+    #: —— 它认 `DouyinLead.author_uid`,而那张表 2352 行 **100% 为空**(`.env` 里
+    #: `DOUYIN_LEADS_USE_PROTOCOL=false` ⇒ 生产走 CDP,`uid` 字段装的是视频 id,被
+    #: `_sec_uid_of` 正确地滤空)。判据没错,是这条路**根本不产这个字段**。
+    #: 新路:线索作者名 → 该作者的**一支视频** → 视频页 JSON-LD 拿作者 sec_uid
+    #: → 拿**真名**校验(对不上就不猜)→ 入池(`hit_keyword="线索作者·视频页"`)
+    #: 并回填线索表 `author_uid`。
+    douyin_peer_probe_enabled: bool = True
+    #: 每轮最多开几个视频页(默认 3 = 3 个不同作者各试一次)。
+    #: ⚠️ 这是**额外**的开页量:原有扫描每轮开 `douyin_peer_max_accounts`(6)个主页。
+    #: 实测候选面(近 14 天 ≥2 条带盘线索的**干净名**作者)65 个 ⇒ 3/轮约 3 天轮完一遍。
+    #: 失败冷却 7 天(见 `_PROBE_RETRY_FAIL_H`),所以"转一圈"不会立刻又从头转。
+    douyin_peer_probe_max_per_round: int = 3
     #: **自动清退**:入池满 N 天且扫得到作品却**带盘产出为 0** 的号,置 `paused`。
     #: 0 = 只长不清。起因为体检发现 9/13 个带盘 0 的号一直占着每轮的扫描位。
     #: ⚠️ 三个条件缺一不可(见 `grow_pool_from_leads`):一个作品都没扫到的

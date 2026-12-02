@@ -20,7 +20,7 @@ from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 from app.db import models  # noqa: F401
 from app.db.database import Base
-from app.db.models import CrossPlatformAccount, DouyinPeerWork, User  # noqa: E402
+from app.db.models import CrossPlatformAccount, DouyinLead, DouyinPeerWork, User  # noqa: E402
 from app.services import douyin_peer_scan as dps  # noqa: E402
 
 
@@ -1204,3 +1204,313 @@ def test_tick_survives_grow_failure(session, monkeypatch) -> None:
 
     assert dps.douyin_peer_tick(_T()) == 0
     assert calls == ["scan"], calls
+
+
+# ------------------------------------------------ 号池第二生长源(2026-12-02)
+# 第一生长源(`grow_pool_from_leads`)在生产里跑 240 轮、新增 0 个号:线索表
+# `author_uid` 2352 行 100% 为空(CDP 路的 `uid` 装的是视频 id,被 `_sec_uid_of`
+# 正确滤空)⇒ 判据没错、是那条数据不存在。新路按**线索作者名**开视频页拿真 sec_uid。
+_UID_A = "MS4wLjABAAAAprobe000001"
+_UID_B = "MS4wLjABAAAAprobe000002"
+
+
+def _lead_at(session, author: str, vid: str, *, days_ago: int = 0, mark: str = "某口令") -> None:
+    from datetime import datetime, timedelta
+
+    session.add(DouyinLead(
+        user_id=1, aweme_id=vid, author=author, author_uid="", mark=mark,
+        title="t", found_at=datetime.now() - timedelta(days=days_ago)))
+    session.commit()
+
+
+def test_probe_candidates_skip_masked_and_pooled_names(session) -> None:
+    """**脱敏名搜不到、池里已有的不重复探** —— 两条都会白开一页。
+
+    同时验排序:条数多的作者排前面(先探产出概率最高的)。
+    """
+    _acct_raw(session, "MS4wLjABAAAAalreadypool", "已在池")   #: 名字已在池
+    _lead_at(session, "已在池", "a1")
+    _lead_at(session, "已在池", "a2")
+    _lead_at(session, "清歌影视", "a3")                       #: 干净名,3 条
+    _lead_at(session, "清歌影视", "a4")
+    _lead_at(session, "清歌影视", "a5")
+    _lead_at(session, "旭***漫", "a6")                        #: 脱敏名 ⇒ 跳过
+    _lead_at(session, "旭***漫", "a7")
+    _lead_at(session, "只有1条", "a8")                        #: 1 条也算候选(≥2 门槛是
+    #        `grow_pool_from_leads` 的,这里入池判据是"名字+视频页身份 + 有带盘证据")
+
+    class _P(_S):
+        douyin_peer_grow_days = 14
+        douyin_peer_probe_max_per_round = 3
+
+    got = dps._probe_candidates(session, 1, _P(), {})
+    assert [c["name"] for c in got] == ["清歌影视", "只有1条"], got
+    assert got[0]["aweme_ids"] and len(got[0]["aweme_ids"]) <= dps._PROBE_NAME_VIDEOS_PER_AUTHOR
+    assert "已在池" not in [c["name"] for c in got]
+
+
+def test_probe_candidates_respect_round_cap_and_old_window(session) -> None:
+    """每轮 `douyin_peer_probe_max_per_round`、窗口 `douyin_peer_grow_days` 都要生效。"""
+    for i in range(5):
+        _lead_at(session, f"候选{i}", f"c{i}a")
+    _lead_at(session, "太老", "old1", days_ago=30)
+
+    class _Cap(_S):
+        douyin_peer_grow_days = 14
+        douyin_peer_probe_max_per_round = 2
+
+    got = dps._probe_candidates(session, 1, _Cap(), {})
+    assert len(got) == 2 and "太老" not in [c["name"] for c in got]
+
+
+def test_probe_skips_names_failed_recently(session) -> None:
+    """失败冷却(7 天)内的名字**不许再探** —— 反复开同一批删掉的视频就是送风控。"""
+    from datetime import datetime
+
+    _lead_at(session, "上次失败", "f1")
+    state = {"上次失败": {"a": datetime.now().isoformat(timespec="seconds")}}
+    got = dps._probe_candidates(session, 1, _S(), state)
+    assert got == []
+
+
+def test_probe_name_mismatch_is_not_guessed(session) -> None:
+    """★ **名字对不上就不猜**:视频页的 JSON-LD 作者是可验证的,对不上说明被缓存页/相关推荐
+    带偏了 —— 拿它去开主页会变成监控一个完全无关的号。"""
+    _lead_at(session, "清歌影视", "m1")
+    state: dict = {}
+    part = dps.apply_probe_results(session, 1, state, {"key": "清歌影视", "name": "清歌影视",
+                                                      "aweme_ids": ["m1"]},
+                                  {"m1": {"uid": _UID_A, "name": "另一个人", "ok": True}})
+    session.commit()
+    assert part["added"] == [] and part["absorbed"] == []
+    assert session.scalars(select(CrossPlatformAccount)).all() == []
+    #: ★ 对不上也要进失败冷却 —— 否则下一轮候选还是它,又开**同一支视频**。
+    assert dps._probe_tried_recently(state, "清歌影视", now=dps.datetime.now()), \
+        "对不上却不冷却 ⇒ 每轮重开同一支视频"
+
+
+def test_probe_uid_not_readable_also_cools_down(session) -> None:
+    """页打开但没读到作者 JSON-LD ⇒ 也进冷却(不然 `aweme_ids[0]` 会被反复重开)。"""
+    _lead_at(session, "空白页", "b1")
+    state: dict = {}
+    dps.apply_probe_results(session, 1, state, {"key": "空白页", "name": "空白页",
+                                                "aweme_ids": ["b1"]},
+                            {"b1": {"uid": "", "name": "", "ok": False}})
+    session.commit()
+    assert dps._probe_tried_recently(state, "空白页", now=dps.datetime.now())
+
+
+def test_probe_cool_down_keeps_existing_success_stamp(session) -> None:
+    """冷却写 `a` 必须是**合并写** —— 已有成功档 `u` 不许被抹掉(那是入池的痕迹)。"""
+    from datetime import datetime
+
+    state = {"清歌影视": {"u": datetime.now().isoformat(timespec="seconds")}}
+    dps._probe_mark_failed(state, {"key": "清歌影视"}, datetime.now())
+    assert state["清歌影视"].get("u"), state
+    assert state["清歌影视"].get("a"), state
+
+
+def test_probe_adds_account_and_backfills_lead_uid(session) -> None:
+    """命中 ⇒ ①入池(`hit_keyword` 记来源)②该条线索的 `author_uid` 被**回填**。
+
+    回填是第一生长源唯一的喂料:不含这一步,线索表就永远空。
+    """
+    _lead_at(session, "清歌影视", "ok1")
+    state: dict = {}
+    part = dps.apply_probe_results(session, 1, state, {"key": "清歌影视", "name": "清歌影视",
+                                                      "aweme_ids": ["ok1"]},
+                                  {"ok1": {"uid": _UID_A, "name": "清歌影视", "ok": True}})
+    session.commit()
+    assert [a["uid"] for a in part["added"]] == [_UID_A]
+    assert part["absorbed"] == ["ok1"]
+    acct = session.scalar(select(CrossPlatformAccount).where(
+        CrossPlatformAccount.uid == _UID_A))
+    assert acct.status == "active" and acct.hit_keyword == "线索作者·视频页"
+    assert session.scalar(select(DouyinLead).where(
+        DouyinLead.aweme_id == "ok1")).author_uid == _UID_A
+
+
+def test_probe_backfill_never_overwrites_known_uid(session) -> None:
+    """已有 `author_uid` 的行**不许被覆盖** —— 空 = "这次没拿到",不是"这条没有"。
+
+    反过来的情形(空 uid 覆盖真值)正是 2026-11-25 被写进 `_save_leads` 的那条纪律。
+    """
+    _lead_at(session, "甲", "bf1")
+    row = session.scalar(select(DouyinLead).where(DouyinLead.aweme_id == "bf1"))
+    row.author_uid = _UID_B
+    session.commit()
+    state: dict = {}
+    part = dps.apply_probe_results(session, 1, state, {"key": "甲", "name": "甲",
+                                                      "aweme_ids": ["bf1"]},
+                                  {"bf1": {"uid": _UID_A, "name": "甲", "ok": True}})
+    session.commit()
+    assert session.scalar(select(DouyinLead).where(
+        DouyinLead.aweme_id == "bf1")).author_uid == _UID_B
+    assert part["absorbed"] == [], "已有值不该被算成回填"
+
+
+def test_probe_does_not_revive_paused_account(session) -> None:
+    """视频页认出来的号**已在池且是 paused** ⇒ 只回填、不改状态(与第一生长源同一条纪律)。"""
+    _acct_raw(session, _UID_B, "清歌影视", status="paused")
+    _lead_at(session, "清歌影视", "pv1")
+    state: dict = {}
+    part = dps.apply_probe_results(session, 1, state, {"key": "清歌影视", "name": "清歌影视",
+                                                      "aweme_ids": ["pv1"]},
+                                  {"pv1": {"uid": _UID_B, "name": "清歌影视", "ok": True}})
+    session.commit()
+    assert part["added"] == []
+    assert session.scalar(select(CrossPlatformAccount).where(
+        CrossPlatformAccount.uid == _UID_B)).status == "paused"
+    #: 证据照样回填(池里有没有它,不影响"这条线索的真作者是谁")
+    assert session.scalar(select(DouyinLead).where(
+        DouyinLead.aweme_id == "pv1")).author_uid == _UID_B
+    #: ★ 已在池也要写**成功档案**:该号在池里的 `name` 与线索作者名可能不一致
+    #: (改名/加 emoji),不写就会每轮重开同一支视频。
+    assert state.get("清歌影视", {}).get("u"), state
+
+
+def test_probe_switch_off_is_noop(session) -> None:
+    """`douyin_peer_probe_enabled=False` ⇒ 一条候选都不挑、一页都不开。"""
+    _lead_at(session, "清歌影视", "off1")
+
+    class _Off(_S):
+        douyin_peer_probe_enabled = False
+
+    assert dps.grow_pool_from_probe(session, 1, _Off()) == {
+        "added": [], "absorbed": [], "skipped": [], "candidates": 0,
+        "failed": 0, "note": ""}
+    assert session.scalars(select(CrossPlatformAccount)).all() == []
+
+
+def test_probe_page_failure_is_reported_not_silent(session, monkeypatch) -> None:
+    """视频页整体失败必须**显形**(`failed>0`),不许被记成"候选0/没有新号"。
+
+    ⚠️ 这是本仓母题:链说自己成功,其实是我们自己把数据丢光了。
+    """
+    _lead_at(session, "清歌影视", "pf1")
+
+    def _boom(*a, **k):
+        raise RuntimeError("浏览器起不来")
+
+    monkeypatch.setattr(dps, "fetch_author_uids", _boom)
+
+    class _P(_S):
+        douyin_peer_probe_max_per_round = 3
+
+    res = dps.grow_pool_from_probe(session, 1, _P())
+    assert res["failed"] == 1 and res["added"] == []
+    assert session.scalars(select(CrossPlatformAccount)).all() == []
+
+
+def test_probe_state_persists_across_runs(session) -> None:
+    """台账落在 `system_config`:**下一轮**能读到失败冷却(进程重启也还在)。"""
+    _lead_at(session, "清歌影视", "st1")
+
+    class _P(_S):
+        douyin_peer_probe_max_per_round = 3
+
+    fetch_calls: list = []
+
+    def _fake(videos, settings, **k):
+        fetch_calls.append(list(videos))
+        return {str(v["aweme_id"]): {"uid": "", "name": "", "ok": False} for v in videos}
+
+    orig = dps.fetch_author_uids
+    try:
+        dps.fetch_author_uids = _fake
+        first = dps.grow_pool_from_probe(session, 1, _P())
+        session.commit()
+        assert first["failed"] == 0 and first["added"] == []
+        #: 第二轮:名字进了失败冷却 ⇒ 候选为 0,不再开页
+        second = dps.grow_pool_from_probe(session, 1, _P())
+        assert second["candidates"] == 0, second
+        assert fetch_calls, "第一轮必须真开过页"
+    finally:
+        dps.fetch_author_uids = orig
+
+
+def test_tick_probes_pool_before_scanning(session, monkeypatch) -> None:
+    """探测扩池发生在**扫描之前**(新号当轮就进 `target_accounts`),且失败不挡扫描。"""
+    calls: list = []
+    monkeypatch.setattr(dps, "grow_pool_from_leads",
+                        lambda s, u, st: calls.append("grow") or
+                        {"added": [], "retired": [], "skipped": 0})
+    monkeypatch.setattr(dps, "grow_pool_from_probe",
+                        lambda s, u, st: calls.append("probe") or
+                        {"added": [], "absorbed": [], "skipped": [], "candidates": 0,
+                         "failed": 0, "note": ""})
+    monkeypatch.setattr(dps, "run_for_user", lambda s, u, st: calls.append("scan") or {
+        "accounts": 0, "works": 0, "new": 0, "pushed": False, "baselines": [],
+        "failed": [], "stale": 0, "stale_unknown": 0, "stale_anchor": 0,
+        "fresh_unknown": 0, "no_pan": 0, "pending": 0})
+    monkeypatch.setattr("app.db.get_session_local", lambda: lambda: session)
+    monkeypatch.setattr("app.services.tenant_base._record_run", lambda *a, **k: None)
+
+    class _T(_S):
+        douyin_peer_enabled = True
+
+    assert dps.douyin_peer_tick(_T()) == 0
+    assert calls == ["grow", "probe", "scan"], calls
+
+
+def test_tick_survives_probe_failure(session, monkeypatch) -> None:
+    """探测抛错**不许挡住扫描** —— 它与"取数通不通"是两件事。"""
+    calls: list = []
+
+    def _boom(*a, **k):
+        raise RuntimeError("页面全空")
+
+    monkeypatch.setattr(dps, "grow_pool_from_leads",
+                        lambda s, u, st: {"added": [], "retired": [], "skipped": 0})
+    monkeypatch.setattr(dps, "grow_pool_from_probe", _boom)
+    monkeypatch.setattr(dps, "run_for_user", lambda s, u, st: calls.append("scan") or {
+        "accounts": 0, "works": 0, "new": 0, "pushed": False, "baselines": [],
+        "failed": [], "stale": 0, "stale_unknown": 0, "stale_anchor": 0,
+        "fresh_unknown": 0, "no_pan": 0, "pending": 0})
+    monkeypatch.setattr("app.db.get_session_local", lambda: lambda: session)
+    monkeypatch.setattr("app.services.tenant_base._record_run", lambda *a, **k: None)
+
+    class _T(_S):
+        douyin_peer_enabled = True
+
+    assert dps.douyin_peer_tick(_T()) == 0
+    assert calls == ["scan"], calls
+
+
+def test_run_for_user_backfills_lead_uid_from_video_page(session, monkeypatch) -> None:
+    """富化开视频页读描述时,**顺手**把作者 sec_uid 回填进线索表(白拿的身份)。
+
+    这条是 2026-12-02 的第二个喂料点:`fetch_work_pan` 为了读描述本来就开了那一页。
+    """
+    uid = "MS4wLjABAAAAowned000001"
+    _acct(session, uid=uid, name="未来C")
+    #: 线索行就是**第二轮会被富化**的那支视频 —— 回填按 aweme_id 精确配对。
+    _lead_at(session, "未来C", "7000000000000000002")
+
+    def _base(cid: str):
+        return {"aweme_id": cid, "url": f"https://d/{cid}", "title": "作品",
+                "niche": "小游戏", "likes": 0, "mark": "", "pan_url": "",
+                "account_uid": uid, "account_name": "未来C", "author": "未来C"}
+
+    monkeypatch.setattr(dps, "fetch_accounts",
+                        lambda accts, s, **k: {uid: [_base("7000000000000000001")]})
+    first = dps.run_for_user(session, 1, _S())       #: 建基线(不富化)
+    assert first["baselines"]
+    #: 第二轮发一条新作品(没凭据 ⇒ 会进富化名单)
+    monkeypatch.setattr(dps, "fetch_accounts", lambda accts, s, **k: {uid: [
+        _base("7000000000000000001"), _base("7000000000000000002")]})
+
+    class _E(_S):
+        douyin_peer_max_enrich = 8
+        douyin_peer_require_pan = False
+
+    monkeypatch.setattr(dps, "fetch_work_pan", lambda ws, *a, **k: {
+        "7000000000000000002": {"mark": "/~tok~:/", "pan_url": "", "read": True,
+                                "author_uid": uid, "author_name": "未来C"}})
+    res = dps.run_for_user(session, 1, _E())
+    session.commit()
+    assert res["uid_backfilled"] == 1, res
+    row = session.scalar(select(DouyinLead).where(
+        DouyinLead.aweme_id == "7000000000000000002"))
+    assert row is not None and row.author_uid == uid
+    assert res["enriched"] == 1
