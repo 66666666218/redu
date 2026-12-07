@@ -8,13 +8,14 @@ f2 是 9MB 的全能下载器(拖 httpx/rich/curl_cffi/protobuf 一大串),我�
 两份签名;而签名一旦被改版打断,**源码在我们手里才修得动**(对照小红书那条
 只能等上游更新 `xhshow` 的教训)。
 
-## 对外只有四样
+## 对外这几样
 | 名字 | 干什么 | 依赖 |
 |---|---|---|
 | `ABogus` | 算 `a_bogus`(**当前抖音主用的那个**) | `gmssl`(纯 Python SM3) |
 | `MssdkXBogus` | 算 `X-Bogus`(**当前 webmssdk 1.0.0.0.53 那一代**,16 字符) | **零依赖** |
 | `XBogus` | 算 `X-Bogus`(f2 移植的**老一代**,28 字符 `DFSz…`) | **零依赖** |
 | `BrowserFingerprintGenerator` | 造一个像真浏览器的 `fp`(指纹) | 零依赖 |
+| `build_q` / `build_q_url` | 造 `getInfo?q=` 载荷(**`tt_scid` 的来源**;不是签名前置) | 零依赖 |
 
 `MssdkXBogus` 与 `XBogus` **不是同一族**:前者是 `frontierSign` 当前实际产的
 16 字符形态(自定义字母表 + RC4 + envcode/ubcode 位图),后者是 f2 移植的旧算法
@@ -34,6 +35,15 @@ sign, _ = ABogus(fp=fp, user_agent=UA).generate_abogus(query_string)
 上游哪天改形状会先在那里红。
 """
 from app.services.douyin_sign.abogus import ABogus, BrowserFingerprintGenerator
+from app.services.douyin_sign.mssdk_getinfo import (
+    assemble_base,
+    build_q,
+    build_q_url,
+    gen_salt,
+    key_from_salt,
+    xxtea_decrypt_ex,
+    xxtea_encrypt_ex,
+)
 from app.services.douyin_sign.mssdk_xbogus import MssdkXBogus, gen_x_bogus
 from app.services.douyin_sign.xbogus import XBogus
 
@@ -42,5 +52,12 @@ __all__ = [
     "BrowserFingerprintGenerator",
     "MssdkXBogus",
     "XBogus",
+    "assemble_base",
+    "build_q",
+    "build_q_url",
+    "gen_salt",
     "gen_x_bogus",
+    "key_from_salt",
+    "xxtea_decrypt_ex",
+    "xxtea_encrypt_ex",
 ]
