@@ -1,12 +1,18 @@
 # -*- coding: utf-8 -*-
-"""抖音 `X-Mssdk-Info` 请求头 —— **离线纯 Python 复刻**(2026-12-07 沙箱实证)。
+"""抖音 47 字符 `_signature` URL 参数体 —— **离线纯 Python 复刻**(2026-12-07 沙箱实证)。
+
+> ⚠️ **归属订正(2026-12-07 深夜)**:本模块产出的 **47 字符**不是请求头,
+> 而是 URL query 的 **`_signature`** 参数(`_0x1958a5(url, ["_signature", <47>])`)。
+> 请求头 `X-Mssdk-Info` 的真身是 **1136 字符 SECINFO**(XXTEA 加密的 JSON 环境戳),
+> 由另一个容器产出、另一条挂载链(`setRequestHeader`),见文档 §16.1。
+> 函数名 `gen_mssdk_info` 保留是为了不动调用方,语义请按本节理解。
 
 ## 这是什么
-浏览器端 `webmssdk` 在**每个** XHR/fetch 请求上打的头:
+`webmssdk` 的 XHR/fetch 包装在每个**白名单命中**的请求上拼进 URL 的这个值:
 
 ```
-X-Mssdk-Info: _02B4Z6wo00001 | <31 字符体> | <2 字符后缀>
-                 ↑ 14 字符常量          ↑ 7 块 ×5/6 字符   ↑ fnv 尾 2 位16进制
+_signature 值: _02B4Z6wo00001 | <31 字符体> | <2 字符后缀>
+                   ↑ 14 字符常量          ↑ 7 块 ×5/6 字符   ↑ fnv 尾 2 位16进制
 ```
 
 总共 **47 字符**。前缀来自防重放戳 `pushVersion`(`B4Z6wo`) 的固定拼装,
@@ -93,9 +99,11 @@ suffix = tail.slice(6,8)                     # ip1118–1124, 16 进制尾 2 位
 result = prefix + body + suffix              # 47 字符
 ```
 
-## 与其它头的关系
-- `X-Mssdk-Info` 与 `X-Bogus`(`mssdk_xbogus.py`)**互不依赖**:前者是环境戳,
-  后者是请求签名,各自的输入都自己凑。
+## 与其它签名的关系
+- 47 字符 `_signature`、28 字符 `X-Bogus`(`__hash`,见 §16.3)、1136 字符 SECINFO
+  头体是**同一条请求上的三个独立产物**:产出函数不同(`_0x20cbf3` / `_0x8edc3d` /
+  `_0x572e48`),输入各自凑,只是最终被同一个 send 包装按序装配(§16.2)。
+- `X-Mssdk-Info` 请求头**不是**本模块的产物(那是 1136 字符 SECINFO,见 §16.1/§16.6)。
 - 47 字符体里的 `ms`/`r`/`slot19` 一旦与真实浏览器环境不同,服务端**格式能过、
   信誉分不过**;所以线上要用真浏览器同源的 `href`/`UA`/`feVersion`。
 
@@ -231,7 +239,7 @@ def seeds(ms: int, host: str, body_str: str, user_agent: str,
 
 def body47(ms: int, host: str, body_str: str, user_agent: str, *,
            fe_version: int = 2, slot19: int = 2177, prefix: str = INFO_PREFIX) -> str:
-    """产 47 字符的 `X-Mssdk-Info` 体。
+    """产 47 字符的 `_signature` URL 参数体(原称 `X-Mssdk-Info`,归属已订正,见模块 docstring)。
 
     参数对应 VM 脚本的输入:`ms` 是秒级时间戳,`host` 是 `href.substring(...)`,
     `body_str` 是拼好的 body 模板,`user_agent`/`fe_version`/`slot19` 是环境项。

@@ -16,7 +16,7 @@ f2 是 9MB 的全能下载器(拖 httpx/rich/curl_cffi/protobuf 一大串),我�
 | `XBogus` | 算 `X-Bogus`(f2 移植的**老一代**,28 字符 `DFSz…`) | **零依赖** |
 | `BrowserFingerprintGenerator` | 造一个像真浏览器的 `fp`(指纹) | 零依赖 |
 | `build_q` / `build_q_url` | 造 `getInfo?q=` 载荷(**`tt_scid` 的来源**;不是签名前置) | 零依赖 |
-| `gen_mssdk_info` | 算 `X-Mssdk-Info` 请求头(**47 字符**,真 VM 30/30 对拍) | 零依赖 |
+| `gen_mssdk_info` | 算 URL **`_signature`** 参数(**47 字符**,真 VM 30/30 对拍;名字里的 `mssdk_info` 是历史误称,`X-Mssdk-Info` 头实为 1136 字符 SECINFO,见文档 §16.1) | 零依赖 |
 
 `MssdkXBogus` 与 `XBogus` **不是同一族**:前者是 `frontierSign` 当前实际产的
 16 字符形态(自定义字母表 + RC4 + envcode/ubcode 位图),后者是 f2 移植的旧算法
