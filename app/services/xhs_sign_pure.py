@@ -410,6 +410,162 @@ _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36")
 
 
+# ------------------------------------------------------------------ 追踪头 / 分片键
+#
+# 2026-12-08 补齐:这三样过去都寄生在 `xhshow` 的 `signer` 上(`headers_xyw` 里与反爬头
+# 挤在同一个 try 块)⇒ **signer 起不来时两个追踪头也一起消失**,而它们其实只是随机数。
+# 算法已从站点 bundle 逐字读出(`vendor-dynamic` module 50142 / `index` 的分片键段),
+# 这里零依赖复刻;`xy-direction` 还需要 `x-rap-param` 那档的签名器,故只有它留在 try 里。
+
+#: 追踪头字母表(`vendor-dynamic`:`var ec="abcdef0123456789"`) —— **不是标准 hex 顺序**
+TRACE_HEX_CHARS = "abcdef0123456789"
+
+#: `x-xray-traceid` 首段的位宽:`traceId = (Date.now()<<23 | Int.seq())`,
+#: `Int.MAX_SEQ = 8388607`(2^23-1),`Int.seq()` 越过上限归零。
+XRAY_TS_SHIFT = 23
+XRAY_SEQ_MAX = 0x7FFFFF
+
+#: `xy-direction` 的 murmur seed(站点 `murmurHash3_32(e,151488)`)
+SHARDING_SEED = 151488
+
+_M32 = 0xFFFFFFFF
+
+
+def _rand_hex(n: int) -> str:
+    """`generateTraceId`:逐位 `random.choice("abcdef0123456789")`,共 n 位。
+
+    用 `secrets` 而不是 `random`:这些头对服务端只是相关性 ID,但没理由与进程里
+    其它 `random` 消费共享种子(签名里另有随机量)。
+    """
+    import secrets
+
+    return "".join(secrets.choice(TRACE_HEX_CHARS) for _ in range(n))
+
+
+def b3_trace_id() -> str:
+    """`x-b3-traceid` = **16 位** `abcdef0123456789`(站点 `generateTraceId()` 原样)。
+
+    ⚠️ 字母表是 16 个字符的**重排**(`"abcdef0123456789"`),不是 `0123456789abcdef` ——
+    服务端只按十六进制读,但既然站点用这张表,就照抄,省得哪天上比对。
+    """
+    return _rand_hex(16)
+
+
+def xray_trace_id(timestamp_ms: int | None = None, seq: int | None = None) -> str:
+    """`x-xray-traceid` = `((ts<<23)|seq)` 补 16 位 hex + **16 位随机**(站点 `traceId()`)。
+
+    站点源码(`vendor-dynamic` module 50142,逐字):
+    ```js
+    traceId = (Date.now()<<23 | Int.seq()).toString(16).padStart(16,"0")
+            + new Long(Int.random(32), Int.random(32), true).toString(16).padStart(16,"0")
+    ```
+    `Int.seq()` 初值 `random(23)`,每次 +1,越过 `MAX_SEQ` 归零。
+
+    ★ **站点确实发这个头**:HTTP 层的 `BASE_CONFIG.defaults.useXRayHeader` 是 `!0`(true)
+    ⇒ 相对路径无条件注入、绝对 URL 走 `traceHosts` 白名单 —— 旧文档 §7.1 写的
+    「默认关闭」**是错的**,2026-12-08 已在文档 §18.2 显式订正。
+    """
+    import secrets
+    import time
+
+    ts = int(timestamp_ms if timestamp_ms is not None else time.time() * 1000)
+    if seq is None:
+        seq = secrets.randbelow(XRAY_SEQ_MAX + 1)
+    part1 = format((ts << XRAY_TS_SHIFT) | (int(seq) & XRAY_SEQ_MAX), "016x")
+    return part1 + _rand_hex(16)
+
+
+def _imul(a: int, b: int) -> int:
+    """`Math.imul`:32 位**有符号**乘法(先截 64 位结果再按 32 位符号扩展)。"""
+    v = ((a & _M32) * (b & _M32)) & _M32
+    return v - 0x100000000 if v & 0x80000000 else v
+
+
+def _murmur_rotl32(x: int, r: int) -> int:
+    """JS 的 `x<<r | x>>>32-r`,按无符号 32 位。
+
+    与 x3 段的 `_rotl32` 同义;不复用是因为那个定义在文件后半,语义上分属两个算法族
+    (murmur 的移位量固定 13/15,改哪个都不该连带另一个)。
+    """
+    x &= _M32
+    return ((x << r) | (x >> (32 - r))) & _M32
+
+
+def murmur3_32(text: str, seed: int = SHARDING_SEED) -> int:
+    """站点 `murmurHash3_32`(bundle `index.5890f478.js`):UTF-8 字节 + 小端 4 字节分块。
+
+    常量与收尾 avalanche 都是标准的 `0xCC9E2D51 / 0x1B873593 / 0xE6546B64 /
+    0x85EBCA6B / 0xC2B2AE35`;与常见参考实现的唯一实质差别在**输入口径**:先
+    `stringToUTF8Bytes` 成 UTF-8 字节(中文 userId 因此会拆成多字节),尾段按
+    `rem` 分支吃 1~3 字节。
+
+    站点原函数另做了字节缓存与逐串结果缓存(`r` 那张 `Map`),那只是性能,
+    不影响纯函数取值。金标 6 条见 `sharding_key`。
+    """
+    data = str(text).encode("utf-8")
+    n = len(data)
+    h = seed & _M32
+    for o in range(n // 4):
+        i = 4 * o
+        u = data[i] | (data[i + 1] << 8) | (data[i + 2] << 16) | (data[i + 3] << 24)
+        u = _imul(u, 0xCC9E2D51)
+        u = _murmur_rotl32(u, 15)
+        u = _imul(u, 0x1B873593)
+        #: ⚠️ 必须在这就截回无符号:`_imul` 出的是**有符号**值,负数直接进 Python 的
+        #: `>>` 会变成算术右移(收尾 avalanche 的 `h>>16` 就不再是逻辑右移),
+        #: 2026-12-08 `'abc'` 当场红 —— 六条金标里只有它尾段 `rem=3` 走了 `c` 的负数路径。
+        h = (h ^ u) & _M32
+        h = _murmur_rotl32(h, 13)
+        h = (_imul(h, 5) + 0xE6546B64) & _M32
+    tail = 4 * (n // 4)
+    rem = n - tail
+    c = 0
+    if rem >= 3:
+        c ^= data[tail + 2] << 16
+    if rem >= 2:
+        c ^= data[tail + 1] << 8
+    if rem >= 1:
+        c ^= data[tail]
+        c = _imul(c, 0xCC9E2D51)
+        c = _murmur_rotl32(c, 15)
+        c = _imul(c, 0x1B873593) & _M32
+        h = (h ^ c) & _M32
+    h ^= n
+    h ^= h >> 16
+    h = _imul(h, 0x85EBCA6B) & _M32
+    h ^= h >> 13
+    h = _imul(h, 0xC2B2AE35) & _M32
+    h ^= h >> 16
+    return h & _M32
+
+
+def sharding_key(user_id: str | None) -> int | None:
+    """`xy-direction` = `murmurHash3_32(userId,151488) % 100 + 1`;无 userId ⇒ `None`(站点不发)。
+
+    ## 站点口径(`index.5890f478.js` `generateShardingKey`)
+    ```js
+    generateShardingKey(e){ if(e){ if(r.has(e)) return r.get(e);
+        var t=murmurHash3_32(e,151488)%100+1; r.set(e,t); saveShardingKeyToStorage(t); return t }
+      return getShardingKeyFromStorage() }
+    // getShardingKeyFromStorage 读 localStorage["xhs_sharding_key"],1..100 才返回,否则 null
+    ```
+    这个头是**分片键**(带 `userInfo?.userId` 的 5 处显式注入 + worldcup 路径的拦截器),
+    不是反爬签名 ⇒ 无 userId 且 storage 为空时**根本没有值可发**。
+
+    ⚠️ **xhshow 与站点口径不同**:`get_sharding_key(None)` 回 `random.randint(10,100)`,
+    且它会被 `_ANTISPAM_KEYS` 透传出去 ⇒ 每个请求都自报一个随机分片值(findings 见 §18.3)。
+    本函数对空 userId 回 `None`。`headers_xyw` 的接线(2026-12-08):**有 userId 就用这里的
+    真值覆盖**;没有则维持旧口径(signer 的随机值),不在这轮改动里收紧 —— 那个 8 头组合
+    是 2026-10-15 实测过 200 的,行为变更要单独实测后再动。
+
+    金标(node 直接跑站点原函数,6/6):`5e14d5b4000000000102a3b4`→51、`abc`→21、
+    `1234567890abcdef`→40、`小红`→50、`A`×33→22;纯 murmur 值对 `""` 是 1849903098。
+    """
+    if not user_id:
+        return None
+    return murmur3_32(str(user_id)) % 100 + 1
+
+
 #: xhshow 那一路产出的**反爬头**(与 `x-s` 相互独立 ⇒ 可以与我们的 `x-s` 混用)
 _ANTISPAM_KEYS = ("x-rap-param", "xy-direction", "x-mns")
 
@@ -448,7 +604,7 @@ def headers_xyw(url: str, cookies: dict[str, str], *, payload: dict | None = Non
                 env_flags: str = "", with_xs_common: bool = True,
                 ua: str = "", x_rap: bool = True,
                 xs_common: str = "", xs_material: dict | None = None,
-                signer=None) -> dict[str, str]:
+                signer=None, user_id: str = "") -> dict[str, str]:
     """★ **造一份可直接发的请求头** —— `x-s` 用**纯 Python 的 XYW_**(实测逐字节一致)。
 
     为什么它比 oracle 更适合已登录请求:
@@ -489,6 +645,9 @@ def headers_xyw(url: str, cookies: dict[str, str], *, payload: dict | None = Non
     为什么:会话是**某个浏览器**签发的 —— 用 Edge 154 登的号却自称 Chrome 138,
     服务端直接判"登录设备 ≠ 调用设备"(实测 `300011 当前账号存在异常`)。
     ⇒ 指纹必须跟着凭据走。这里**不影响签名**:`x-s` 只吃 `url + body + a1 + 时间戳`。
+
+    ★ `user_id`(2026-12-08):给了就把 `xy-direction` 换成**站点同款分片键**
+    (`murmur3_32(userId,151488)%100+1`,见 `sharding_key`);不给维持 signer 的随机口径。
     """
     a1 = str(cookies.get("a1") or "")
     _use_ua = str(ua or "").strip() or _UA
@@ -531,15 +690,26 @@ def headers_xyw(url: str, cookies: dict[str, str], *, payload: dict | None = Non
     #: ★★ **反爬头永远发,不受 `with_xs_common` 管辖** —— 少了 `x-rap-param` 就是
     #: `461 + 300011`(本仓 2026-10-10 的矩阵;2026-10-12 换成纯 Python 签名器时**丢过它**)。
     #: ⚠️ 只有"没有签名器"才发不出去:那是环境问题,别静默吞成"发了"(见 `_antispam_headers`)。
+
+    #: ★ 两个**追踪头**先无条件生成本地值(2026-12-08 修):它们过去与反爬头挤在同一个
+    #: try 块里,`_signer()` 一抛就**连它们一起消失**了 —— 而这两个根本不依赖签名器,
+    #: 只吃随机数(算法见 `b3_trace_id` / `xray_trace_id`)。
+    out["x-b3-traceid"] = b3_trace_id()
+    out["x-xray-traceid"] = xray_trace_id()
     try:
         if signer is None:
             from app.services.xhs_protocol_source import _signer
 
             signer = _signer()
-        out["x-b3-traceid"] = signer.get_b3_trace_id()
-        out["x-xray-traceid"] = signer.get_xray_trace_id()
         out.update(_antispam_headers(signer, url, cookies, payload, x_rap))
-    except Exception:  # noqa: BLE001 - 反爬头/追踪头拿不到不该阻塞整次请求
+        #: ★ `xy-direction` 的真身是**分片键**:站点按 `userId` 算 murmur 并落 storage。
+        #: 过去这里只有 signer 的随机值;调用方给了 `user_id` 就换成站点同款算式
+        #: (`murmur3_32 % 100 + 1`)。没给则维持 signer 口径(见 `sharding_key` docstring)。
+        if user_id:
+            key = sharding_key(user_id)
+            if key is not None:
+                out["xy-direction"] = str(key)
+    except Exception:  # noqa: BLE001 - 反爬头拿不到不该阻塞整次请求
         pass
     return out
 
@@ -576,7 +746,7 @@ ENV_FLAGS_DEFAULT = "0|0|0|1|0|0|1|0|0|0|1|1|0|0|0|1|0|0|0"
 # | 字段 | 真实源码 | xhshow 合成 | 判 |
 # |---|---|---|---|
 # | `x1` | `w.i8` = **`4.4.3`**(`var eF="4.4.3"` 实测) | `4.3.5` | ❌ **值错** |
-# | `x4` | 字面量 **`6.57.2`**(而线上真发的**来自 `window.xsecappvers`**,实测 `6.62.3`) | `4.86.0` | ❌ **两头都错** |
+# | `x4` | 字面量 **`6.57.2`**(而线上真发的**来自 `window.xsecappvers`**,2026-12-08 复核两枚真样本均为 `6.62.4`) | `4.86.0` | ❌ **两头都错** |
 # | `x8` | `localStorage["b1"]` —— 真实指纹串(**实测 1608 字符**,长度会变) | **ARC4 合成**的 760 字符假串 | ❌❌ **性质错** |
 # | `x9` | `tb("" + "" + b1)`(且我们的 `tb` 本身也有 bug,已修) | 拿假 b1 算 | ❌ |
 # | `x10` | `sessionStorage["sc"]` 的**递增计数** | 恒 `0` | ❌ |
@@ -638,7 +808,11 @@ PLATFORM_OTHER = 5
 
 #: 源码里 `xsCommon` 写死的两个值(注意它和线上真发的不一定一样,见上表 `x1`/`x4`)
 XSCOMMON_X1_VERSION = "4.4.3"        #: = `w.i8`(`var eF="4.4.3"`)
-XSCOMMON_X4_LITERAL = "6.57.2"       #: 源码字面量
+#: ⚠️ 源码 `xsCommon` 里写死的字面量是 `6.57.2`,但**线上两枚真样本解出来是 `6.62.4`**
+#: (`data/_xhs_headers/full.json` 与 `headers.json` 的 scripting 请求同一枚)——
+#: ⇒ 这个值在构建期被替换,真值实际来自 `window.xsecappvers`。本常量只作兜底,
+#: 调用方有 `app_version` 时应优先传(这才是 2026-12-01 记的「线上真值」)。
+XSCOMMON_X4_LITERAL = "6.57.2"
 XSCOMMON_TEMPLATE_KEYS = ("s0", "s1", "x0", "x1", "x2", "x3", "x4",
                           "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12")
 

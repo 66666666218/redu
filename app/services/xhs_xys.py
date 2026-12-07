@@ -46,6 +46,18 @@ from app.utils import get_logger
 
 logger = get_logger(__name__)
 
+
+def _trace_headers() -> dict[str, str]:
+    """`x-b3-traceid` / `x-xray-traceid` —— **本地纯 Python 生成**(2026-12-08)。
+
+    过去这里调 `signer.get_b3_trace_id()/get_xray_trace_id()`:签名器起不来时
+    (或调用方只传了个没有这两个方法的替身)整组头就一起消失。这两个头只吃随机数,
+    算法已从站点 bundle 读出,统一走 `xhs_sign_pure`(单一口径,免得两处各写一份)。
+    """
+    from app.services.xhs_sign_pure import b3_trace_id, xray_trace_id
+
+    return {"x-b3-traceid": b3_trace_id(), "x-xray-traceid": xray_trace_id()}
+
 #: `localStorage` 里存 ssk 的键(源码:`W="webSsk"`)
 LS_KEY = "webSsk"
 #: 站点源码里的常量:`ea=32`(ssk 最小长度 / 取尾巴的偏移)、`et=32`(X25519 长度)
@@ -177,10 +189,9 @@ def headers(signer: Any, method: str, uri: str, cookies: dict[str, str], *,
                         params=params, payload=payload, ssk=ssk),
         "x-t": str(int(time.time() * 1000)),
         "x-s-common": xs_common or signer.sign_xs_common(cookies),
-        "x-b3-traceid": signer.get_b3_trace_id(),
-        "x-xray-traceid": signer.get_xray_trace_id(),
         "x-mns": "unload",
     }
+    out.update(_trace_headers())
     if extra:
         out.update(extra)
     return out
