@@ -16,7 +16,7 @@ f2 是 9MB 的全能下载器(拖 httpx/rich/curl_cffi/protobuf 一大串),我�
 | `XBogus` | 算 `X-Bogus`(f2 移植的**老一代**,28 字符 `DFSz…`) | **零依赖** |
 | `BrowserFingerprintGenerator` | 造一个像真浏览器的 `fp`(指纹) | 零依赖 |
 | `build_q` / `build_q_url` | 造 `getInfo?q=` 载荷(**`tt_scid` 的来源**;不是签名前置) | 零依赖 |
-| `gen_mssdk_info` | 算 URL **`_signature`** 参数(**47 字符**,真 VM 30/30 对拍;名字里的 `mssdk_info` 是历史误称,`X-Mssdk-Info` 头实为 1136 字符 SECINFO,见文档 §16.1) | 零依赖 |
+| `gen_mssdk_info` / `build_body_str` | 算 URL **`_signature`** 参数(**47 字符**,真 VM 6/6 的 `forreal` 档与 30/30 历史档全对拍;`build_body_str` 按容器 213 拼 `body_hash`+query+pathname 段;带 `tt_scid` 时 47→63,见文档 §16.10) | 零依赖 |
 | `secinfo_encode` / `secinfo_decode` | 算 **1136 字符 `X-Mssdk-Info` 头体**(`随机4 + b64(XXTEA(SECINFO JSON))`,见文档 §16.9) | 复用 `xxtea_encrypt_ex` |
 | `gen_hash28` | 算 **28 字符 `X-Bogus`**(VM `__hash`,真吃 query/body;与 f2 `XBogus` 同构但四槽换料,见文档 §16.9) | 零依赖 |
 
@@ -48,7 +48,11 @@ from app.services.douyin_sign.mssdk_getinfo import (
     xxtea_encrypt_ex,
 )
 from app.services.douyin_sign.mssdk_hash import gen_hash28
-from app.services.douyin_sign.mssdk_info import gen_mssdk_info
+from app.services.douyin_sign.mssdk_info import (
+    build_body_str,
+    gen_mssdk_info,
+    ttscid_segment,
+)
 from app.services.douyin_sign.mssdk_secinfo import secinfo_decode, secinfo_encode
 from app.services.douyin_sign.mssdk_xbogus import MssdkXBogus, gen_x_bogus
 from app.services.douyin_sign.xbogus import XBogus
@@ -59,10 +63,12 @@ __all__ = [
     "MssdkXBogus",
     "XBogus",
     "assemble_base",
+    "build_body_str",
     "build_q",
     "build_q_url",
     "gen_hash28",
     "gen_mssdk_info",
+    "ttscid_segment",
     "gen_salt",
     "gen_x_bogus",
     "key_from_salt",
