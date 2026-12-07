@@ -16,15 +16,24 @@
 | `ed.tb`(`x-s-common.x9`) | CRC32 **末位异或 `0xedb88320`**(不是 `0xffffffff`) | 用标准 crc32 | ✅ 已按原样实现 |
 | `x6`/`x7` | **按 appId 的字典**(`{"xhs-pc-web": …}`) | 已是对 | ✅ 一致 |
 | `x4` | `a ? typeof a : ""`(body 的类型) | 已对 | ✅ 一致 |
-| `mnsv2`(`x3`) | 重度混淆,**须浏览器执行** | 库复刻(非逐字节) | ⚠️ 见下 |
+| `mnsv2`(`x3`) | 重度混淆,但因 VM 字节码可被沙箱执行 → **已完整复刻**(见下) | 库复刻(非逐字节) | ✅ **已修** |
 
-## ⚠️ `x3` 是唯一无法纯 Python 复刻的一项
-`x3 = window.mnsv2(content, md5(content), md5(url))`,而 `mnsv2` 是控制流平坦化 +
-十六进制改名(`_0x30ce91` 那类)的重度混淆,**逆向成本极高**。
-⇒ 所以本模块把 `x3` 做成**可注入**(`x3_provider`):
-  · 生产环境用 `xhs_sign_oracle`(让页面算,**永远正确**);
-  · 离线/调试用 `xhshow` 复刻的那份(服务端实测接受,非逐字节)。
-除此之外的一切(x0/x1/x2/x4/x5/x6/x7 与最终编码)**都是纯 Python、可离线复现的**。
+## ★★ `x3`(mnsv2)已于 2026-12-04 完整解出(不再是黑盒)
+`x3 = window.mnsv2(content, md5(content), md5(url))` —— 早期以为「须浏览器执行」,
+实则把 `(content, md5_content, md5_url)` 喂进 288kb 的 VM 沙箱即可产出,且其载荷
+结构已被逐字节对账:`144 字节明文布局` + `X3A 自定义 base64 字母表`。
+两个构建版本并存,加密层不同(布局相同):
+
+| 版本 | 前缀 | 载荷 144 字节 | 加密层 |
+|---|---|---|---|
+| **0301**(当前线上) | `mns0301_` | ver=`[121,104,96,41]` seed(4)+ts(8)+plts(8)+seq(4)+wpl(4)+uriLen(4)+md5xor8(8)+a1len(1)+a1(52)+applen(1)+app(10)+part11(16)+A3pre(4)+A3hash(16) | 明文逐字节 XOR `HEX_KEY`(144 字节常量) |
+| 0201(旧 bundle) | `mns0201_` | 同上(布局一致) | 明文经自定义 XXTEA(delta=`0x3C6EF373`,key=`[942945893,845243187,1701130593,862270820]`) |
+
+两版共用:ts=毫秒时间戳,plts=页面加载时间戳,seq=会话递增序号,wpl=window 属性数,
+uriLen=纯路径长度,md5xor8=md5(纯路径)前 8 字节 XOR (seed&0xff),A3pre=[2,97,51,16],
+A3hash=`_custom_hash_v2(ts_bytes+md5_path_bytes)`。seed 取 32 位随机数。
+⇒ 生产环境首选 `gen_x3_0301()`(纯 Python,逐字节对账通过);`x3_provider` 仍保留可注入。
+除 x3 外的一切(x0/x1/x2/x4/x5/x6/x7 与最终编码)**本来就是纯 Python、可离线复现的**。
 
 ## 用法
 ```python
@@ -742,3 +751,372 @@ def decrypt_ssk(our_private: bytes, encrypted_b64: str) -> bytes:
         shared = priv.exchange(X25519PublicKey.from_public_bytes(server_pub))
     nonce, ct = blob[:AES_GCM_NONCE_LEN], blob[AES_GCM_NONCE_LEN:]
     return AESGCM(shared).decrypt(nonce, ct, None)
+
+
+# ------------------------------------------------------------------ x3 (mnsv2)
+#
+# 2026-12-04 完整解出(逐字节与线上 X-s.x3 对账通过)。
+# 144 字节明文布局(小端):
+#   [0:4]   版本字节 [121,104,96,41]
+#   [4:8]   seed    = 32 位随机数(每请求不同)
+#   [8:16]  ts      = 毫秒时间戳
+#   [16:24] plts    = 页面加载时间戳(会话内固定)
+#   [24:28] seq     = 会话内递增序号
+#   [28:32] wpl     = window 属性数(浏览器侧对账值)
+#   [32:36] uriLen  = 纯路径长度(len(urlpath))
+#   [36:44] md5xor8 = md5(纯路径) 前 8 字节,逐字节 XOR (seed & 0xff)
+#   [44]    a1len   = a1 长度(=52)
+#   [45:97] a1      = cookie 里的 a1(52 字节)
+#   [97]    applen  = app 长度(=10)
+#   [98:108] app    = "xhs-pc-web"
+#   [108:124] part11 = 16 字节环境表,逐字节 XOR (seed & 0xff)
+#   [124:128] A3pre  = [2,97,51,16]
+#   [128:144] A3hash = _custom_hash_v2(ts_bytes + md5_path_bytes),逐字节 XOR (seed&0xff)
+#
+# 编码层两版本不同:
+#   0301(线上):plain ^ HEX_KEY → X3A-base64 → "mns0301_" + payload
+#   0201(旧)  :plain → XXTEA(delta=0x3C6EF373,key 见常量)→ X3A-base64 → "mns0201_"+payload
+#
+# ★ 2026-12-05 验收:用线上抓样解出的 seed/ts/plts/seq/wpl/env 回填后,
+#   `gen_x3_0301` 的产出与线上 `X-s.x3` **整串 200 字符相等**(144 字节 0 diff)。
+
+#: 当前线上构建前缀
+X3_PREFIX_0301 = "mns0301_"
+X3_PREFIX_0201 = "mns0201_"
+X3_PAYLOAD_LENGTH = 144
+X3_VERSION_BYTES = [121, 104, 96, 41]
+X3_A1_LENGTH = 52
+X3_APP_ID_LENGTH = 10
+X3_MD5_XOR_LENGTH = 8
+X3_A3_PREFIX = [2, 97, 51, 16]
+#: ★ 144 字节 XOR 密钥(线上 0301 层;常量本身是站点公开的,不是凭据)
+X3_HEX_KEY = bytes.fromhex(
+    "71a302257793271ddd273bcee3e4b98d9d7935e1da33f5765e2ea8afb6dc77a51a499d23b67c2066"
+    "0025860cbf13d4540d92497f58686c574e508f46e1956344f39139bf4faf22a3eef120b79258145b"
+    "2feb5193b6478669961298e79bedca646e1a693a926154a5a7a1bd1cf0dedb742f917a747a1e388b"
+    "234f2277516db7116035439730fa61e9822a0eca7bff72d8"
+)
+#: X3A 自定义 base64 字母表(池 idx139 由 "…" + "FTKdeNOwxWXYZap89+/A4UVLhijkl63G" 拼接)
+X3A_ALPHABET = "MfgqrsbcyzPQRStuvC7mn501HIJBo2DEFTKdeNOwxWXYZap89+/A4UVLhijkl63G"
+#: 0201 层 XXTEA 变体密钥与 delta(从沙箱实测到的固定常量)
+X3_XXTEA_KEY_0201 = [942945893, 845243187, 1701130593, 862270820]
+X3_XXTEA_DELTA_0201 = 0x3C6EF373
+#: A3 哈希初值(与 xhshow config 同源)
+X3_HASH_IV = (1831565813, 461845907, 2246822507, 3266489909)
+#: ★ part11 的**真实构造规则**(2026-12-05 两枚不同 seed 的样本交叉判定):
+#:
+#:     part11[0] = 1                         (常量,与 seed 无关)
+#:     part11[1] = (seed & 0xff) ^ 115       (唯一携带 seed 的字节)
+#:     part11[2:] = ENV_TABLE_REST             (后 14 字节,与 seed 无关)
+#:
+#: 证据:线上 0301 抓样(seed&0xff=239) ⇒ 还原值
+#: `[1,156,249,65,…]`;0201 沙箱明文(seed&0xff=26) ⇒ `[1,105,248,172,103,103,201,…]`。
+#: 两者第 0 字节恒为 1,第 1 字节 = seed^115 各自吻合。**不是**「整块 16 字节 XOR seed」。
+#: `ENV_TABLE_REST` 是浏览器特性检测值(随环境浮动),默认取线上抓样归化后的 14 字节。
+#: ⚠️ 别和 xhshow 的 `ENV_CHECKS_DEFAULT`(`[0,1,18,1,…]`)混淆 —— 那个是「期望值」,
+#: 与 `ENV_TABLE` 异或后才得到这里的形态;两者在 **0201 的 `unk` 模板**下并不等价。
+X3_PART11_HEAD = 1                 #: part11[0] 常量
+X3_PART11_SEED_XOR = 115           #: part11[1] = seed_byte ^ 115
+#: 线上 0301 抓样还原: 首两字节之外的实际值(14 字节环境表)
+X3_ENV_TABLE_REST_DEFAULT = [249, 65, 103, 103, 200, 181, 227,
+                             99, 94, 7, 68, 250, 132, 21]
+#: 0201 尾部最后 6 字节(构建常量;四组不同输入实测恒定)
+X3_0201_TAIL = [0, 0, 138, 0, 0, 0]
+
+_MAX32 = 0xFFFFFFFF
+
+
+def _rotl32(x: int, n: int) -> int:
+    x &= _MAX32
+    return ((x << n) | (x >> (32 - n))) & _MAX32
+
+
+def x3_custom_hash_v2(input_bytes: list[int]) -> list[int]:
+    """A3 哈希:输入长度须 8 的倍数,输出 16 字节(4 个 32 位小端)。"""
+    s0, s1, s2, s3 = X3_HASH_IV
+    length = len(input_bytes)
+    s0 ^= length
+    s1 ^= (length << 8) & _MAX32
+    s2 ^= (length << 16) & _MAX32
+    s3 ^= (length << 24) & _MAX32
+    for i in range(length // 8):
+        v0 = int.from_bytes(bytes(input_bytes[i * 8:i * 8 + 4]), "little")
+        v1 = int.from_bytes(bytes(input_bytes[i * 8 + 4:i * 8 + 8]), "little")
+        s0 = _rotl32(((s0 + v0) & _MAX32) ^ s2, 7)
+        s1 = _rotl32(((v0 ^ s1) + s3) & _MAX32, 11)
+        s2 = _rotl32(((s2 + v1) & _MAX32) ^ s0, 13)
+        s3 = _rotl32(((s3 ^ v1) + s1) & _MAX32, 17)
+    t0 = (s0 ^ length) & _MAX32
+    t1 = s1 ^ t0
+    t2 = (s2 + t1) & _MAX32
+    t3 = s3 ^ t2
+    r0 = _rotl32(t0, 9)
+    r1 = _rotl32(t1, 13)
+    r2 = _rotl32(t2, 17)
+    r3 = _rotl32(t3, 19)
+    s0 = (r0 + r2) & _MAX32
+    s1 = r1 ^ r3
+    s2 = (r2 + s0) & _MAX32
+    s3 = r3 ^ s1
+    out: list[int] = []
+    for x in (s0, s1, s2, s3):
+        out.extend((x & 0xFF, (x >> 8) & 0xFF, (x >> 16) & 0xFF, (x >> 24) & 0xFF))
+    return out
+
+
+def build_x3_payload(*, a1: str, url_path: str, ts_ms: int, plts_ms: int,
+                     seq: int, wpl: int, seed: int | None = None,
+                     app_id: str = "xhs-pc-web",
+                     env_checks: list[int] | None = None,
+                     variant: str = "0301") -> list[int]:
+    """装配 144 字节明文(见上方布局说明),返回 int 列表。
+
+    两个构建版本的**尾部结构不同**(2026-12-05 由沙箱明文归因):
+
+    | 段 | 0301(线上) | 0201(旧 bundle) |
+    |---|---|---|
+    | app 字段 | `[10,"xhs-pc-web"]` | `[3,"unk"]` |
+    | 哈希段名 | `[2,"a3"]` | `[3,"nop"]` |
+    | 哈希值 | `custom_hash_v2(ts_bytes+md5_path)` | **完整 md5_path**(16 字节) |
+    | 尾 6 字节 | 无(正好 144) | `[0,0,138,0,0,0]`(构建常量) |
+
+    两版共用前 108 字节(ver/seed/ts/plts/seq/wpl/uriLen/md5xor8/a1len/a1),
+    以及 part11 = `[1, seed^115, 14 字节环境表]`。
+    """
+    if variant not in ("0301", "0201"):
+        raise ValueError("variant 只能是 '0301' 或 '0201'")
+    import random
+    if seed is None:
+        seed = random.getrandbits(32)
+    env_rest = list(env_checks if env_checks is not None else X3_ENV_TABLE_REST_DEFAULT)
+    if len(env_rest) != 14:
+        raise ValueError("env_checks 必须是 14 字节(part11 后 14 字节)")
+    md5_path = hashlib.md5(url_path.encode("utf-8")).digest()
+    seed_byte = seed & 0xFF
+    out: list[int] = []
+    out.extend(X3_VERSION_BYTES)                                   # 0..4
+    out.extend((seed & 0xFF, (seed >> 8) & 0xFF,
+                (seed >> 16) & 0xFF, (seed >> 24) & 0xFF))         # 4..8
+    out.extend((ts_ms & 0xFF, (ts_ms >> 8) & 0xFF, (ts_ms >> 16) & 0xFF,
+                (ts_ms >> 24) & 0xFF, (ts_ms >> 32) & 0xFF, (ts_ms >> 40) & 0xFF,
+                (ts_ms >> 48) & 0xFF, (ts_ms >> 56) & 0xFF))        # 8..16
+    out.extend((plts_ms & 0xFF, (plts_ms >> 8) & 0xFF, (plts_ms >> 16) & 0xFF,
+                (plts_ms >> 24) & 0xFF, (plts_ms >> 32) & 0xFF, (plts_ms >> 40) & 0xFF,
+                (plts_ms >> 48) & 0xFF, (plts_ms >> 56) & 0xFF))    # 16..24
+    out.extend((seq & 0xFF, (seq >> 8) & 0xFF, (seq >> 16) & 0xFF, (seq >> 24) & 0xFF))  # 24..28
+    out.extend((wpl & 0xFF, (wpl >> 8) & 0xFF, (wpl >> 16) & 0xFF, (wpl >> 24) & 0xFF))  # 28..32
+    out.extend((len(url_path) & 0xFF, (len(url_path) >> 8) & 0xFF,
+                (len(url_path) >> 16) & 0xFF, (len(url_path) >> 24) & 0xFF))  # 32..36
+    out.extend(b ^ seed_byte for b in md5_path[:X3_MD5_XOR_LENGTH])  # 36..44
+    out.append(len(a1))                                             # 44
+    out.extend(a1.encode("utf-8"))                                  # 45..97
+    if variant == "0301":
+        out.append(10)                                              # 97
+        out.extend(app_id.encode("utf-8")[:10])                     # 98..108
+    else:
+        out.append(3)                                               # 97
+        out.extend(b"unk")                                          # 98..101
+    # part11: 首字节常量 1,第 1 字节 = seed_byte ^ 115,后 14 字节 = 环境表
+    out.append(X3_PART11_HEAD)                                      # +0
+    out.append(seed_byte ^ X3_PART11_SEED_XOR)                      # +1
+    out.extend(env_rest[:14])                                       # +2..+16
+    if variant == "0301":
+        out.extend(X3_A3_PREFIX)                                    # +16..+20  [2,"a3"]
+        ts_bytes = [(ts_ms >> (8 * i)) & 0xFF for i in range(8)]
+        a3 = x3_custom_hash_v2(ts_bytes + list(md5_path))
+        out.extend(b ^ seed_byte for b in a3)                       # +20..+36
+    else:
+        out.extend([3, 110, 111, 112])                              # +16..+20  [3,"nop"]
+        out.append(16)                                              # +20
+        out.extend(b ^ seed_byte for b in md5_path)                 # +21..+37  md5 全 16 字节
+        out.extend(X3_0201_TAIL)                                    # +37..+43  6 字节构建常量
+    if len(out) != X3_PAYLOAD_LENGTH:
+        raise ValueError(f"x3 payload length {len(out)} != {X3_PAYLOAD_LENGTH}")
+    return out
+
+
+def _b64_x3a(data: bytes) -> str:
+    """用 X3A 自定义字母表做 base64(带 `=` 补垫),与站点一致。"""
+    std = base64.b64encode(data).decode("ascii")
+    table = str.maketrans(_STD_B64_ALPHABET, X3A_ALPHABET)
+    return std.translate(table)
+
+
+def _b64_x3a_decode(s: str) -> bytes:
+    back = str.maketrans(X3A_ALPHABET, _STD_B64_ALPHABET)
+    return base64.b64decode(s.translate(back))
+
+
+def _xor_with_hex_key(plain: list[int]) -> bytes:
+    return bytes(p ^ X3_HEX_KEY[i] for i, p in enumerate(plain[:X3_PAYLOAD_LENGTH]))
+
+
+def _xxtea_encrypt_0201(data: bytes) -> bytes:
+    """0201 层的自定义 XXTEA(delta=0x3C6EF373)。输入长度须 4 的倍数。"""
+    n = len(data) // 4
+    v = [int.from_bytes(data[i * 4:i * 4 + 4], "little") for i in range(n)]
+    k = X3_XXTEA_KEY_0201
+    delta = X3_XXTEA_DELTA_0201
+    rounds = 6 + 52 // n
+    total = 0
+    z = v[n - 1]
+    # ⚠️ 不能用 `while total != rounds * delta`:Python 的整数不回绕,
+    #   而 `rounds * delta` 会超过 2^32(C 里两者都按无符号 32 位比较才等),
+    #   不取模就会**死循环**。固定轮数循环与 C 的语义等价。
+    for _ in range(rounds):
+        total = (total + delta) & _MAX32
+        e = (total >> 2) & 3
+        for p in range(n - 1):
+            y = v[p + 1]
+            m = ((z >> 5) ^ ((y << 2) & _MAX32)) + ((y >> 3) ^ ((z << 4) & _MAX32))
+            m ^= (total ^ y) + (k[(p & 3) ^ e] ^ z)
+            v[p] = (v[p] + m) & _MAX32
+            z = v[p]
+        y = v[0]
+        m = ((z >> 5) ^ ((y << 2) & _MAX32)) + ((y >> 3) ^ ((z << 4) & _MAX32))
+        m ^= (total ^ y) + (k[(n - 1 & 3) ^ e] ^ z)
+        v[n - 1] = (v[n - 1] + m) & _MAX32
+        z = v[n - 1]
+    return b"".join(x.to_bytes(4, "little") for x in v)
+
+
+def _xxtea_decrypt_0201(data: bytes) -> bytes:
+    """0201 层的自定义 XXTEA 解密(与 `_xxtea_encrypt_0201` 同参,逆向回原文)。"""
+    n = len(data) // 4
+    v = [int.from_bytes(data[i * 4:i * 4 + 4], "little") for i in range(n)]
+    k = X3_XXTEA_KEY_0201
+    delta = X3_XXTEA_DELTA_0201
+    rounds = 6 + 52 // n
+    total = (rounds * delta) & _MAX32
+    y = v[0]
+    for _ in range(rounds):
+        e = (total >> 2) & 3
+        for p in range(n - 1, 0, -1):
+            z = v[p - 1]
+            m = ((z >> 5) ^ ((y << 2) & _MAX32)) + ((y >> 3) ^ ((z << 4) & _MAX32))
+            m ^= (total ^ y) + (k[(p & 3) ^ e] ^ z)
+            v[p] = (v[p] - m) & _MAX32
+            y = v[p]
+        z = v[n - 1]
+        m = ((z >> 5) ^ ((y << 2) & _MAX32)) + ((y >> 3) ^ ((z << 4) & _MAX32))
+        m ^= (total ^ y) + (k[(0 & 3) ^ e] ^ z)
+        v[0] = (v[0] - m) & _MAX32
+        y = v[0]
+        total = (total - delta) & _MAX32
+    return b"".join(x.to_bytes(4, "little") for x in v)
+
+
+def gen_x3_0301(*, a1: str, url_path: str, ts_ms: int, plts_ms: int,
+                seq: int, wpl: int, seed: int | None = None,
+                app_id: str = "xhs-pc-web",
+                env_checks: list[int] | None = None) -> str:
+    """生成线上 `mns0301_` 前缀的 x3(纯 Python,已与线上实测逐字节对账)。"""
+    plain = build_x3_payload(a1=a1, url_path=url_path, ts_ms=ts_ms, plts_ms=plts_ms,
+                             seq=seq, wpl=wpl, seed=seed, app_id=app_id,
+                             env_checks=env_checks, variant="0301")
+    cipher = _xor_with_hex_key(plain)
+    return X3_PREFIX_0301 + _b64_x3a(cipher)
+
+
+def gen_x3_0201(*, a1: str, url_path: str, ts_ms: int, plts_ms: int,
+                seq: int, wpl: int, seed: int | None = None,
+                env_checks: list[int] | None = None) -> str:
+    """生成旧 bundle 的 `mns0201_` 前缀 x3(sandbox 实测复现用)。"""
+    plain = build_x3_payload(a1=a1, url_path=url_path, ts_ms=ts_ms, plts_ms=plts_ms,
+                             seq=seq, wpl=wpl, seed=seed,
+                             env_checks=env_checks, variant="0201")
+    cipher = _xxtea_encrypt_0201(bytes(plain))
+    return X3_PREFIX_0201 + _b64_x3a(cipher)
+
+
+def decode_x3(sig: str) -> dict[str, Any]:
+    """把 x3 解回 144 字节逐字段(验证/对照用,自动识别 0301 XOR / 0201 XXTEA)。"""
+    if sig.startswith(X3_PREFIX_0301):
+        plain = list(_xor_with_hex_key_bts(_b64_x3a_decode(sig[len(X3_PREFIX_0301):]), X3_HEX_KEY))
+        return _x3_fields_from_bytes(plain, variant="0301")
+    elif sig.startswith(X3_PREFIX_0201):
+        body = _b64_x3a_decode(sig[len(X3_PREFIX_0201):])
+        plain = list(_xxtea_decrypt_0201(body))
+        return _x3_fields_from_bytes(plain, variant="0201")
+    raise ValueError("not an mns x3 signature")
+
+
+def _xor_with_hex_key_bts(data: bytes, key: bytes) -> bytes:
+    return bytes(data[i] ^ key[i] for i in range(min(len(data), len(key))))
+
+
+def _x3_fields_from_bytes(plain: list[int], *, variant: str = "0301") -> dict[str, Any]:
+    """解 144 字节明文。两版本 app 段长度不同 ⇒ part11 起始偏移不同
+    (0301 = 108,0201(app=`unk`)= 101)。"""
+    import struct
+    ts = struct.unpack("<Q", bytes(plain[8:16]))[0]
+    plts = struct.unpack("<Q", bytes(plain[16:24]))[0]
+    seed = struct.unpack("<I", bytes(plain[4:8]))[0]
+    seed_byte = seed & 0xFF
+    a1len = plain[44]
+    applen = plain[97]
+    md5xor8 = [b ^ seed_byte for b in plain[36:44]]
+    off = 98 + applen                                   # part11 起始
+    # part11 = [1, seed^115, 14 字节环境表];首字节不参与 XOR,还原时原样保留
+    part11 = plain[off:off + 16]
+    hash_named_len = plain[off + 16]                    # 0301=2("a3") / 0201=3("nop")
+    return {
+        "version_bytes": plain[0:4],
+        "seed": seed,
+        "ts_ms": ts,
+        "plts_ms": plts,
+        "seq": struct.unpack("<I", bytes(plain[24:28]))[0],
+        "wpl": struct.unpack("<I", bytes(plain[28:32]))[0],
+        "uri_len": struct.unpack("<I", bytes(plain[32:36]))[0],
+        "md5_path_first8": md5xor8,
+        "a1": bytes(plain[45:45 + a1len]).decode("utf-8", "replace"),
+        "app": bytes(plain[98:98 + applen]).decode("utf-8", "replace"),
+        "part11_off": off,
+        "part11_head": part11[0],
+        "part11_seed_xor": part11[1],
+        "part11_check": part11[1] == (seed_byte ^ X3_PART11_SEED_XOR),
+        "env_table": list(part11[2:16]),
+        "hash_named_len": hash_named_len,
+        "hash_section": "a3" if hash_named_len == 2 else ("nop" if hash_named_len == 3 else "?"),
+        "hash_prefix": plain[off + 16:off + 20],
+        # 0301: [+20] 就是 16 字节哈希值;0201: [+20] 是长度 16,值在 [+21:+37]
+        "hash_value": [b ^ seed_byte for b in (
+            plain[off + 20:off + 36] if variant == "0301" else plain[off + 21:off + 37])],
+        "tail_after_hash": plain[off + 37:144],
+        "ts_plts_delta_ms": ts - plts,
+    }
+
+
+def x3_provider_0301(a1: str, *, plts_ms: int, seq: int, wpl: int = 1366,
+                     app_id: str = "xhs-pc-web", now_ms: int | None = None) -> Callable[[str, str, str], str]:
+    """把 `gen_x3_0301` 包成 `seccore_signv2(x3_provider=…)` 需要的三参回调。
+
+    用法::
+
+        provider = x3_provider_0301(a1=my_a1, plts_ms=page_loaded_at, seq=1)
+        sig = seccore_signv2(url, body, ssk=ssk, x3_provider=provider)
+
+    ⚠️ `seq` 每次请求应递增,`plts_ms` 是页面加载时刻(会话内固定);
+    同一会话里连发时,服务端会比对 `seq`,别每次都给 1。
+    """
+    import time as _time
+
+    def _provider(content: str, md5_content: str, md5_url: str) -> str:
+        path = _path_of(content)
+        ts = int(now_ms if now_ms is not None else _time.time() * 1000)
+        return gen_x3_0301(a1=a1, url_path=path, ts_ms=ts, plts_ms=plts_ms,
+                           seq=seq, wpl=wpl, app_id=app_id)
+    return _provider
+
+
+def _path_of(content_or_url: str) -> str:
+    """从 `content`(URI+body 的拼接体)里切出纯路径。
+
+    ⚠️ 线上 uriLen 的是 **len(md5 输入里的 URI 部分)**:content = url + body,
+    body 紧跟在 path 或 query 后面 ⇒ 取第一个 ? 之前的部分即纯路径。
+    实测 `uriLen=25 = len("/api/sns/web/unread_count")`。
+    """
+    s = content_or_url
+    if not s.startswith("/"):
+        s = urllib.parse.urlsplit(s).path if s.startswith("http") else s
+    return s.split("?", 1)[0]
