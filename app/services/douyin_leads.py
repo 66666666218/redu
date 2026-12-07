@@ -2749,12 +2749,43 @@ def push_leads(leads: list[dict], settings, platform: str = "douyin",
     # ⚠️ 只在**本板块**内去重(不同板块的群不是一批人);`push_dedupe_hours=0` 关闭。
     from app.services import push_ledger
 
+    # ★★ 2026-12-07:**先把链展开到顶层 `pan_url`,再进判重**。
+    # 抖音线索的链嵌在 `kouling.our_url` / `library.link` / `kouling.share_url` 里,
+    # 而 `push_ledger` 的盘链闸只认顶层 `pan_url` ⇒ 这条线的盘链闸、批内闸、死链闸
+    # **一直没看到链**(实测 12-02 两条同链线索(不同作品 id)各推了一遍)。
+    # 台账记录处(`record` 之前)本来就会做同样的展开 ⇒ 判重与台账**必须读同一个形状**
+    # (本仓「准入判据必须与卡面渲染同源」同族)。展开后 `_res_key` 仍优先 `share_url`,
+    # 折叠身份不变;后续 AI/卡片/台账都用这一份。
+    # ⚠️ **群链接必须置空**:`kind="group"` 的 `group_id` 不是资源身份,
+    # 留着会让 `pan_key` 把所有群邀请归一成同一条链、互相挡掉真资源。
+    # ⚠️ 只对抖音展开:本函数是 `leads_platforms` 里**所有平台共用**的,
+    # 别的平台线索没有这套嵌套形状(它们的 `pan_url` 本来就是源链)。
+    if platform == "douyin":
+        _expanded: list[dict] = []
+        for _ld in leads:
+            _u, _k = _pan_link_of(_ld)
+            if _u:
+                _ld = {**_ld, "pan_url": "" if _k == "group" else _u}
+            _expanded.append(_ld)
+        leads = _expanded
+
     _led_sec = "douyin_peer" if peer else section
     leads, _dup = push_ledger.drop_recent(
         session, user_id, _led_sec, leads, settings,
         #: 重复但**转发量高**的仍要推(2026-11-05 用户口径)
         hot_of=lambda it: it.get("share_count"),
-        hot_min=float(getattr(settings, "push_hot_bypass_share", 500) or 0))
+        hot_min=float(getattr(settings, "push_hot_bypass_share", 500) or 0),
+        #: ★★ 2026-12-07:批内闸**关掉**,只留跨轮次判重。同一批里"同链 + 同标题"的
+        #: 几条是**不同视频**在推同一份资源 —— 那是卡片「条数」与「账号数」的来源
+        #: (`_cnt_of` / `_authors` 按展开后的 `_leads_all` 算),批内吃掉它们会把
+        #: 「多少人在抢」系统性算成 1(`tests/test_douyin_leads.py` 的 3 条→1 就是这条)。
+        #: 卡面重复本来由 `_fold_by_resource` 折成一行,不需要批内闸再挡一次。
+        #: ⚠️ 只对抖音关:本函数是所有平台共用的,别的平台没有折叠层。
+        in_batch=(platform != "douyin"),
+        #: ★★ 2026-12-07:抖音是**唯一**有"账号文件夹链"的线(一条链挂多份不同资源,
+        #: 14 天实测 7 条链/放行 65 对真不同资源)⇒ 链命中后**还要标题同源**才挡。
+        #: 别的平台同链命中就是真重复,不能开这个守卫(会漏挡)。
+        chain_title_guard=(platform == "douyin"))
     if not leads:
         logger.info("抖音线索:%d 条全部落在去重窗口内,本轮不推", _dup)
         return False
@@ -2889,7 +2920,12 @@ def push_leads(leads: list[dict], settings, platform: str = "douyin",
             f"{ld_.get('title') or ''} {ld_.get('mark') or ''}")
 
     def _link_of(ld_: dict) -> str:
-        """这条线索**能直接取用**的网盘链(只认网盘域名;见 `_pan_link_of`)。"""
+        """这条线索**能直接取用**的网盘链(只认网盘域名;见 `_pan_link_of`)。
+
+        ⚠️ 展开后顶层 `pan_url` 就是 `_pan_link_of` 的结果(群链接那档按设计置空、
+        仍回落到群 URL),所以这里再走一遍与原形状结果相同 —— **不必改成读顶层**
+        (本函数是所有平台共用的,改优先级会动到非抖音线索)。
+        """
         return _pan_link_of(ld_)[0]
 
     def _lead_row(ld: dict) -> dict:

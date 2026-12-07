@@ -186,6 +186,17 @@ def _pan_id_of(it: dict) -> str:
     return pan_key(_pan_of(it))
 
 
+#: 比对判重标题前要剥掉的**尾部话题**(`#代码表白 #我的`)。2026-12-07 实测:
+#: 同一份资源的两条视频,标题正文完全相同、只有尾部话题不同 ⇒ 直接比正文会判成"不同"
+#: (判重漏挡)。话题是推广号随手打的标签,不是资源名的一部分。
+_RE_TITLE_TAG = re.compile(r"#[^\s#]*")
+
+
+def _strip_title_tags(t: str) -> str:
+    """剥掉标题里的 `#话题`,并折叠多余空白(判重前用)。"""
+    return " ".join(_RE_TITLE_TAG.sub(" ", t).split())
+
+
 def _same_resource_title(a: str, b: str) -> bool:
     """两个标题是不是**同一份资源**(判据复用 `resource_library.same_resource`)。
 
@@ -193,8 +204,12 @@ def _same_resource_title(a: str, b: str) -> bool:
     `title_claims` 那套严格判据(见 `same_resource` 自己的头注)。
     判不了(空标题 / 判据模块不可用)一律按**同一份**处理:判重是旁路,
     多挡一次只是少推一遍,而放行会刷屏。
+
+    ★★ 2026-12-07:比对前**剥掉 `#话题`**。实测 12-02 抖音推出去的两条重复,
+    标题正文一字不差,尾部话题不同(`#代码表白 #我的` vs `#请接收你的少女时代链接`)
+    ⇒ 不剥就判成"不同"、链命中也被放行。剥完为空(纯话题标题)仍按空标题口径处理。
     """
-    x, y = str(a or "").strip(), str(b or "").strip()
+    x, y = _strip_title_tags(str(a or "")), _strip_title_tags(str(b or ""))
     if not x or not y:
         return True
     if x == y:
@@ -709,6 +724,7 @@ def drop_recent(session: Session, user_id: int, section: str, items: list[dict],
                 hot_rise_min_abs: float | None = None,
                 by_group: bool = False,
                 in_batch: bool = True,
+                chain_title_guard: bool = False,
                 stats: dict | None = None) -> tuple[list[dict], int]:
     """按**推送台账**去掉最近已经推过的条目 → `(保留, 去掉的条数)`。
 
@@ -822,6 +838,17 @@ def drop_recent(session: Session, user_id: int, section: str, items: list[dict],
     判成同一份、复用同一条我方链 —— 实测一次同步 4 篇新文被批内闸吃掉 3 篇。
     真正的刷屏来自**跨轮次的重复**(同一份资源三天推 17 次),那部分是 `seen_pan`
     (台账历史)管的,与本开关无关。
+
+    ## ★★ `chain_title_guard`(2026-12-07):链命中**还要标题同源**才挡
+
+    `False`(默认)= 旧行为:`pan_url` 命中即挡(抖音对标号 / 资源库 / 发现链那一档)。
+    `True` = 链命中后再过 `_same_resource_title`,标题确认同源才挡 —— **只有
+    `douyin_leads.push_leads` 传它**。
+
+    起因:抖音实测(14 天 172 行)有 7 条**账号文件夹链**(`东洋宝库`/`白羊的梦`/
+    `置顶宝库`…)一条链下挂 2~5 份**不同资源**,无条件按链挡会丢掉真实的新资源;
+    而真同资源换作品 id 时标题确实同源(24 次命中全为真重复)。
+    ⚠️ 守卫开启而**找不到上次的标题**时按「不挡」——宁放不误挡,与丢资源的代价对齐。
     """
     if settings is not None and hours is None:
         hours = float(getattr(settings, "push_dedupe_hours", 24) or 0)
@@ -923,7 +950,18 @@ def drop_recent(session: Session, user_id: int, section: str, items: list[dict],
         if not split_chains and pk:
             #: 没区分两条链的板块(抖音对标号 / 资源库 / 发现链):`pan_url` **本来就是**
             #: 别人的源链、就是资源身份 ⇒ 直接挡(加标题判据会让它们漏挡)。
-            dup_pan = dup_pan or pk in seen_pan or (in_batch and pk in _batch_pans)
+            #: ★★ 2026-12-07(`chain_title_guard`,只有抖音线索传):抖音有**账号文件夹链**
+            #: (一条链挂多份不同资源,见参数头注)⇒ 链命中后还要标题同源才挡;
+            #: 找不到上次的标题按"不挡"(宁放不误挡)。
+            if chain_title_guard:
+                _prev = seen_my.get(pk)
+                if _prev is not None and _same_resource_title(title, _prev):
+                    dup_pan = True
+                elif in_batch and pk in _batch_my and \
+                        _same_resource_title(title, _batch_my[pk]):
+                    dup_pan = True
+            else:
+                dup_pan = dup_pan or pk in seen_pan or (in_batch and pk in _batch_pans)
         #: ★ 第二档(**我方链**):同一份资源被几个号各转存一份时源链各不相同(压不住),
         #: 但我方链会收敛到同一条。这一档**必须**标题确认「确实是同一份」才挡 ——
         #: 实测我方链有 21.6% 挂着不同资源,光看链会重演 282 行丢资源。

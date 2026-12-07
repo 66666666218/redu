@@ -967,7 +967,12 @@ class TestSixColumnCard:
                 "keyword": "k", "share_count": sc, "kouling": kouling}
 
     def test_count_column_groups_by_kouling(self, monkeypatch) -> None:
-        """⚠️ 「条数」是**同一口令被几条视频推** —— 不是行号、也不是总条数。"""
+        """⚠️ 「条数」是**同一口令被几条视频推** —— 不是行号、也不是总条数。
+
+        ★ 2026-12-07:判重前把链展开到顶层后,`_fold_by_resource` 也第一次
+        **看得见链** ⇒ 同口令同链的 A/B 两条折叠成一行(条数仍是 2,那是折叠前全量算的)。
+        这是"每份资源只留一行"的正确形态,不是条数被算小。
+        """
         card = self._render(monkeypatch, [
             self._lead("高性价比人生指南", "A", 40257, kind="share", status="ok",
                        our_url="https://pan.quark.cn/s/OUR"),
@@ -981,9 +986,9 @@ class TestSixColumnCard:
         def cell(row_el, idx: int) -> str:      # 取某行第 idx 列的可见文本
             return row_el["columns"][idx]["elements"][0]["text"]["content"]
 
+        assert len(rows) == 2, f"同链同口令应折成一行,A/B 两组共 2 行,实得 {len(rows)}"
         assert cell(rows[0], 5) == "2", f"同一口令两条 → 条数应为 2,实得 {cell(rows[0], 5)}"
-        assert cell(rows[1], 5) == "2"
-        assert cell(rows[2], 5) == "1", "另一个口令 → 条数为 1"
+        assert cell(rows[1], 5) == "1", "另一个口令 → 条数为 1"
 
     def test_作品列点开是我方网盘链_不是抖音视频(self, monkeypatch) -> None:
         """★ **用户 2026-10-06 报的就是这条**。
@@ -2531,6 +2536,83 @@ def test_historical_mark_counts_uses_past_rounds(session) -> None:
     session.commit()
     got = dl._historical_mark_counts(session, 1, {"甲", "乙", "丙"})
     assert got == {"甲": 2, "乙": 1}
+
+
+def _dup_lead(title: str, author: str, share: str, mid: str = "") -> dict:
+    """抖音线索的真形状:链嵌在 `kouling.share_url`,顶层 `pan_url` 为空(2026-12-07)。"""
+    import time
+
+    return {"mark": "咐置少女时代代叩苓", "title": title,
+            "url": f"https://d/v/{mid or author}", "author": author,
+            "share_count": 1, "publish_at": int(time.time()),
+            "kouling": {"kind": "share", "status": "disk_full", "share_url": share}}
+
+
+class TestPanChainDedupeOnRealShape:
+    """★★ 2026-12-07:「抖音跑了一天,推了两条一样的资源」的最小复现。
+
+    12-02 生产台账:`15254`(小丽的告白,12:13)与 `15265`(阿呆,16:15)
+    `item_key` 不同(两个作品 id)、`pan_url`/`pan_id` **同一条链**
+    `pan.quark.cn/s/0e6988145649` —— 而线索的链嵌在 `kouling.share_url` 里,
+    判重只认顶层 `pan_url` ⇒ 盘链闸**一直没看到链**。
+
+    修法两半:**判重前把链展开到顶层**(与台账记录同形)+ 抖音开
+    `chain_title_guard`(同链≠同资源,账号文件夹链有 7 条)。
+    """
+
+    def test_跨轮次同一条链_第二条被挡(self, session, monkeypatch) -> None:
+        cards = _capture_cards(monkeypatch)
+        share = "https://pan.quark.cn/s/0e6988145649"
+        assert dl.push_leads([_dup_lead("咐置少女时代代叩苓#代码表白 #我的",
+                                        "小丽的告白", share, "w1")],
+                             _Settings(), session=session, user_id=1) is True
+        #: 同链、正文相同(只有尾部话题不同)⇒ 判同一份资源
+        assert dl.push_leads([_dup_lead("咐置少女时代代叩苓#请接收你的少女时代链接",
+                                        "阿呆", share, "w2")],
+                             _Settings(), session=session, user_id=1) is False
+        assert len(cards) == 1, "第二轮不该再发卡"
+
+    def test_同一批两条同链同源_只推一条(self, monkeypatch) -> None:
+        """今天的另一种可能形状:两个作品落在同一批 ⇒ 由折叠层并成一行(条数 2)。"""
+        cards = _capture_cards(monkeypatch)
+        share = "https://pan.quark.cn/s/0e6988145649"
+        assert dl.push_leads(
+            [_dup_lead("咐置少女时代代叩苓#代码表白 #我的", "小丽的告白", share, "w1"),
+             _dup_lead("咐置少女时代代叩苓#请接收你的少女时代链接", "阿呆", share, "w2")],
+            _Settings()) is True
+        rows = [e for c in cards for e in c["elements"] if e.get("tag") == "column_set"][1:]
+        assert len(rows) == 1, "同链同源 = 同一份资源,卡上只该一行"
+        assert rows[0]["columns"][5]["elements"][0]["text"]["content"] == "2", \
+            "但「条数」仍是折叠前全量:2 条视频在推"
+
+    def test_账号文件夹链_同链不同资源_两轮都推(self, session, monkeypatch) -> None:
+        """置顶宝库那种链一条挂多份资源 ⇒ 跨轮次也要放行(守卫的标题判据)。"""
+        cards = _capture_cards(monkeypatch)
+        folder = "https://pan.xunlei.com/s/VFolderTopHere"
+        assert dl.push_leads([_dup_lead("置顶宝库 novaclient 最新版下载教程",
+                                        "甲", folder, "f1")],
+                             _Settings(), session=session, user_id=1) is True
+        assert dl.push_leads([_dup_lead("置顶宝库 metapod 抢先体验入口",
+                                        "乙", folder, "f2")],
+                             _Settings(), session=session, user_id=1) is True
+        assert len(cards) == 2, "同链是账号文件夹,不是同一份资源"
+
+    def test_其他平台不展开也不开守卫(self, session, monkeypatch) -> None:
+        """⚠️ `push_leads` 是所有平台共用的 —— 别的平台行为必须一字不变。"""
+        import time
+
+        cards = _capture_cards(monkeypatch)
+        lead = {"mark": "某资源", "title": "《某资源》下载", "url": "https://d/1",
+                "author": "甲", "publish_at": int(time.time()),
+                "kouling": {"kind": "share", "status": "disk_full",
+                            "share_url": "https://pan.quark.cn/s/SAME"}}
+        assert dl.push_leads([lead], _Settings(), session=session, user_id=1,
+                             platform="kuaishou") is True
+        #: 快手那档不展开 ⇒ 顶层没有链 ⇒ 只有 item_key 去重(换了一条 ⇒ 推)
+        assert dl.push_leads([dict(lead, title="《某资源》第二集", url="https://d/2")],
+                             _Settings(), session=session, user_id=1,
+                             platform="kuaishou") is True
+        assert len(cards) == 2
 
 
 def test_push_leads_skips_items_within_dedupe_window(session, monkeypatch) -> None:

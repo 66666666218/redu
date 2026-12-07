@@ -908,6 +908,105 @@ class Test判重身份:
         assert kept == [] and dropped == 1, \
             "没有 src_pan_url 这条链的 pan_url 就是资源身份,标题不同也照挡"
 
+    def test_链命中且标题同源才挡_守卫开启时(self, session) -> None:
+        """★★ 2026-12-07 的复现:12-02 两条真重复(不同作品 id、同一条链)。
+
+        `douyin_leads.push_leads` 传 `chain_title_guard=True` ⇒ 链命中后要看标题。
+        这两条正文相同、只有尾部话题不同 ⇒ 必须挡(剥话题后才判得出同源)。
+        """
+        assert pl.record(session, 1, "douyin_peer", [
+            {"item_key": "7713855808034917049",
+             "pan_url": "https://pan.quark.cn/s/0e6988145649",
+             "title": "咐置少女时代代叩苓#代码表白 #我的"}]) == 1
+        session.commit()
+
+        kept, dropped = pl.drop_recent(
+            session, 1, "douyin_peer",
+            [{"item_key": "7713880415124328827",
+              "pan_url": "https://pan.quark.cn/s/0e6988145649",
+              "title": "咐置少女时代代叩苓#请接收你的少女时代链接"}],
+            self._S(), chain_title_guard=True)
+        assert kept == [] and dropped == 1, \
+            "同一条链 + 正文同源(话题不同)⇒ 是同一份资源,必须挡"
+
+    def test_账号文件夹链_同链不同资源_守卫放行(self, session) -> None:
+        """同一条文件夹链下挂着**两份不同的资源** ⇒ 守卫开启时不许互相挡。
+
+        实测那些链:置顶宝库 novaclient / metapod、白羊的梦 vr致命猴子 / 月虹提取助手…
+        14 天回放:同链 102 次命中里这样放行的真不同资源有 65 对。
+        """
+        pan = "https://pan.xunlei.com/s/VFolderChainHere"
+        assert pl.record(session, 1, "douyin_peer", [
+            {"item_key": "w1", "pan_url": pan,
+             "title": "置顶宝库 novaclient 最新版下载教程"}]) == 1
+        session.commit()
+
+        kept, dropped = pl.drop_recent(
+            session, 1, "douyin_peer",
+            [{"item_key": "w2", "pan_url": pan,
+              "title": "置顶宝库 metapod 抢先体验入口"}],
+            self._S(), chain_title_guard=True)
+        assert len(kept) == 1 and dropped == 0, \
+            "同链是账号文件夹,不是同一份资源 —— 标题不同必须放行"
+
+    def test_守卫开启但查不到上次标题_宁放不误挡(self, session) -> None:
+        """台账里那行 `pan_url` 为空(存量/群链展开前)→ `seen_my` 查不到标题 ⇒ 放行。"""
+        assert pl.record(session, 1, "douyin_peer", [
+            {"item_key": "w1", "pan_url": "",
+             "title": "上次那行没记链"}]) == 1
+        session.commit()
+
+        kept, dropped = pl.drop_recent(
+            session, 1, "douyin_peer",
+            [{"item_key": "w2",
+              "pan_url": "https://pan.quark.cn/s/0e6988145649",
+              "title": "咐置少女时代代叩苓"}],
+            self._S(), chain_title_guard=True)
+        assert len(kept) == 1 and dropped == 0
+
+    def test_同批两条同链_守卫开启时标题不同也放行(self, session) -> None:
+        """批内闸同口径:同批两条同链、标题是两份资源 ⇒ 都留(文件夹链一轮里出现两条)。"""
+        pan = "https://pan.xunlei.com/s/VFolderChainHere"
+        kept, dropped = pl.drop_recent(
+            session=None, user_id=1, section="douyin_peer",
+            items=[{"key": "w1", "pan_url": pan,
+                    "title": "置顶宝库 novaclient 最新版下载教程"},
+                   {"key": "w2", "pan_url": pan,
+                    "title": "置顶宝库 metapod 抢先体验入口"}],
+            settings=self._S(), chain_title_guard=True)
+        assert len(kept) == 2 and dropped == 0
+
+    def test_同批两条同链且标题同源_守卫也要挡(self, session) -> None:
+        """今天那两条落在同一批时的形状:同链、正文相同(话题不同)⇒ 只留一条。"""
+        pan = "https://pan.quark.cn/s/0e6988145649"
+        kept, dropped = pl.drop_recent(
+            session=None, user_id=1, section="douyin_peer",
+            items=[{"key": "w1", "pan_url": pan,
+                    "title": "咐置少女时代代叩苓#代码表白 #我的"},
+                   {"key": "w2", "pan_url": pan,
+                    "title": "咐置少女时代代叩苓#请接收你的少女时代链接"}],
+            settings=self._S(), chain_title_guard=True)
+        assert len(kept) == 1 and dropped == 1
+
+    def test_守卫关闭时_同链不同标题仍照挡(self, session) -> None:
+        """其他板块一字不变:没传守卫 ⇒ 旧行为(同链即挡,不看标题)。"""
+        pan = "https://pan.quark.cn/s/OUR_CHAIN"
+        assert pl.record(session, 1, "bilibili", [
+            {"item_key": "b1", "pan_url": pan, "title": "第一条"}]) == 1
+        session.commit()
+
+        kept, dropped = pl.drop_recent(session, 1, "bilibili", [
+            {"item_key": "b2", "pan_url": pan, "title": "完全不同的标题"}], self._S())
+        assert kept == [] and dropped == 1
+
+
+def test_same_resource_title_剥话题后再比() -> None:
+    """★ 2026-12-07:尾部话题不同不算不同资源;正文真不同时不许并。"""
+    assert pl._same_resource_title("咐置少女时代代叩苓#代码表白 #我的",
+                                   "咐置少女时代代叩苓#请接收你的少女时代链接")
+    assert not pl._same_resource_title("置顶宝库 novaclient 最新版下载教程",
+                                       "置顶宝库 metapod 抢先体验入口")
+
     def test_台账把判重身份单独落一列(self, session) -> None:
         """`pan_url` 必须留我方链(日结的「资源」列要客户能点),身份另存 `pan_id`。"""
         assert pl.record(session, 1, "wechat", [
