@@ -125,6 +125,15 @@ def request_headers(method: str, uri: str, *, cookies: dict[str, str],
                         ua=ua, x_rap=x_rap, signer=signer)
         scheme = "XYW_"
 
+    #: ★★ **`Cookie` 头必须在这里补**(2026-12-08 现场复现):签名库
+    #: (`xhshow`/oracle/纯 Python)**都不替你设它** —— 少了它签名照样被接受
+    #: (HTTP 200、没有 461),但接口回 `-101 无登录信息`。而 `xhs_api._headers`
+    #: 的 ssk 档是**直接 return 这个函数的返回**,不再走它自己补 `Cookie` 的那行
+    #: ⇒ 本注释上方 docstring 写「返回的头里已带 Cookie」却一直没兑现,
+    #: 评论接口拿着真会话回 `-101`,读起来又像"账号坏了"。
+    #: `xhs_protocol_source._search_with` 是**自己另补的**(所以搜索先通了),
+    #: 两边口径合并到这里一处。
+    h["Cookie"] = "; ".join(f"{k}={v}" for k, v in (cookies or {}).items() if v)
     h["content-type"] = "application/json;charset=UTF-8"
     if ua:
         h["user-agent"] = ua

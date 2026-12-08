@@ -225,6 +225,11 @@ def test_call_从池里取出ssk并签出XYS(monkeypatch):
     assert headers["x-s"].startswith("XYS_"), (
         "call() 没把池里的 ssk 用上 —— 这正是远端评论全 300011 的根因")
     assert headers.get("x-s-common")
+    #: ★ 2026-12-08 现场复现:签名库都不设 `Cookie` 头,而 ssk 档是**直接 return**
+    #: `request_headers` 的返回 ⇒ 不在这里补就是 HTTP 200 + `-101 无登录信息`
+    #: (读起来像账号坏了)。`web_session` 必须在头里逐字节出现。
+    assert "Cookie" in headers, "缺 Cookie 头 ⇒ 接口回 -101 无登录信息"
+    assert "web_session=04abb" in headers["Cookie"]
     assert "note_id=n1" in url
 
 

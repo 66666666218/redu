@@ -752,6 +752,13 @@ python scripts/wemp_cred.py --check          # 以后想确认还能不能用
 > **GET 不发** `x-rap-param`/`x-mns`/`xy-direction`(一手抓包 `comment/page`/`user/me`
 > 一个都没有);POST 沿用旧搜索路口径(`x-mns: unload`,不加 `x-rap-param`)。
 > 守卫:`tests/test_xhs_web_headers.py`(9 条,含 `call()` 端到端钉 `XYS_`)。
+>
+> ★★ **第三个坑:`Cookie` 头谁补**(同日下行复现):签名库(`xhshow`/oracle/纯 Python)
+> **都不设 `Cookie` 头** —— 少了它签名照样被接受(HTTP 200、没有 461),但接口回
+> `-101 无登录信息`。`xhs_api._headers` 过去在最后统一补,而 ssk 档**改为直接 return
+> `request_headers`** 之后那行就被跳过了 ⇒ 评论拿着真会话回 `-101`,又把池里的号误记成
+> `guest`。修法是 `request_headers` 自己在返回前拼 `Cookie`(搜索路原来是自己另补的)。
+> **判据**:HTTP 200 + `-101` ⇒ 先看请求头里有没有 `Cookie`,别先去重登。
 
 **抖音协议的前提**:远程 `user_cookies.douyin` 必须是**完整登录态**(67 键、含 UIFID)。
 远程库原来的 22 键短 cookie 只回 `2483 请先登录`;搬本机登录态后单发 13 条通过。
