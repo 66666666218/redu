@@ -26,7 +26,11 @@
     (同一枚 `a1` 输入 ⇒ 同一行),真浏览器抓包与它逐字段一致。
   · **GET 不带** `x-rap-param`/`x-mns`/`xy-direction` —— 一手抓包:`comment/page` 与
     `user/me` 的 GET **一个都没有**;真浏览器只在 POST(homefeed 等)上发。
-  · POST(搜索)沿用带三件套的口径 —— `_search_with` 用它实测稳定出数据,别动。
+    ⚠️ 这条只约束 **XYS_ 档**(本模块唯一采用的口径);无 ssk 的 XYW_ 回落档走
+    `headers_xyw`,会带签名器产出的反爬头 —— 那一档本来就会告警(注定 300011),别拿它当规范。
+  · POST(搜索)沿用**旧 `xhs_xys.headers`** 的口径:带 `x-mns: unload`,
+    而 **不发** `x-rap-param`/`xy-direction`(`_search_with` 用它实测稳定出数据,别动)。
+    ⚠️ 别把「三件套」当成旧搜索路的既有事实 —— 旧 XYS 档发过的只有 `x-mns` 这一件。
 """
 from __future__ import annotations
 
