@@ -80,7 +80,7 @@ def test_collect_windows_writes_snaps(monkeypatch: pytest.MonkeyPatch, session) 
     session.add(DouhotWatch(user_id=1, section="douhot", list_type="word", keyword="花少2", date_window=1))
     session.add(DouhotWatch(user_id=1, section="douhot", list_type="video", keyword="乡镇晋升录", date_window=24))
     session.commit()
-    monkeypatch.setattr(dw_mod, "get_cookies", lambda db, uid: {"douyin": "ck"})
+    monkeypatch.setattr(dw_mod, "_douhot_cookie", lambda db, uid, st=None: "ck")
     # word → fetch_keyword_windows 单值(2 窗口)
     monkeypatch.setattr(douhot, "fetch_keyword_windows",
                         lambda cookie, kw, lt, settings=None, windows=None: {
@@ -110,7 +110,7 @@ def test_collect_windows_all_fail_marks_failed(monkeypatch: pytest.MonkeyPatch, 
 
     session.add(DouhotWatch(user_id=1, section="douhot", list_type="video", keyword="改版炸词", date_window=24))
     session.commit()
-    monkeypatch.setattr(dw_mod, "get_cookies", lambda db, uid: {"douyin": "ck"})
+    monkeypatch.setattr(dw_mod, "_douhot_cookie", lambda db, uid, st=None: "ck")
 
     def _boom(*a, **k):
         raise RuntimeError("接口改版/Cookie 失效")
@@ -197,7 +197,7 @@ def test_collect_skips_without_watch_or_cookie(session) -> None:
 
 
 def test_query_windows_any_keyword(monkeypatch: pytest.MonkeyPatch, session) -> None:
-    monkeypatch.setattr(douhot_window, "get_cookies", lambda db, uid: {"douyin": "ck"})
+    monkeypatch.setattr(douhot_window, "_douhot_cookie", lambda db, uid, st=None: "ck")
     monkeypatch.setattr(douhot, "fetch_keyword_windows",
                         lambda cookie, kw, lt, settings=None, windows=None: {
                             1: {"score": 15, "rank_now": 1}, 24: {"score": 240, "rank_now": 2}})
@@ -207,7 +207,7 @@ def test_query_windows_any_keyword(monkeypatch: pytest.MonkeyPatch, session) -> 
     # 无关键词 → skipped
     assert douhot_window.query_windows(session, 1, "video", "  ", settings=_settings())["status"] == "skipped"
     # 无 Cookie → skipped
-    monkeypatch.setattr(douhot_window, "get_cookies", lambda db, uid: {})
+    monkeypatch.setattr(douhot_window, "_douhot_cookie", lambda db, uid, st=None: "")
     assert douhot_window.query_windows(session, 1, "video", "词", settings=_settings())["reason"] == "no_cookie"
 
 

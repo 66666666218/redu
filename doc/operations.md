@@ -742,6 +742,17 @@ python scripts/wemp_cred.py --check          # 以后想确认还能不能用
 远程库原来的 22 键短 cookie 只回 `2483 请先登录`;搬本机登录态后单发 13 条通过。
 短 cookie 的加密备份留在 `system_config:douyin_cookie_backup_20261208`(便于回滚)。
 
+> ⚠️⚠️ **`douyin` 与 `douhot` 是两套鉴权,自愈只许写 `douhot` 键**(2026-12-08 上云当天
+> 现场抓到的事故,已修):`run_douhot` 在缺 `douhot` 行时回落读 `douyin` 键(抖音搜索登录态),
+> 热点宝鉴权一失败,自愈就把 `DOUHOT_COOKIE_FILE` 里的**匿名热点宝 cookie(1836 字符)**
+> 写回同一个 `douyin` 键 ⇒ UIFID/sessionid 被毁 ⇒ 之后每轮搜索都回 `2483`。
+> 修后纪律:凡是要打热点宝接口的代码(`run_douhot`/`douhot_window`/实时拉榜 API)
+> **只从 `cookie_store.douhot_cookie()` 取凭据**(读序 `douhot` 行 → `douyin` 老行**只读**),
+> 写回**只写 `douhot` 键**;`_FILE_FALLBACKS` 里 `douyin` **不许**指向 `douhot_cookie_file`。
+> 守卫:`tests/test_cookie_store.py`(两条)、`tests/test_platform.py::test_run_douhot_用文件里的新cookie自愈`
+> (断言 `douyin` 键保持原值不被写)、`tests/test_feishu.py::test_health_stalls_douhot_old_library_only_douyin_row`
+> (停摆告警归属不许因反向映射覆盖而丢老库只有 `douyin` 行的场景)。
+
 **健康页/体检怎么读这次迁移**(两边的库独立,别拿本机旧数据判远程):
 
 - 本机(wechat 侧):这几条链在 `chain_health.CHAINS` 里标 `remote`,报"跑在远程"是**正常**;

@@ -628,8 +628,16 @@ def check_health_stalls(settings: Settings | None = None, db: Session | None = N
     # 是**预期行为**——只按"配了 Cookie"判定,归远程的板块会被误报停摆(实测)。
     from app.db.models import UserSchedule
 
-    cookie_to_data = {"weibo": "weibo", "baidu": "baidu", "douyin": "douhot", "goofish": "xianyu"}
-    data_to_cookie = {v: k for k, v in cookie_to_data.items()}
+    # ★ 2026-12-08:热点宝凭据键是 `douhot`(独立 OAuth);`douyin` 那枚是**抖音搜索**的,
+    #   在库里可能压根没有(远端只有 `douhot` + 搜索链用的同名键)。两键都要能映射到
+    #   「抖音」板块,否则「配了热点宝凭据、板块却像没人在用」⇒ 停摆告警被静默关掉。
+    #   ⚠️ 反向映射(板块→凭据键)**不能**用 `{v:k for k,v}` 字典推导:两键同映 `douhot`,
+    #   后者会覆盖前者 ⇒ 老库只有 `douyin` 行时取不到告警归属 uid ⇒ 停摆告警被静默关掉。
+    #   要按「该板块接受的全部凭据键」择一(与 `cookie_store.douhot_cookie` 的读序同源)。
+    cookie_to_data = {"weibo": "weibo", "baidu": "baidu", "douyin": "douhot",
+                      "douhot": "douhot", "goofish": "xianyu"}
+    data_cookie_keys = {"weibo": ("weibo",), "baidu": ("baidu",), "xianyu": ("goofish",),
+                        "douhot": ("douhot", "douyin")}
     raw = set(db.execute(
         select(UserCookie.platform).join(User, User.id == UserCookie.user_id).where(User.enabled.is_(True)).distinct()
     ).scalars().all())
@@ -657,7 +665,8 @@ def check_health_stalls(settings: Settings | None = None, db: Session | None = N
             # 必须 order_by:该 uid 同时是 FeishuAlert 去重键,无确定序时 limit(1)
             # 在不同作业间可能返回不同行 → uid 漂移,同一停摆事件重复推给操作员。
             uid = db.scalar(select(User.id).join(UserCookie, UserCookie.user_id == User.id).where(
-                User.enabled.is_(True), UserCookie.platform == data_to_cookie[p]).order_by(User.id).limit(1))
+                User.enabled.is_(True),
+                UserCookie.platform.in_(data_cookie_keys.get(p, ()))).order_by(User.id).limit(1))
             stalled.append((p, latest, uid))
     stalled = [s for s in stalled if s[2] is not None]
     # ⚠️⚠️ **公众号要单独判,而且判"轮次有没有在跑"而不是"有没有新文章"**(2026-10-07)

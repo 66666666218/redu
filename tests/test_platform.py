@@ -1512,8 +1512,13 @@ def test_retry_douyin_resource_round_requires_completed_search(
 def test_run_douhot_用文件里的新cookie自愈(session, tmp_path, monkeypatch) -> None:
     """★ **库里的 cookie 过期时,自动改用 `DOUHOT_COOKIE_FILE` 里那份并重试**(2026-11-01)。
 
-    当天实况:运维把新 cookie **写进了文件**,可 `get_cookies` 优先读**加密库**,
+    当天实况:运维把新 cookie **写进了文件**,可运行时优先读**加密库**,
     库里还躺着 09-09 的旧凭据 ⇒ 连续 24 轮 `DouhotAuthError`,而用文件那份手工一跑就通。
+
+    ★★ 2026-12-08 订正断言方向:**自愈只许写 `douhot` 键**。旧版这条断言写的是
+    `get_cookie(..., "douyin") == "FRESH-COOKIE"` —— 那正是事故本身:文件里是热点宝的
+    匿名 cookie,被写进 `douyin` 键 ⇒ 抖音搜索登录态(含 UIFID)被覆盖 ⇒ 每轮 2483。
+    老库只有 `douyin` 行时,它该被**只读**回落到热点宝用,**永远不被热点宝写**。
     """
     from config.settings import Settings
 
@@ -1542,5 +1547,7 @@ def test_run_douhot_用文件里的新cookie自愈(session, tmp_path, monkeypatc
     tenant.run_douhot(session, 1, settings=settings)
 
     assert calls == ["STALE-COOKIE", "FRESH-COOKIE"]
-    assert get_cookie(session, 1, "douyin") == "FRESH-COOKIE"
+    #: 自愈写回的是热点宝自己的键;抖音搜索那枚**一个字符都不许动**
+    assert get_cookie(session, 1, "douhot") == "FRESH-COOKIE"
+    assert get_cookie(session, 1, "douyin") == "STALE-COOKIE"
     assert {r.title for r in session.scalars(select(DouhotWord)).all()} == {"新词"}

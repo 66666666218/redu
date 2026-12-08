@@ -917,6 +917,32 @@ def test_health_stalls_escalates_long_term(monkeypatch, session) -> None:
     assert "🔴" in sent[0] and "长期" in sent[0] and "5 天" in sent[0]
 
 
+def test_health_stalls_douhot_old_library_only_douyin_row(monkeypatch, session) -> None:
+    """★ 2026-12-08:老库只有 `douyin` 行(没有 `douhot`)时,抖音停摆告警仍要取到归属 uid。
+
+    反向映射曾用 `{v: k for k, v in cookie_to_data.items()}`:两键同映 `douhot`,
+    后者覆盖前者 ⇒ 老库只有 `douyin` 行时归属 uid 为 None ⇒ 该板块被从停摆清单里
+    静默滤掉(`stalled = [s for s in stalled if s[2] is not None]`),停摆告警无声关闭。
+    """
+    from datetime import datetime, timedelta
+
+    from app.services import alert_service
+    from app.db.models import DouhotWord, UserCookie, UserSchedule
+
+    session.add(UserSchedule(user_id=1, section="douhot", interval_minutes=30, enabled=True))
+    session.add(UserCookie(user_id=1, platform="douyin", cookie="x"))  # 只有老键
+    session.add(DouhotWord(user_id=1, title="旧词", score=1,
+                           created_at=datetime.now() - timedelta(hours=48)))
+    session.commit()
+
+    sent: list[str] = []
+    monkeypatch.setattr(
+        feishu_client, "FeishuClient",
+        lambda w, s: type("F", (), {"send": lambda self, t: (sent.append(t), True)[1]})())
+    n = alert_service.check_health_stalls(_settings(health_stall_hours=24), db=session)
+    assert n == 1 and "抖音" in sent[0], f"老库只有 douyin 行时停摆告警被静默关掉:{sent}"
+
+
 def test_realtime_baidu_no_keyerror(monkeypatch, session) -> None:
     """baidu 接入后实时提醒不应再 KeyError(此前 _TABLES 缺 baidu)。"""
     from datetime import datetime, timedelta

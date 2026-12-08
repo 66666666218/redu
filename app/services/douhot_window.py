@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from app.db.models import DouhotWatch, DouhotWindowSnap
 from config.settings import Settings, get_settings
 from app.services import douhot
-from app.services.cookie_store import get_cookies
+from app.services.cookie_store import douhot_cookie as _douhot_cookie
 from app.services.feishu import _col_set_row, _md_safe, webhook_for
 from app.services.feishu_client import FeishuClient
 from app.services.tenant_base import _record_run
@@ -35,9 +35,13 @@ def collect_windows(session: Session, user_id: int, settings: Settings | None = 
 
     每词按 `DOUHOT_WINDOW_WINDOWS`(默认近1h/近1天)各查一次;单词失败降级为 0 不中断
     (Cookie 失效等整体性问题仍会反映在多数词为 0 + 失败记录上)。返回 {words, snaps}。
+
+    ★ 凭据走 `cookie_store.douhot_cookie`(唯一读口):热点宝打的是自己的 OAuth 站点,
+    拿抖音搜索那枚(`douyin`)会回 `code=8 用户未登录`,而曾直接读 `douyin` 还会把
+    两套鉴权搅在一起(2026-12-08 事故,见该函数 docstring)。
     """
     settings = settings or get_settings()
-    cookie = (get_cookies(session, user_id) or {}).get("douyin", "")
+    cookie = _douhot_cookie(session, user_id, settings)
     watches = session.scalars(select(DouhotWatch).where(
         DouhotWatch.user_id == user_id, DouhotWatch.section == "douhot")).all()
     if not watches:
@@ -109,7 +113,7 @@ def query_windows(session: Session, user_id: int, list_type: str, keyword: str,
     kw = (keyword or "").strip()
     if not kw:
         return {"status": "skipped", "reason": "no_keyword"}
-    cookie = (get_cookies(session, user_id) or {}).get("douyin", "")
+    cookie = _douhot_cookie(session, user_id, settings)
     if not cookie:
         return {"status": "skipped", "reason": "no_cookie"}
     if list_type not in ("search", "video", "topic", "word"):

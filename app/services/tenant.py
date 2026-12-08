@@ -480,29 +480,34 @@ def run_xianyu(session: Session, user_id: int, settings: Settings | None = None)
 def _douhot_cookie_from_file(settings: Settings | None = None) -> str:
     """读 `DOUHOT_COOKIE_FILE` 里的热点宝 cookie(读不到就空串)。
 
-    ⚠️ 路径是**相对当前工作目录**的(容器里 `/app/data/douhot_cookie.txt`),
-    与 `cookie_store._fallback_plain` 同一口径 —— 别另写一套路径解析。
+    ⚠️ 路径解析**只此一份**:直接复用 `cookie_store._fallback_plain("douhot")`
+    (它是 `_FILE_FALLBACKS` 里 `douhot` 的文件源解析器) —— 别另写一套路径逻辑。
     """
-    from pathlib import Path
+    from app.services.cookie_store import _fallback_plain
 
-    path = str(getattr(settings, "douhot_cookie_file", "") or "")
-    if not path:
-        return ""
-    try:
-        return Path(path).read_text("utf-8").strip()
-    except OSError:
-        return ""
+    return _fallback_plain("douhot", settings or _base(None))
 
 
 def _douhot_fetch_words(session, user_id: int, cookie: str, settings,
-                        platform: str = "douyin") -> list[dict]:
+                        platform: str = "douhot") -> list[dict]:
     """取内容词榜;**凭据失效时用文件里那份自愈一次**(2026-11-01)。
 
     当天实况:运维把新 cookie **写进了文件**,而运行时读的是**加密库**,
     库里还躺着 09-09 的旧凭据 ⇒ 连续 24 轮 `DouhotAuthError`,用文件那份手工一跑就通。
     ⇒ 文件是"凭据更新入口",库是"运行时读取口",两者必须能对接:
     库里的失效、且文件里那份**不一样**时,覆盖库并重试一次;否则原样抛出。
+
+    ⚠️⚠️ `platform` **默认 `douhot` 且调用方不许传 `douyin`**(2026-12-08 事故):
+    这里写回的是"文件里那份热点宝 cookie"。曾经调用方传的是**读到的键**(老库缺
+    `douhot` 行时它就是 `douyin`),于是这份匿名热点宝 cookie 被写进 `douyin` ⇒
+    抖音搜索登录态(含 `UIFID`)被覆盖,之后每轮搜索回 2483「请先登录」。
+    远端库的 `douyin` 行就是这么坏掉的;两套鉴权**永远不许交叉写**。
     """
+    if platform != "douhot":
+        #: 防御:任何调用方传了别的键,一律按 `douhot` 写 —— 宁可覆盖热点宝自己,
+        #: 也绝不许让这条自愈碰到抖音搜索的登录态。
+        logger.warning("_douhot_fetch_words 收到非法 platform=%r,已强制改回 douhot", platform)
+        platform = "douhot"
     try:
         return douhot.fetch_content_words(cookie, settings)
     except douhot.DouhotAuthError:
@@ -511,26 +516,26 @@ def _douhot_fetch_words(session, user_id: int, cookie: str, settings,
             raise
         from app.services.cookie_store import set_cookie
 
-        #: ⚠️ 自愈写回的是**它自己那个平台键**,不是写死 `douyin`(2026-11-06):
-        #: 热点宝与抖音搜索是两套登录态,写进 `douyin` 会把搜索打挂。
         set_cookie(session, user_id, platform, fresh)
         session.commit()
-        logger.warning("热点宝 Cookie 库里那份已失效,已用 `douhot_cookie_file` 的新凭据覆盖并重试")
+        logger.warning("热点宝 Cookie 库里那份已失效,已用 `douhot_cookie_file` 的新凭据覆盖 `douhot` 键并重试")
         return douhot.fetch_content_words(fresh, settings)
 
 
 def run_douhot(session: Session, user_id: int, settings: Settings | None = None) -> dict:
     settings = _base(settings)
-    cookies = get_cookies(session, user_id)
-    #: **优先 `douhot`,回落 `douyin`**(2026-11-06)。
-    #: 起因:热点宝是独立 OAuth 站点(`douhot.douyin.com`),抖音档案里**没有**它的会话,
-    #: 拿 `douyin` 那枚打榜单接口一律 `code=8 用户未登录` —— 而 `douyin` 那枚
-    #: 是**抖音搜索**在生产里用的,不能被热点宝覆盖。所以拆成两个平台键。
-    #: 回落保留:老库只有 `douyin` 也能跑(历史行为不变)。
-    platform = "douhot" if cookies.get("douhot") else "douyin"
-    douyin_cookie = cookies.get(platform, "")
+    #: ★★ 2026-12-08:凭据走 `cookie_store.douhot_cookie` 这个**唯一读口**
+    #: (`douhot` → `douyin` 只读回落 → 文件)。旧写法在这里读 `get_cookies()` 全表,
+    #: 缺 `douhot` 行时回落 `douyin` 键,热点宝鉴权失败后自愈把热点宝 cookie
+    #: **写回了 `douyin` 键** ⇒ 抖音搜索登录态被覆盖(实测事故,详见该函数 docstring)。
+    from app.services.cookie_store import douhot_cookie
+
+    douyin_cookie = douhot_cookie(session, user_id, settings)
     if not douyin_cookie:
         raise ValueError("未配置抖音(热点宝) Cookie")
+    #: 写回永远是 `douhot` 键 —— 热点宝与抖音搜索是**两套鉴权**,不许交叉覆盖
+    #: (2026-11-06 定下的纪律;2026-12-08 这次事故正是它被绕过了)。
+    platform = "douhot"
     try:
         words = _douhot_fetch_words(session, user_id, douyin_cookie, settings, platform)
         now = datetime.now()

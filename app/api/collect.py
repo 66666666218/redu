@@ -236,15 +236,16 @@ def douhot_list(list_type: str, keyword: str = "", filter_keyword: str = "", dat
     `date_window` 为时段(小时):1/24/72/168 → 近1小时/近1天/近3天/近7天(默认按榜单);
     subscribe 无 keyword 参数,不支持关键词搜索(传了会 400)。
     """
-    from app.services.cookie_store import get_cookies
+    from app.services.cookie_store import douhot_cookie
     from app.services import douhot
     from config.settings import get_settings
 
-    cookies = get_cookies(db, user.id)
-    cookie = cookies.get("douyin", "")
+    settings = get_settings()
+    #: ★ 只读热点宝自己的凭据(`douhot` → 老库 `douyin` 只读回落 → 文件),
+    #: 不许拿抖音搜索那枚当热点宝用(两套鉴权,2026-12-08 事故)。
+    cookie = douhot_cookie(db, user.id, settings)
     if not cookie:
         raise HTTPException(400, "未配置抖音(热点宝) Cookie")
-    settings = get_settings()
     kw = keyword.strip()
     fk = filter_keyword.strip()
     try:

@@ -44,14 +44,25 @@ PLATFORMS = ("weibo", "baidu", "douyin", "goofish", "weread", "baidupan", "quark
 # 网盘类(baidupan/quark)故意不在内:自愈会把运营者的全局凭据明文写进
 # 普通用户的 UserCookie 行,等于把他的盘/余额划到别人名下;这类回退只发生在读取时
 # (见 wechat_monitor._quark_cookie),且用户自己配了就用他自己的。
-_FILE_FALLBACKS = {"goofish": "goofish_cookie_file", "douyin": "douhot_cookie_file"}
+# ⚠️⚠️ **`douyin` 不许指向热点宝文件**(2026-12-08 实测事故):曾经写的是
+#   `{"douyin": "douhot_cookie_file"}` —— 而 `run_douhot` 在缺 `douhot` 行时回落读
+#   `douyin` 键,热点宝鉴权一失败,自愈就把文件里的**匿名热点宝 cookie** 写进
+#   `douyin` 键 ⇒ 抖音搜索登录态(UIFID/sessionid)被覆盖成匿名 cookie ⇒ 之后每轮
+#   搜索都回 2483。远端库的 `douyin` 行正是这么被写成 1836 字符的匿名 cookie 的。
+#   搜索登录态**没有文件源**:坏了只能人工重导,宁可报"无兜底源"也不许拿别的平台
+#   cookie 顶上去(两个站点是两套鉴权,见 PLATFORMS 里 douhot 的注释)。
+_FILE_FALLBACKS = {"goofish": "goofish_cookie_file", "douhot": "douhot_cookie_file"}
 _ENV_FALLBACKS = {"weibo": "weibo_cookie", "weread": "weread_cookie"}
 
 
-def _fallback_plain(platform: str, settings: object) -> str:
+def _fallback_plain(platform: str, settings: object | None = None) -> str:
     attr = _ENV_FALLBACKS.get(platform) or _FILE_FALLBACKS.get(platform)
     if not attr:
         return ""
+    if settings is None:
+        from config.settings import get_settings
+
+        settings = get_settings()
     value = (getattr(settings, attr, "") or "").strip()
     if value and platform in _FILE_FALLBACKS:
         # 文件源:值是路径
@@ -80,6 +91,40 @@ def get_cookie(db: Session, user_id: int, platform: str) -> str | None:
     except Exception:  # noqa: BLE001 - 解密失败视为未配置
         logger.warning("user=%s 平台=%s Cookie 用当前密钥无法解密(视为未配置)", user_id, platform)
         return None
+
+
+def douhot_cookie(db: Session, user_id: int, settings: object | None = None) -> str:
+    """**热点宝凭据的唯一读口**:`douhot` 行 → `douyin` 老库(只读) → `DOUHOT_COOKIE_FILE`。
+
+    ★★ 2026-12-08 为什么要单独开这个函数(实测事故):`run_douhot` 在缺 `douhot` 行时
+    回落读 `douyin` 键,而热点宝鉴权一失败,自愈就把**文件里的热点宝 cookie** 写回
+    它读到的那个键 ⇒ `douyin`(抖音搜索登录态,含 `UIFID`)被换成匿名 cookie ⇒
+    之后每轮搜索都回 2483「请先登录」。远端库的 `douyin` 行就是这么变成 1836 字符的。
+
+    ⇒ 纪律:凡是要打热点宝接口的代码(`run_douhot`/`douhot_window`/实时拉榜 API),
+    **只准从这里取凭据**;写回(文件自愈)**只准写 `douhot` 键**。
+    `douyin` 那个老键只在本函数里被**读**,永远不会被本链写。
+
+    行缺失 → 返回空串(与 `get_cookies` 同一条纪律:缺失=用户从未配置,不代填,
+    否则会把运营者的凭据复制给所有用户);行坏了(解密失败)→ 用文件源兜底**一次**,
+    与 `get_cookies` 的自愈口径一致,但这里**只读不写回**(写回点只有 `run_douhot`)。
+    """
+    if settings is None:
+        from config.settings import get_settings
+
+        settings = get_settings()
+    for key in ("douhot", "douyin"):
+        row = db.scalar(select(UserCookie).where(
+            UserCookie.user_id == user_id, UserCookie.platform == key))
+        if row is None:
+            continue
+        try:
+            plain = (decrypt_cookie(row.cookie) or "").strip()
+        except Exception:  # noqa: BLE001 - 坏行:文件源兜底只读(见 docstring)
+            return _fallback_plain("douhot", settings)
+        if plain:
+            return plain
+    return ""
 
 
 def get_cookies(db: Session, user_id: int, settings: object | None = None) -> dict[str, str]:
