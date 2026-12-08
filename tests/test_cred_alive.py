@@ -375,6 +375,13 @@ def _xhs_row(monkeypatch, exc, reheal_ok=True, retry_rows=None):
     #: 而测试环境读的是真实 `.env`(那里 `xiaohongshu` 是**关的**)⇒ 不钉住它,
     #: 下面这些用例测的就不是"探活之后怎么判",而是"根本没探"。
     #: 守卫本身的用例见 `test_小红书平台关掉时_体检不许去探活`。
+    #: ★ 2026-12-08 补:协议路归属 hotspot 侧,`_xhs_protocol_row` 会先问
+    #: `kind_allowed("resource_presence")` —— 测试里必须**显式钉住角色**,
+    #: 否则读到真实 `.env`(`SCHEDULER_ROLE=wechat`)就"根本没探"了。
+    #: 守卫本身的用例见 `test_小红书协议路归属他侧时_一个请求都不发`。
+    from types import SimpleNamespace
+
+    _role = SimpleNamespace(scheduler_role="hotspot")
     monkeypatch.setattr(ch, "_xhs_enabled", lambda *a, **k: True)
 
     def _search(*a, **k):
@@ -387,7 +394,7 @@ def _xhs_row(monkeypatch, exc, reheal_ok=True, retry_rows=None):
     monkeypatch.setattr(ch, "_xhs_reheal",
                         lambda db: (calls.__setitem__("reheal", calls["reheal"] + 1)
                                     or "已从档案自动重导"))
-    row = ch._xhs_protocol_row(object())
+    row = ch._xhs_protocol_row(object(), _role)
     return row, calls
 
 
@@ -429,6 +436,8 @@ def test_小红书_协议被限但采集在跑_不许报红(monkeypatch):
     ⇒ 判据改成:**先看真正在跑的那条路**(CDP 可达性 = 零请求,只问本地端点)
     与**今天的实际产出**;两者有一个成立,就降成黄并说清"别动它"。
     """
+    from types import SimpleNamespace
+
     from app.services import chain_health as ch
     from app.services import xhs_cdp_source as _cdp
     from app.services import xhs_protocol_source as xp
@@ -452,7 +461,7 @@ def test_小红书_协议被限但采集在跑_不许报红(monkeypatch):
     monkeypatch.setattr(ch, "_xhs_reheal",
                         lambda db: pytest.fail("产出还在时更不该去重导凭据"))
 
-    row = ch._xhs_protocol_row(_Db(8))
+    row = ch._xhs_protocol_row(_Db(8), SimpleNamespace(scheduler_role="hotspot"))
     assert row["level"] == "🟡", f"产出还在就不许报红:{row}"
     assert "产出没停" in row["detail"], row["detail"]
     assert "别去重导" in row["detail"], row["detail"]
@@ -460,6 +469,8 @@ def test_小红书_协议被限但采集在跑_不许报红(monkeypatch):
 
 def test_小红书_协议被限且CDP不可达但有产出_也按黄报(monkeypatch):
     """CDP 端点没开、但今天确实推过东西(可能是别的路推的)⇒ 仍不该报红。"""
+    from types import SimpleNamespace
+
     from app.services import chain_health as ch
     from app.services import xhs_cdp_source as _cdp
     from app.services import xhs_protocol_source as xp
@@ -478,7 +489,7 @@ def test_小红书_协议被限且CDP不可达但有产出_也按黄报(monkeypa
     monkeypatch.setattr(xp, "search", lambda *a, **k: (_ for _ in ()).throw(
         _R("-104 账号被限制", kind="restricted")))
     monkeypatch.setattr(_cdp, "available", lambda *a, **k: (False, "CDP 不可达"))
-    row = ch._xhs_protocol_row(_Db(3))
+    row = ch._xhs_protocol_row(_Db(3), SimpleNamespace(scheduler_role="hotspot"))
     assert row["level"] == "🟡" and "已推 3 条" in row["detail"], row
 
 
@@ -689,7 +700,9 @@ def test_小红书平台关掉时_体检不许去探活(monkeypatch):
     monkeypatch.setattr(ch, "_xhs_reheal", lambda db: hit.append("reheal") or "已重导")
     monkeypatch.setattr(ch, "_xhs_enabled", lambda *a, **k: False)
 
-    row = ch._xhs_protocol_row(object())
+    from types import SimpleNamespace
+
+    row = ch._xhs_protocol_row(object(), SimpleNamespace(scheduler_role="hotspot"))
     assert hit == [], f"平台关着还去打它 = 自己给自己添证据(打了 {hit})"
     assert row["level"] == "🟡"
     #: ⚠️ 要**说明白**,不能静默跳过 —— 静默会让人以为"体检漏了"或"这条链好好的"
@@ -698,6 +711,8 @@ def test_小红书平台关掉时_体检不许去探活(monkeypatch):
 
 def test_小红书平台开着时_照常探活(monkeypatch):
     """反向守卫:别把开关做成了"永远不探"。"""
+    from types import SimpleNamespace
+
     from app.services import chain_health as ch
     from app.services import xhs_protocol_source as xp
 
@@ -705,6 +720,29 @@ def test_小红书平台开着时_照常探活(monkeypatch):
     monkeypatch.setattr(xp, "search", lambda *a, **k: hit.append("probe") or [{"url": "u"}])
     monkeypatch.setattr(ch, "_xhs_enabled", lambda *a, **k: True)
 
-    row = ch._xhs_protocol_row(object())
+    row = ch._xhs_protocol_row(object(), SimpleNamespace(scheduler_role="hotspot"))
     assert hit == ["probe"], "开着就该探活"
     assert row["level"] == "🟢" and "验活" in row["detail"]
+
+
+def test_小红书协议路归属他侧时_一个请求都不发(monkeypatch):
+    """★★ 2026-12-08 守卫:协议路上云后,**wechat 侧的体检一个请求都不许发**。
+
+    背景:本机日志里那发 `HTTP 461` 就来自这行 —— 链已搬到 hotspot,
+    本机探活既无意义,又是在**给已被限的账号继续记账**(每次探测都是"第三方脚本浏览")。
+    与 `_xhs_enabled`(平台关掉不探活)是同一个纪律的两个入口。
+    """
+    from types import SimpleNamespace
+
+    from app.services import chain_health as ch
+    from app.services import xhs_protocol_source as xp
+
+    hit: list = []
+    monkeypatch.setattr(xp, "search", lambda *a, **k: hit.append("probe") or [])
+    monkeypatch.setattr(ch, "_xhs_reheal", lambda db: hit.append("reheal") or "已重导")
+    monkeypatch.setattr(ch, "_xhs_enabled", lambda *a, **k: True)  # 平台是开着的
+
+    row = ch._xhs_protocol_row(object(), SimpleNamespace(scheduler_role="wechat"))
+    assert hit == [], f"她侧实例不许替远端探活(打了 {hit})"
+    assert row["level"] == "🟡"
+    assert "跑在远程" in row["detail"] and "不发请求" in row["detail"]

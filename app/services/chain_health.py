@@ -313,7 +313,7 @@ def _pan_alive(plat: str, cookie: str) -> tuple[bool | None, str]:
     return None, "这个盘没有实现验活"
 
 
-def check_credentials(db) -> list[dict]:
+def check_credentials(db, settings=None) -> list[dict]:
     """② 凭证层:各平台 Cookie 在不在、最后一次更新是什么时候。
 
     ⚠️ **2026-10-05 补:微信读书要"验活",不能只看更新时间**。
@@ -467,7 +467,7 @@ def check_credentials(db) -> list[dict]:
                 detail += f" · 验活跳过({why})"
         out.append({"name": label, "level": level, "detail": detail + note})
     out.extend(check_xhs_accounts())
-    out.append(_xhs_protocol_row(db))
+    out.append(_xhs_protocol_row(db, settings))
     out.append(_kuaishou_row(db))
     out.append(_weread_app_row())
     return out
@@ -744,7 +744,7 @@ def _xhs_enabled(settings=None) -> bool:
     return "xiaohongshu" in {x.strip().lower() for x in raw.split(",") if x.strip()}
 
 
-def _xhs_protocol_row(db) -> dict:
+def _xhs_protocol_row(db, settings=None) -> dict:
     """小红书**协议凭据**验活 + 失效自动重导(2026-10-08 补)。
 
     ⚠️ 与上面那行「小红书账号」**不是一回事**:那行看的是**页面渲染的档位**
@@ -759,7 +759,26 @@ def _xhs_protocol_row(db) -> dict:
     #: ★★ **平台关着就别探活** —— 见 `_xhs_enabled` 的说明:每一次探测都是"第三方脚本浏览"的证据,
     #: 而账号处罚期内尤其不能自己给自己加证据。这里**报一行说明**,而不是静默跳过
     #: (静默跳过会让人以为"体检漏了"或"这条链好好的")。
-    if not _xhs_enabled():
+    #: ★★ 2026-12-08:协议路已上云(hotspot 侧)。**不在归属侧的实例一个请求都不许发** ——
+    #: 本机(wechat)的这行原来自顾自打 `xp.search(...)`,日志里那发 `HTTP 461` 就是它;
+    #: 而这条链在本机已无人消费,探活只会**给已被限的账号再记一笔**、还把结论写进本机报告。
+    #: 调用方没传 settings 时用全局单例兜底(CLI 与页面走的都是真实配置)。
+    _st = settings
+    if _st is None:
+        try:
+            from config.settings import get_settings as _gs
+
+            _st = _gs()
+        except Exception:  # noqa: BLE001 - 读不到配置就按"归我"处理(宁可真探,别假绿)
+            _st = None
+    if _st is not None:
+        from app.services.role_scope import kind_allowed
+
+        if not kind_allowed("resource_presence", _st):
+            return {"name": _XHS_PROTO_LABEL, "level": YELLOW,
+                    "detail": "协议路**跑在远程 hotspot 侧**(本实例不探活、不发请求) —— "
+                              "要查它得登录远程;本机这行不探是**正常**,别读成凭据坏了"}
+    if not _xhs_enabled(_st):
         return {"name": _XHS_PROTO_LABEL, "level": YELLOW,
                 "detail": "小红书已在 `PRESENCE_PLATFORMS` 里**关掉** ⇒ **本行不探活**"
                           "(关掉的平台不去打它:每次协议探测都是「第三方脚本浏览」的证据,"
@@ -1886,7 +1905,8 @@ def collect_sections(db, settings=None) -> list[tuple[str, list[dict]]]:
     两边判出来的"该看谁的记录"会不一致。
     """
     return [("依赖(容器/库/venv/档案)", check_dependencies(settings) + check_leaked_browsers()),
-            ("凭证(Cookie 在不在 / 源活不活)", check_credentials(db) + check_list_sources(db)),
+            ("凭证(Cookie 在不在 / 源活不活)",
+             check_credentials(db, settings) + check_list_sources(db)),
             ("产出(最近几次真跑出来的东西)",
              check_chains(db, settings=settings) + check_read_num_coverage(db)
              + check_weread_list_rotation(db)

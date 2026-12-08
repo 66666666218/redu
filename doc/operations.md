@@ -755,6 +755,13 @@ python scripts/wemp_cred.py --check          # 以后想确认还能不能用
   它们本来就不该存在。**别把这个 GREEN 读成"检查过了"**,它是"这项不适用"。
 - 小红书账号行在云端改看**账号池**(`xhs_accounts.snapshot()` 的 `COOKIE_KINDS`),
   不再看浏览器档案(`XHS_BROWSER_PROFILES` 在云端是空的,按它会固定假红)。
+- ⚠️ **小红书「协议凭据」那一行按归属侧分叉**(`_xhs_protocol_row` 先问
+  `kind_allowed("resource_presence")`):**wechat 侧一个请求都不发**,只报
+  「跑在远程 hotspot 侧、本机不探活」。这条是 2026-12-08 重启后从真实日志里抓出来的 ——
+  迁移前它每天对本机协议凭据发一发验证请求,迁移后那发 `HTTP 461` 变成
+  **给已被限的账号继续记账**(每次协议探测都是「第三方脚本浏览」的证据),结论也写错侧。
+  同理,抖音 Cookie 那行的验活失败自动重导(`_douyin_reheal`)在云端会如实报
+  「无法从浏览器档案重导」而不是假装做了。
 
 **远程 `.env` 需要的配置项**(改前 `cp -a .env .env.bak.$(date +%s)`):
 
