@@ -215,18 +215,38 @@ def _ref_for_call(settings=None, session=None, user_id: int = 1, exclude: set[st
 # --------------------------------------------------------------------------- 签名
 
 
-def _headers(method: str, signed_target: str, ck: dict, *, payload: dict | None,
-             ua: str, hints: dict | None, settings,
+def _headers(method: str, uri: str, ck: dict, *, params: dict | None = None,
+             payload: dict | None = None,
+             ua: str, hints: dict | None, settings, ssk: bytes = b"",
              xs_material: dict | None = None) -> dict[str, str]:
-    """造这次请求的头 —— **三档签名**,与 `_search_with` 同一口径,默认纯 Python。
+    """造这次请求的头 —— **统一落点**在 `xhs_web_headers.request_headers`。
 
-    ★ `xs_material`(2026-12-01):`x-s-common` 的现场素材(`b1`/`dsllt`/…)。
-    只有纯 Python 那档能用上它 —— oracle 档的 `x-s-common` 是**页面自己**发的,
-    已经是最真的一份,拿素材去拼反而更差。
+    ★ 2026-12-08 重做(起因:远端 `_scan_xhs_protocol` 搜索成功、评论全 `300011`):
+    这一层过去**完全没用 `ssk`** —— `ssk` 只出现在注释与错误文案里,头只拼 XYW_。
+    而站点现在对数据接口**只认 `XYS_`**:没有 ssk 的 XYW_ 全回 `300011`
+    (读起来像账号被封,其实是"我们自己签名少了三件")。
+
+    GET 的签名基址还有一个独立坑:必须是 **路径+`?query`**(见 `xhs_web_headers`
+    模块头的一手对账);`params` 交给那一层去拼,这里不重复。
+
+    ★ `xs_material`:留着不删 —— `x-s-common` 的现场素材(`b1`/`dsllt`/…)在
+    **无 ssk 的 XYW_ 档**仍然有用;XYS_ 档用签名器的 `sign_xs_common`(与真浏览器同一行)。
     """
+    if ssk:
+        from app.services.xhs_web_headers import request_headers
+
+        return request_headers(method, uri, cookies=ck, params=params, payload=payload,
+                               ssk=ssk, settings=settings, ua=ua, hints=hints,
+                               x_rap=bool(getattr(settings, "xhs_sign_x_rap", True)))
+
     from app.services import xhs_protocol_source as xp
 
     _rap = bool(getattr(settings, "xhs_sign_x_rap", True))
+    if method == "GET" and params:
+        #: XYW_ 的 content = `url + body` ⇒ GET 的 url 必须**含 query**
+        from app.services.xhs_web_headers import _query
+
+        uri = f"{uri}?{_query(params)}"
     try:
         if bool(getattr(settings, "xhs_sign_pure", True)):
             from app.services.xhs_sign_pure import headers_xyw
@@ -234,15 +254,15 @@ def _headers(method: str, signed_target: str, ck: dict, *, payload: dict | None,
             #: ★ GET 时 payload **必须传 None**:content 是"路径 + `?query`",
             #: 若把 params 当 payload 传进去,`sign_xyw` 会在后面再拼一遍 JSON
             #: ⇒ x1 的 md5 前提就变了 ⇒ 签名不符(症状 461)。
-            h = headers_xyw(signed_target, ck, payload=payload, ua=ua, x_rap=_rap,
+            h = headers_xyw(uri, ck, payload=payload, ua=ua, x_rap=_rap,
                             xs_material=xs_material)
         elif bool(getattr(settings, "xhs_sign_oracle", True)):
             from app.services.xhs_sign_oracle import headers as _oracle_headers
 
-            h = _oracle_headers(signed_target, ck, payload=payload)
+            h = _oracle_headers(uri, ck, payload=payload)
         else:
             h = xp._signer(settings).sign_headers_post(
-                signed_target, ck, payload=payload or {},
+                uri, ck, payload=payload or {},
                 sign_format=str(getattr(settings, "xhs_sign_format", "xyw") or "xyw"),
                 x_rap=_rap)
     except Exception as exc:  # noqa: BLE001 - 签名器自己炸了要说清是哪一层
@@ -404,11 +424,24 @@ def call(name: str, *, params: dict[str, Any] | None = None,
         #: ★ 指纹跟着凭据走(cookie / ssk / ua 三者同源,见 `xhs_fingerprint`)
         _ua, _hints = pool.fingerprint_of(ref, session)
         fp = xhs_fingerprint.resolve(_ua, settings)
+        #: ★★ `ssk` 必须与 cookie **同源成对取**(2026-12-08 修:本层过去**完全没用它**
+        #: ⇒ 评论 GET 走 XYW_ 必回 `300011`,搜索 POST(在 `_search_with` 里取了 ssk)
+        #: 却成功 —— 这就是「搜索成功、评论全败」的真因)。取法与 `_search_with` 同序:
+        #: 账号存档 → 库里 `load_ssk`(租户那条路的 ssk 存在库里)。
+        _ssk = pool.ssk_of(ref) or b""
+        if not _ssk and session is not None:
+            try:
+                from app.services.xhs_xys import load_ssk
+
+                _ssk = load_ssk(session, user_id)
+            except Exception:  # noqa: BLE001 - 读 ssk 失败按没有处理(那一档会告警)
+                logger.debug("读 ssk 失败,按没有处理", exc_info=True)
         #: ★ `x-s-common` 素材与 cookie **同源**读(见 `xs_material_of`);
         #: 读不到就让它空着 —— 那一档的语义是"**不发这个头**",不是"发一份假的"。
         _mat = pool.xs_material_of(ref, session)
-        headers = _headers(method, signed_target, ck, payload=sign_payload,
-                           ua=fp.ua, hints=_hints, settings=settings,
+        headers = _headers(method, path, ck, params=(params if method == "GET" else None),
+                           payload=sign_payload,
+                           ua=fp.ua, hints=_hints, settings=settings, ssk=_ssk,
                            xs_material=_mat)
 
         from app.services import xhs_protocol_source as xp

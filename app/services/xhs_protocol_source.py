@@ -467,9 +467,14 @@ def _search_with(ck: dict, ssk: bytes, kws: list[str], st, pages: int,
                 if ssk:
                     # ★ **完整 `XYS_`**(站点自己的算法:`x5`/`x6`/`x7` 都在)。
                     #   注意:body 也必须**逐字节**用同一份紧凑 JSON(签名用的字节 = 发出去的字节)
-                    from app.services.xhs_xys import headers as _xys_headers
+                    #   ★ 2026-12-08:头集统一收到 `xhs_web_headers`(GET/POST 同一落点);
+                    #   搜索是 POST,那一层会带上 `x-rap-param`/`x-mns` 三件套(既有口径)。
+                    from app.services.xhs_web_headers import request_headers
 
-                    headers = _xys_headers(x, "POST", URI_SEARCH, ck, payload=payload, ssk=ssk)
+                    headers = request_headers("POST", URI_SEARCH, cookies=ck,
+                                              payload=payload, ssk=ssk, settings=st,
+                                              signer=x, ua=fingerprint.ua, hints=hints,
+                                              x_rap=_rap)
                     body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
                 elif _use_pure:
                     # ★ 纯 Python XYW_:x-s 逐字节等同站点,且 x3 = 我们自己的 a1

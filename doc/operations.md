@@ -739,6 +739,20 @@ python scripts/wemp_cred.py --check          # 以后想确认还能不能用
 - **镜像不要是旧的**:旧镜像里 `_search_with` 的签名档位把 `XYW_` 排在 ssk 前面 ⇒
   有 ssk 也永远走 XYW_ ⇒ 必 300011(§21.2 的第五族)。发版后才对。
 
+> ★★ **搜索通、评论全 `300011` 的第二个坑**(2026-12-08 云端现场抓到,已修):
+> `_scan_xhs_protocol` 搜索 13 行成功,逐条评论(`xhs_api.comments`)却全败。两层同犯:
+> ① `xhs_api.call()` 拼头时**压根没取 `ssk`**(只出 `XYW_`)⇒ 站点不认;第一条 300011
+> 就把号打进 guest 冷却,后续全部「没有可用凭据」。
+> ② `xhshow.sign_xs` 对 **GET** 会 `extract_uri` 把 query **剥掉**,我们签的 `x3` 锚裸路径,
+> 而站点 content 是 `路径?query` ⇒ 连 `XYS_` 也 406。
+> 修后纪律(拼头只在 `xhs_web_headers.request_headers` 一处,GET/POST 共用):
+> GET 把 `params` 送进签名基址(`x3` = md5(路径?query));`ssk` 从池里 `ssk_of()` 取、
+> 与 cookie **同源**;**`x-s-common` 一行都不能缺**(缺它回的是 `-100`/`300011`,
+> **不是 461** —— 别读成签名坏了)。头集与真浏览器对齐:
+> **GET 不发** `x-rap-param`/`x-mns`/`xy-direction`(一手抓包 `comment/page`/`user/me`
+> 一个都没有);POST 沿用旧搜索路口径(`x-mns: unload`,不加 `x-rap-param`)。
+> 守卫:`tests/test_xhs_web_headers.py`(9 条,含 `call()` 端到端钉 `XYS_`)。
+
 **抖音协议的前提**:远程 `user_cookies.douyin` 必须是**完整登录态**(67 键、含 UIFID)。
 远程库原来的 22 键短 cookie 只回 `2483 请先登录`;搬本机登录态后单发 13 条通过。
 短 cookie 的加密备份留在 `system_config:douyin_cookie_backup_20261208`(便于回滚)。

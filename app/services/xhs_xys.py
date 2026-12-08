@@ -159,17 +159,25 @@ def sign_xys(signer: Any, method: str, uri: str, a1: str, *, params: dict | None
     """产出**完整**的 `XYS_` 签名(含 `x5`/`x6`/`x7`)。
 
     `x3`(`mnsv2`)沿用库算的那份 —— 库那条路**没有**用 `SessionManager` 对齐
-    `page_load_ts`/`sequence`,所以它与真浏览器**不是逐字节相同**,服务端实测接受
-    (匿名请求 200)。真正卡人的是 `x5`/`x6`/`x7`,这里补上。
+    `page_load_ts`/`sequence`,所以它与真浏览器**不是逐字节相同**,服务端实测接受。
+    真正卡人的是 `x5`/`x6`/`x7`,这里补上。
+
+    ## ★★ GET 的 `x3` 基址(2026-12-08 一手抓包订正)
+    `xhshow.sign_xs` 对 GET 走 `extract_uri` **把 query 剥掉**,它算的 `x3` 锚的是裸路径;
+    而站点 `seccore_signv2` 的 content 是 **`路径 + "?" + query`**(浏览器抓包里
+    `x3.md5_path_first8` == `md5("路径?query")[:8]`,与 `x5` 同源)。
+    ⇒ GET 时把 `params` **当 payload 传给库**(库的 GET 分支拼的就是 `?<query>`,
+    与 `content_string(params=…)` 逐字节一致);`x4` 照站点源码仍是 `""`(GET 无 body)。
     """
     content = content_string(uri, params, payload)
     u_hex = hashlib.md5(content.encode()).hexdigest()
-    lib_xys = signer.sign_xs(method, uri, a1, payload=payload)
+    _lib_payload = payload if method.upper() == "POST" else (params or None)
+    lib_xys = signer.sign_xs(method, uri, a1, payload=_lib_payload)
     s_obj = signer.decode_xs(lib_xys)
     s_obj["x0"] = sign_version
     s_obj["x2"] = platform
     s_obj["x5"] = u_hex
-    # x4 = body 的类型(站点源码:`a ? typeof a : ""`)
+    # x4 = body 的类型(站点源码:`a ? typeof a : ""`);GET 没有 body ⇒ ""
     s_obj["x4"] = ("object" if isinstance(payload, dict)
                    else "string" if isinstance(payload, str) else "")
     sign_v, raw_v = build_enc_ssk(u_hex, ssk)
