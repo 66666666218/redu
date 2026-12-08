@@ -146,6 +146,39 @@ def test_remote_side_chain_is_not_flagged_red_locally(session) -> None:
     assert "远程" in agent[0]["detail"]
 
 
+def test_归属侧上下文的链_跑在本实例时按本地判(session) -> None:
+    """★★ **2026-12-08 补**:`remote` 标记按**本实例角色**求值。
+
+    抖音线索/热度采集上云后,`CHAINS` 里给它们标了 `remote` —— 那对 **wechat 侧**
+    是对的(本机只看化石)。但排查时 CLI 也可能在 **hotspot 侧**跑,那时
+    `douyin_leads` 明明**就跑在本机**;若还报「本机库看不到它的运行记录」,
+    描述就与事实相反,而人照着这句话会跑去"登录另一台机器"。
+    ⇒ 归属侧实例必须按本地标准判(有记录 ⇒ 判它的红黄绿);非归属侧才报"跑在远程"。
+    """
+    from datetime import datetime
+
+    from app.db.models import RunRecord
+
+    from app.services import chain_health as ch
+
+    session.add(RunRecord(user_id=1, run_id="dy1", kind="douyin_leads", status="success",
+                          detail="线索=13 转存=9", started_at=datetime.now()))
+    session.commit()
+
+    #: wechat 侧(非归属侧):只报"跑在远程",绝不按本机的化石/记录判红
+    row_b = next(r for r in ch.check_chains(session) if r["name"] == "抖音·口令线索")
+    assert row_b["level"] == ch.YELLOW and "远程" in row_b["detail"], row_b
+
+    #: hotspot 侧(归属侧):有记录 ⇒ 按本地判据 ⇒ 绿
+    import types
+
+    st = types.SimpleNamespace(scheduler_role="hotspot")
+    row_a = next(r for r in ch.check_chains(session, settings=st)
+                 if r["name"] == "抖音·口令线索")
+    assert row_a["level"] == ch.GREEN, f"归属侧应按本地记录判:{row_a}"
+    assert "线索=13" in row_a["detail"]
+
+
 def test_远程侧那条链_本机留着化石记录也不许按本地标准判(session) -> None:
     """★★ **2026-10-16 修**:原实现只在「**一条记录都没有**」时才走"跑在远程"那支 ——
     而本机往往留着**化石**。
@@ -295,10 +328,16 @@ def _add_run(db, kind, detail, status="success", minutes_ago=1):
     db.commit()
 
 
-def _row(db, name):
+def _row(db, name, role="wechat"):
+    """取某条链的判定行。`role` 决定**在哪一侧判** —— 与 `check_chains` 同一口径
+    (2026-12-08:`resource_presence` 已上云,`wechat` 侧只看"跑在远程"说明,
+    要验它的红黄判据就得站在 `hotspot` 侧)。"""
+    import types
+
     from app.services.chain_health import check_chains
 
-    return next(r for r in check_chains(db) if r["name"] == name)
+    return next(r for r in check_chains(db, settings=types.SimpleNamespace(scheduler_role=role))
+                if r["name"] == name)
 
 
 class TestPartialFailureIsNotDrowned:
@@ -310,7 +349,7 @@ class TestPartialFailureIsNotDrowned:
         db = _chain_session()
         try:
             _add_run(db, "resource_presence", "平台2 命中12 失败:xiaohongshu")
-            r = _row(db, "小红书/贴吧·名字型热度")
+            r = _row(db, "小红书/贴吧·名字型热度", role="hotspot")
             assert r["level"] in (RED, YELLOW), f"点名了失败还判 {r['level']}:{r['detail']}"
         finally:
             db.close()
@@ -320,7 +359,9 @@ class TestPartialFailureIsNotDrowned:
         try:
             for i in range(1, 5):
                 _add_run(db, "resource_presence", "平台2 命中12 失败:xiaohongshu", minutes_ago=i)
-            assert _row(db, "小红书/贴吧·名字型热度")["level"] == RED, "连挂多轮必须红"
+            #: ★ 2026-12-08 起它归 `hotspot`:判据要在**跑它的那一侧**验
+            assert _row(db, "小红书/贴吧·名字型热度", role="hotspot")["level"] == RED, \
+                "连挂多轮必须红"
         finally:
             db.close()
 

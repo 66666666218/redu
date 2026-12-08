@@ -37,7 +37,17 @@ CHAINS: tuple[tuple[str, str, str | None, str, str], ...] = (
     ("公众号·发现候选号", "wechat_candidates", "new", "搜狗微信搜索(免费免账号)"),
     ("公众号·收录对标号", "wechat_candidate_import", "listenable", "WeRSS search_mp → MP_WXS_*"),
     ("公众号·监听采文", "wechat_listen", "new", "微信读书 cover + 列表轮转"),
-    ("抖音·口令线索", "douyin_leads", "线索", "MediaCrawler 搜索 → 《口令》→ 转存"),
+    # ★★ **2026-12-08 改标 `remote`**:抖音/小红书协议路上云 —— `douyin_leads`
+    # 现在注册在 `hotspot`(见 `scheduler` / `role_scope.KIND_SECTION`)。
+    # 本机库里会留着**化石记录**(12-08 之前本地跑的那批),按本地标准判就会报
+    # 「🟡 最近 N 百小时前」—— 与夸克口令那条 10-16 的教训一字不差。
+    # ⚠️ 在云端它走的是**纯协议**(`DOUYIN_LEADS_USE_PROTOCOL=true`),不开浏览器;
+    #   协议弱/空时**不允许**回落 MediaCrawler(云端没有浏览器,见 `douyin_leads._collect`)。
+    # ⚠️ **本机观测口** = `quark_link_pull`(每 2 小时 :41,报「远程已搬成 N」)——
+    #   抖音线索转存成的我方链会经它拉回本机库。
+    ("抖音·口令线索", "douyin_leads", "线索",
+     "云端跑:协议搜索 → 《口令》→ 转存(不再回落浏览器);"
+     "本机观测口 = `quark_link_pull`(报「远程已搬成 N」)", "remote"),
     # ★ **2026-10-29 补**:对标号监控上线时**没进体检** —— 而本仓已经栽过
     # 「作业有运行记录、没有任何一行报告会读到它」(见下面夸克口令那条的注释)。
     # ⚠️ 指标取 **`作品`**(本轮读到多少条主页作品),**不是 `新`**:
@@ -46,7 +56,16 @@ CHAINS: tuple[tuple[str, str, str | None, str, str], ...] = (
     ("抖音·对标号", "douyin_peer", "作品",
      "按 sec_uid 看主页新作品(首次只建基线;有新作品才推)"),
     ("知乎/贴吧·盘链发现", "pan_discovery", None, "自研搜知乎 + MediaCrawler 搜贴吧"),
-    ("小红书/贴吧·名字型热度", "resource_presence", "命中", "按资源名探平台 → 库内配对 → 转存"),
+    # ★★ **2026-12-08 改标 `remote`**:`resource_presence` 随协议路上云。
+    # 云端取数面:`xiaohongshu`(纯协议,出口经反向隧道回本机家宽)/ `tieba`(纯协议)/
+    # `weibo` + `bilibili`(公开 API);**`kuaishou` 在云端没有取数路**(只有 MediaCrawler
+    # 一条,云端必无浏览器)⇒ 已在 `PRESENCE_PLATFORMS` 里剔除并会在运行记录里如实说明。
+    # ⚠️ 本机观测口:`remote_pull`(:26 每小时)会把远程的**热榜/推送**拉回来;
+    #   内容卡本身是远程直推飞书群,本机台账(`push_ledger`)不记它 —— 判"小红书有没有在推"
+    #   要看**远程**的日志/推送,别拿本机台账当证据(那边是 0 行)。
+    ("小红书/贴吧·名字型热度", "resource_presence", "命中",
+     "云端跑:小红书/贴吧纯协议 + 微博/B站公开 API;云端无快手取数路;"
+     "内容卡由远程直推,本机 `push_ledger` 不记它", "remote"),
     ("迅雷·群转存", "xunlei_group", None, "群消息 → 转存 → 推卡"),
     ("迅雷·盘同步", "xunlei_sync", None, "扫盘入库"),
     # ★ **链接体检**(2026-10-16):抽样探活我方分享链 + 判「打不开 / 空分享 / 货不对版」。
@@ -114,7 +133,6 @@ def check_dependencies(settings=None) -> list[dict]:
     """① 依赖层:容器 / 库 / venv / 登录档案。**只读探测**。"""
     import importlib
     import os
-    import subprocess
 
     from config.settings import get_settings
 
@@ -157,15 +175,31 @@ def check_dependencies(settings=None) -> list[dict]:
     except ImportError:
         add("aiotieba(贴吧点赞 agree)", False, "未安装 —— pip install aiotieba")
 
-    # MediaCrawler 独立 venv
-    mc_py = os.path.join("tools", "MediaCrawler", ".venv", "Scripts", "python.exe")
-    add("MediaCrawler venv", os.path.exists(mc_py),
-        "存在" if os.path.exists(mc_py) else f"缺 {mc_py}")
+    # ⚠️★ **2026-12-08 起这两行按"有没有浏览器"分叉**(抖音/小红书协议路上云时补):
+    # 云端(hotspot 容器)**没有浏览器、没有 Windows venv**,而 `tools/MediaCrawler/...`
+    # 是**本机(B 侧)**的路径 ⇒ 原写法在云端会固定报两条红。那是**假红**:
+    # 取数面已经改成纯协议/公开 API(见 `resource_presence.PROTOCOL_PLATFORMS`),
+    # 这台机器**本来就不需要**它们 —— 与 newsnow/WeRSS 那两条"本来就该不在"同一种病。
+    from app.services.role_scope import browser_capable as _has_browser
 
-    # 贴吧登录档案(MediaCrawler 需要先扫码一次)
-    prof = os.path.join("tools", "MediaCrawler", "browser_data")
-    n = len([d for d in os.listdir(prof) if "tieba" in d.lower()]) if os.path.isdir(prof) else 0
-    add("贴吧登录档案", n > 0, f"{prof} 下 {n} 个贴吧档案")
+    _browser = _has_browser()
+    if _browser:
+        # MediaCrawler 独立 venv
+        mc_py = os.path.join("tools", "MediaCrawler", ".venv", "Scripts", "python.exe")
+        add("MediaCrawler venv", os.path.exists(mc_py),
+            "存在" if os.path.exists(mc_py) else f"缺 {mc_py}")
+
+        # 贴吧登录档案(MediaCrawler 需要先扫码一次)
+        prof = os.path.join("tools", "MediaCrawler", "browser_data")
+        n = len([d for d in os.listdir(prof) if "tieba" in d.lower()]) if os.path.isdir(prof) else 0
+        add("贴吧登录档案", n > 0, f"{prof} 下 {n} 个贴吧档案")
+    else:
+        out.append({"name": "MediaCrawler venv", "level": GREEN,
+                    "detail": "**本实例无浏览器**(云端 Linux 容器)⇒ 不适用:取数走纯协议/公开 API,"
+                              "本来就不需要这个 Windows venv"})
+        out.append({"name": "贴吧登录档案", "level": GREEN,
+                    "detail": "**本实例无浏览器** ⇒ 不适用:贴吧走 `aiotieba` 匿名协议,"
+                              "不需要 MediaCrawler 的扫码档案"})
 
     # newsnow(热榜长尾)—— ⚠️ **按实例角色判断**:它只服务于 `hot_source`(role=hotspot),
     # 而本机是 role=wechat ⇒ **本来就不该有它**,报红是**误报**。
@@ -176,17 +210,32 @@ def check_dependencies(settings=None) -> list[dict]:
                     "detail": f"本机 role={role} **不该跑热榜**,不需要它"
                               f"(远程 hotspot 侧才要,且需配 HOT_NEWSNOW_URL)"})
         return out
+    # ★★ **2026-12-08 补:容器内问不到宿主机的 docker**。
+    # 远程是**单容器**部署(没有挂 `/var/run/docker.sock`,见 Dockerfile),
+    # 在 `redu-api` 里跑 `docker ps` 只会 `FileNotFoundError`
+    # ⇒ 原写法在 hotspot 侧**每轮固定报一次黄**(「探不到 docker」)。
+    # 假黄同样会训练人忽略整份报告。判据改成**问配置+探端点**:
+    # 配了 `HOT_NEWSNOW_URL` 且那个地址真的能回 HTTP <500 ⇒ 说明容器在、且路由通了
+    # (云端 .env 里它是 `172.22.0.1:4444`,正是宿主 newsnow 的端口)。
+    _newsnow_url = str(getattr(cfg, "hot_newsnow_url", "") or "").strip()
+    if not _newsnow_url:
+        out.append({"name": "newsnow 容器(热榜长尾)", "level": RED,
+                    "detail": "**未配 `HOT_NEWSNOW_URL`** —— hotspot 侧热榜长尾(知乎等)没有数据源;"
+                              "云端应配 `http://172.22.0.1:4444`(宿主 newsnow 容器)"})
+        return out
     try:
-        r = subprocess.run(["docker", "ps", "-a", "--filter", "name=newsnow",
-                            "--format", "{{.Status}}"],
-                           capture_output=True, text=True, timeout=15,
-                           creationflags=winproc.flags())
-        st = (r.stdout or "").strip()
-        add("newsnow 容器(热榜长尾)", bool(st) and st.startswith("Up"),
-            st or "容器不存在 —— 本机 role=hotspot 需要它,且 .env 要配 HOT_NEWSNOW_URL")
+        import requests
+
+        r = requests.get(_newsnow_url, timeout=6)
+        ok = r.status_code < 500
+        # ⚠️ newsnow 根路径可能回 404(它的 API 在子路径) —— "<500" 就算"服务在听",
+        #   与 WeRSS 那条同一口径(探活只问"容器活着没",不问"这个路径对不对")。
+        out.append({"name": "newsnow 容器(热榜长尾)",
+                    "level": GREEN if ok else RED,
+                    "detail": f"{_newsnow_url} → HTTP {r.status_code}"})
     except Exception as exc:  # noqa: BLE001
         out.append({"name": "newsnow 容器(热榜长尾)", "level": YELLOW,
-                    "detail": f"探不到 docker:{type(exc).__name__}"})
+                    "detail": f"连不上 {_newsnow_url}:{type(exc).__name__}"})
     return out
 
 
@@ -525,7 +574,17 @@ def check_xhs_accounts() -> list[dict]:
         from config.settings import get_settings
 
         from app.services import xhs_page_source as xp
+        from app.services.role_scope import browser_capable
 
+        # ★★ **2026-12-08:云端判据换成「账号池里有没有能取的凭据」**。
+        # 原判据只看 `XHS_BROWSER_PROFILES`(浏览器档案)—— 云端清单里**本来就没有档案**
+        # (没有 Chromium 可开),照原样会固定报「一个档位都没配 ⇒ 这条链不会产出」——
+        # **假红**,而实际上协议路正在用 `data/xhs_session_*.json` 里的成套凭据跑。
+        # ⇒ 无浏览器时改看池:协议路只认 `COOKIE_KINDS`(`session_file`/`cookie_store`/`env`,
+        #    见 `xhs_accounts`),把"要人处理(human)"和"在冷却(wait)"照旧分开报 ——
+        #    这两类的动作完全不同(前者要人、后者只能等),别混成一句"号有问题"。
+        if not browser_capable():
+            return _xhs_pool_row()
         profs = xp._profiles(get_settings())
         names = [p.name for p in profs]
         if not names:
@@ -566,6 +625,52 @@ def check_xhs_accounts() -> list[dict]:
                  "detail": f"检查失败:{type(exc).__name__}: {str(exc)[:100]}"}]
 
 
+def _xhs_pool_row() -> list[dict]:
+    """**无浏览器实例**的小红书账号行(2026-12-08):按**账号池**判,不按浏览器档案判。
+
+    ⚠️ 判据与分类**只许复用** `xhs_accounts` 那一份:它已经把每一条登记**互斥且穷尽**
+    地分成 `usable` / `wait` / `human` / `shadowed`(见 `classify` 的注释 ——
+    两处各判各的曾经"打架"过:摘要说可用 2 个、体检说一个都不能用)。
+    ⇒ 这里只做**翻译**(池的结论 → 一行红/黄/绿),不再自己判状态。
+
+    ⚠️ 只看 `COOKIE_KINDS`:协议路能用的来源就只有那几类(`session_file`/
+    `cookie_store`/`env`)。`profile_dir` 在云端是**取不到 cookie 的空壳**
+    (`cookie_of()` 对它回空),把它算进"可用号"就是假绿。
+    """
+    from app.services import xhs_accounts as pool
+
+    rows = [r for r in pool.snapshot() if r.get("kind") in pool.COOKIE_KINDS]
+    if not rows:
+        return [{"name": "小红书账号", "level": YELLOW,
+                 "detail": "**本实例无浏览器(云端),且池里没有任何可用的协议凭据** —— "
+                           "协议路没有号可取。修法:把 `data/xhs_session_<档案>.json` "
+                           "(成套 cookie+ssk,由 `tools/xhs_browser_login.py` 导出)"
+                           "传到本实例的 `data/` 下"}]
+
+    human = [r for r in rows if pool.classify(r) == pool.CLS_HUMAN]
+    if human:
+        who = "、".join(str(r.get("label") or r.get("key")) for r in human)
+        return [{"name": "小红书账号", "level": RED,
+                 "detail": f"{len(human)}/{len(rows)} 个协议凭据**需要人工处理**"
+                           f"(游客档/已过期/被限/要过验证):{who} —— "
+                           f"云端无浏览器可重导,须**人工导出新凭据再上传**"}]
+
+    wait = [r for r in rows if pool.classify(r) == pool.CLS_WAIT]
+    if wait:
+        who = "、".join(
+            f"{r.get('label') or r.get('key')}(还有约 {int(r.get('cooldown_min') or 0)} 分钟)"
+            for r in wait)
+        return [{"name": "小红书账号", "level": YELLOW,
+                 "detail": f"{len(rows)} 个协议凭据,**{len(wait)} 个在冷却中**:{who} —— "
+                           f"这一类**只需等**(越试越久),**别重导、别重试**"}]
+
+    good = [str(r.get("label") or r.get("key")) for r in rows
+            if pool.classify(r) == pool.CLS_USABLE]
+    return [{"name": "小红书账号", "level": GREEN,
+             "detail": f"{len(rows)} 个协议凭据(可用 {len(good)}:{'、'.join(good)}),"
+                       f"没有待处理的(云端无浏览器,档案类登记不计入)"}]
+
+
 def _xhs_cooling_by_name(profs, norm) -> list[tuple[str, int]]:
     """把"池子里在冷却的档案"翻译成 `[(档案名, 剩余分钟), ...]`。
 
@@ -595,7 +700,22 @@ _XHS_PROTO_LABEL = "小红书 · 协议凭据(纯协议采集用的那份)"
 
 
 def _xhs_reheal(db) -> str:
-    """小红书凭据失效时,**从浏览器档案自动重导**一次。返回一句人话。"""
+    """小红书凭据失效时,**从浏览器档案自动重导**一次。返回一句人话。
+
+    ★★ **2026-12-08 分叉**:`export_from_profile` 读的是**本机的浏览器档案**
+    (`data/<档案目录>`,Chromium 的 Cookie 库)。云端(`hotspot` 容器,**Linux,
+    没有浏览器**)既没有档案也没有 Chromium ⇒ 到这里必然抛异常,而报出来的是
+    「自动重导失败:FileNotFoundError」—— 那会让人去查"档案是不是丢了",
+    而真相是**这台机器上根本没有档案这条路**。
+    ⇒ 无浏览器时不尝试重导,直接给出**云端唯一可行的修法**(人工把成套凭据
+    `data/xhs_session_<档案>.json` 传上去 —— 它才是协议路真正读的东西)。
+    """
+    from app.services.role_scope import browser_capable
+
+    if not browser_capable():
+        return ("**本实例无浏览器档案**(云端不含 Chromium)⇒ 不做自动重导;"
+                "修法:人工把 `data/xhs_session_<档案>.json` 传到本实例的 `data/` "
+                "(那份成套凭据 cookie+ssk 才是协议路真正读的东西)")
     try:
         from app.services.xhs_cookie_export import export_from_profile
 
@@ -735,6 +855,21 @@ def _kuaishou_row(db) -> dict:
     from app.db.models import RunRecord
 
     name = "快手(跨平台热度)"
+    # ★★ **2026-12-08:无浏览器的实例(云端)不看"失败:kuaishou"**。
+    # 快手的**唯一取数路**是 MediaCrawler(要真浏览器),云端没有 ⇒
+    # `resource_presence` 每轮都会**如实**把它记进 `失败:`(见
+    # `resource_presence._crawl_platform` 那段"这不是『快手没人推』")。
+    # 但那是**已知的、永久的能力缺口**,不是"登录态失效要人扫码" ——
+    # 按旧判据报红 + 叫人 `cdp_ks_user_data_dir` 扫码,是**给错动作**
+    # (云端根本没有那个档案目录)。⇒ 直接按"本实例不监控快手"报一行说明。
+    from app.services.role_scope import browser_capable as _has_browser
+
+    if not _has_browser():
+        return {"name": name, "level": GREEN,
+                "detail": "**本实例无浏览器(云端)** ⇒ 快手只有 MediaCrawler 一条取数路,"
+                          "该平台已从本实例的 `PRESENCE_PLATFORMS` 剔除,"
+                          "运行记录里的 `失败:kuaishou` 是**已知能力缺口,不是故障**;"
+                          "要监控快手只能在本机(wechat 侧)跑"}
     try:
         row = db.scalars(select(RunRecord).where(RunRecord.kind == "resource_presence")
                          .order_by(RunRecord.started_at.desc()).limit(1)).first()
@@ -927,7 +1062,17 @@ def _douyin_reheal(db) -> str:
     ⚠️ **这是这三家里唯一能做到"自动接回"的** —— 因为抖音的登录态活在
     MediaCrawler 的 Chrome 档案里(`cdp_dy_user_data_dir`),档案只要还登着,
     重新导一次就能接上,**不用人去点**。微博/知乎没有档案来源,做不到。
+
+    ★★ **2026-12-08 分叉**:云端(hotspot 容器)没有浏览器/档案 ⇒
+    `export_from_profile` 必失败,而报出来是「自动重导失败:FileNotFoundError」——
+    会把人引去查"档案是不是丢了"。无浏览器时直接说清**唯一可行的修法**。
     """
+    from app.services.role_scope import browser_capable
+
+    if not browser_capable():
+        return ("**本实例无浏览器档案**(云端不含 Chromium)⇒ 不做自动重导;"
+                "修法:人工重粘抖音 Cookie(`tools/douyin_export_cookie.py` 需在有档案的"
+                "本机跑),或用带完整登录态(含 `UIFID`/`ttwid`)的 jar 替换 `user_cookies`")
     try:
         from app.services.douyin_cookie_export import export_from_profile
 
@@ -1211,10 +1356,40 @@ def _partial_failures(detail: str) -> list[str]:
     return out
 
 
-def check_chains(db, days: int = 3) -> list[dict]:
+def _chain_runs_remotely(kind: str, declared_remote: bool, role: str) -> bool:
+    """`CHAINS` 的 `remote` 标记**按本实例角色**求值 ⇒ 到底该不该看本机记录。
+
+    ★★ 2026-12-08 补:标记原来是一刀切的 —— 只要写了 `remote`,**任何实例**都报
+    「跑在远程」。这在 wechat 侧是对的,但 `check_chains` 的 CLI 也可能在 hotspot
+    侧被执行(排查时最常干的事),那时 `douyin_leads`/`resource_presence` 明明
+    **就跑在本机**,却被报成"看不到它的记录" —— 描述与事实相反。
+    ⇒ 归属判定**复用** `role_scope` 那一份(别再抄第三份映射):
+      · 本实例角色就是那条链的归属侧 ⇒ **本地判**(它有记录、红黄绿都算数);
+      · 否则(含 `all`/`both` 单机) ⇒ 按标记报"跑在对端"。
+    ⚠️ `KIND_SECTION` 里**没有登记**的 kind(`hotspot_agent` / `quark_kouling`)保持
+    静态标记 —— 那些链的归属本来就不由本模块定义,别在这里猜。
+    """
+    if not declared_remote:
+        return False
+    if role in ("all", "both", ""):
+        return False
+    from app.services.role_scope import KIND_SECTION, SECTION_ROLE
+
+    section = KIND_SECTION.get(kind)
+    owner = SECTION_ROLE.get(section) if section else None
+    if owner is None:
+        return True
+    return owner != role
+
+
+def check_chains(db, days: int = 3, settings=None) -> list[dict]:
     """③ 产出层:每条链最近几次运行的产出(判据取自运行记录的 detail)。"""
     import re
 
+    from config.settings import get_settings
+
+    _st = settings if settings is not None else get_settings()
+    _role = (getattr(_st, "scheduler_role", "all") or "all").strip().lower()
     out: list[dict] = []
     for entry in CHAINS:
         label, kind, metric = entry[0], entry[1], entry[2]
@@ -1225,7 +1400,9 @@ def check_chains(db, days: int = 3) -> list[dict]:
         # hotspot 之后,本机那条 10-10 的记录**永远不会再更新**,于是被判成
         # 「🟡 最近 141h 前」并带出**过时的修法**(叫人去装 ADBKeyboard)。
         # 按定义,`remote` 就是"跑在远程、本机库看不到它的运行记录" ⇒ 本地行一律不算证据。
-        if side == "remote":
+        # ★ 2026-12-08:标记按**本实例角色**求值(见 `_chain_runs_remotely`)——
+        #   归属侧实例要看自己的记录,别把"跑在本机"写成"看不到"。
+        if _chain_runs_remotely(kind, side == "remote", _role):
             #: 把 `desc` 一并带出来 —— 远程侧的链**没法用本机记录判产出**,那这份报告
             #: 至少得告诉读的人**上哪儿看**(夸克口令那条的 `desc` 就写着本机观测口
             #: 是 `quark_link_pull`)。否则"跑在远程"之后就没有下文了。
@@ -1698,16 +1875,20 @@ def check_weread_list_rotation(db, rounds: int = 3) -> list[dict]:
     return [{"name": name, "level": RED, "detail": f"{shape} ⇒ {action}{extra}"}]
 
 
-def collect_sections(db) -> list[tuple[str, list[dict]]]:
+def collect_sections(db, settings=None) -> list[tuple[str, list[dict]]]:
     """跑完三层检查,返回 [(小标题, 结果列表)]。**只读**。调用方负责渲染/推送。
 
     ⚠️ ② 凭证层**不只是列 Cookie**,还有 `check_list_sources`(逐个列表源验活)——
     10-02 起 `wemp` 失效 4 天、报告上却一行都没有,就是缺了这一段。
+
+    `settings` 传下去是为了**同一份角色**:`check_chains` 的 remote 标记按实例角色
+    求值(见 `_chain_runs_remotely`)—— 若这里用全局单例、调用方用替身,
+    两边判出来的"该看谁的记录"会不一致。
     """
-    return [("依赖(容器/库/venv/档案)", check_dependencies() + check_leaked_browsers()),
+    return [("依赖(容器/库/venv/档案)", check_dependencies(settings) + check_leaked_browsers()),
             ("凭证(Cookie 在不在 / 源活不活)", check_credentials(db) + check_list_sources(db)),
             ("产出(最近几次真跑出来的东西)",
-             check_chains(db) + check_read_num_coverage(db)
+             check_chains(db, settings=settings) + check_read_num_coverage(db)
              + check_weread_list_rotation(db)
              #: ★ **低频作业的连续失败**(2026-11-23):`check_collect_failures` 要求
              #: 24h 内失败 ≥3 次,每天一轮的作业**永远凑不满** ⇒ `pan_self_check`
@@ -1739,7 +1920,9 @@ def chain_report_tick(settings=None) -> int:
         return 0
     db = get_session_local()()
     try:
-        text = render(collect_sections(db))
+        # ★ 2026-12-08:把 `settings` 一并传下去 —— `check_chains` 的 remote 标记
+        # 按**本实例角色**求值,不传就会用全局单例(与调用方解析出的那份可能不同)。
+        text = render(collect_sections(db, settings))
     finally:
         db.close()
     ok = FeishuClient(hook, settings.feishu_secret).send(

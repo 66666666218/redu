@@ -267,6 +267,28 @@ def _try_protocol(keywords: list[str], session, stats: dict | None = None,
 _PROBE_KEY = "douyin_browser_probe_until_{uid}"
 
 
+#: 无浏览器实例上的统一说辞 —— 每一处抛错都带上它,免得"线索 0 条"被读成
+#: "抖音没人推"。措辞点明两件事:①这是**如实失败**;②动作是**补配置/补号**,
+#: 不是去开一个这里根本没有的浏览器。
+_BROWSERLESS_NOTE = ("本实例(hotspot/云端)没有浏览器:纯协议是唯一取数路,"
+                     "CDP/MediaCrawler 兜底在这里不存在")
+
+
+def _browser_capable() -> bool:
+    """本实例有没有**浏览器取数能力**(CDP 与 MediaCrawler 都需要真浏览器)。
+
+    ★★ 2026-12-08 抖音线索**迁云端**(`role_scope.KIND_SECTION` 已把
+    `douyin_leads`/`douyin_leads_dagua` 归 `hotspot`):远程是 Linux 容器,
+    Dockerfile 明确"纯 requests,无需浏览器",也没有 CDP 档案 ⇒ **纯协议是唯一取数路**。
+
+    判据**只有一份**:`role_scope.browser_capable()`。这里保留薄壳名,是为了
+    测试能打桩(与 `_max_age_ts` 同一条手法),也免得调用方各自抄一遍 `sys.platform`。
+    """
+    from app.services.role_scope import browser_capable
+
+    return browser_capable()
+
+
 def _browser_probe_allowed(session, user_id: int = 1) -> bool:
     """验证冷却期内,**这一轮还允不允许开浏览器兜底**?
 
@@ -409,6 +431,9 @@ def _collect(platform: str, keywords: list[str], session=None,
     """
     cooldown = False
     route: list[str] = []
+    #: ★★ 2026-12-08 云端(hotspot)适配:本实例有没有浏览器决定「能不能回落」。
+    #: 只算一次,后面协议弱/空的处置与取数路选择都以它为准。
+    has_browser = _browser_capable()
 
     def _done(rows: list[dict], source: str) -> tuple[list[dict], str]:
         """统一出口:把走过的路写进 `stats`,再原样返回 `(rows, source)`。"""
@@ -443,6 +468,39 @@ def _collect(platform: str, keywords: list[str], session=None,
                     search_window.extend(keywords)
                 route.append("协议")
                 return _done(rows, "协议")
+            #: ★★ 2026-12-08 **无浏览器云端的分叉**(见 `_browser_capable`)。
+            #: 原来这三条分支一律"回落浏览器";云端没有浏览器,若照样下落到浏览器路,
+            #: 只会撞到硬失败,**反而把已经拿到的一批弱结果作废** —— 而云端单发实测
+            #: "1/1 词命中、13 条"本身就是正常形态。判据按**证据强度**分两级:
+            #:   · `err` 非空(协议**抛错**,如 verify_check/need_login)⇒ **即使有弱结果也抛**:
+            #:     抛错说明登录态/风控状态本身坏了,拿残批去推等于把"号坏了"写成"没人推";
+            #:   · `few`(有结果但命中词 < 半)/ `空`(0 条没报错)⇒ **接受并如实标注**,
+            #:     这两类在云端是"尽力了"的读数,进运行记录让人看见,而不是每天 failed。
+            if not has_browser:
+                if err is not None:
+                    route.append(f"协议失败({getattr(err, 'kind', '?')})")
+                    logger.warning("抖音纯协议失败(kind=%s),本实例无浏览器可回落:%s",
+                                   getattr(err, "kind", "?"), str(err)[:160])
+                    #: ⚠️ 必须冒到 `run_douyin_leads` 记 failed —— 这是**如实失败**,
+                    #: 不是"抖音没人推"。文案点明"没有浏览器可回落",别让人去找兜底。
+                    from app.services import mediacrawler_source as _mc
+
+                    raise _mc.MediaCrawlerError(
+                        f"{_BROWSERLESS_NOTE}(协议路 kind={getattr(err, 'kind', '?')}):"
+                        f" {str(err)[:200]}") from err
+                if search_window is not None:
+                    search_window.extend(keywords)
+                if few:
+                    route.append(f"协议弱{hit}/{total}(无浏览器可回落,已采用)")
+                    logger.warning("抖音纯协议**只有 %d/%d 个词有结果**(共 %d 条)"
+                                   "—— 本实例无浏览器可回落,该批已采用(不判失败)",
+                                   hit, total, len(rows))
+                else:
+                    route.append("协议空(无浏览器可回落)")
+                    logger.warning("抖音纯协议**一条都没搜到**(没报错)—— 本实例无浏览器"
+                                   "可回落,按空成功上账;若连续多轮,先查限流"
+                                   "(见 doc/抖音纯协议-链路拆解.md §5)")
+                return _done(rows, "协议")
             if err is not None:
                 route.append(f"协议失败({getattr(err, 'kind', '?')})")
                 logger.warning("抖音纯协议失败(kind=%s),回落浏览器:%s",
@@ -465,7 +523,21 @@ def _collect(platform: str, keywords: list[str], session=None,
             #: 同期还能一轮拿 25~30 条 ⇒ 触发风控的是**协议那种机器人形状的请求**。
             #: 关掉它 = 回到「真人形状的本地 Edge + 已登录档案」,与小红书同一条路。
             route.append("协议关")
-            logger.info("抖音:纯协议已关闭(DOUYIN_LEADS_USE_PROTOCOL=false)—— 走本地浏览器")
+            if has_browser:
+                logger.info("抖音:纯协议已关闭(DOUYIN_LEADS_USE_PROTOCOL=false)"
+                            "—— 走本地浏览器")
+            else:
+                #: ★★ 2026-12-08:云端(Dockerfile 明确"纯 requests,无需浏览器")上把协议
+                #: 关掉 = **整条链没有任何取数路**。这不是"抖音没人推",是配置错误 ——
+                #: 必须抛,不能静默回 0(本仓母题:静默失败 = 假成功)。
+                route.append("协议关(云端无浏览器可取数)")
+                logger.error("抖音:纯协议已关闭而本实例无浏览器 —— 本条链没有取数路,"
+                             "请确认 DOUYIN_LEADS_USE_PROTOCOL=true")
+                from app.services import mediacrawler_source as _mc0
+
+                raise _mc0.MediaCrawlerError(
+                    f"{_BROWSERLESS_NOTE}:DOUYIN_LEADS_USE_PROTOCOL 被关闭,"
+                    "本实例又没有浏览器可回落 ⇒ 整条线索链没有取数路")
         #: 协议层刚撞过 `verify_check` 时,浏览器兜底**不能每轮都打**(探针也会加重风控)。
         from app.services import douyin_protocol_source as dps
 
@@ -477,7 +549,9 @@ def _collect(platform: str, keywords: list[str], session=None,
     #: 打开搜索页读 DOM。实测同一个号同一条 cookie:MediaCrawler 路 **0 条**、
     #: CDP 路 **16 条**(`webdriver=false`)⇒ 卡住的是**自动化形态**,不是账号/IP。
     #: ⚠️ 失败**必须留痕**并回落 —— 静默回落会让"CDP 挂了"读成"抖音没人推"。
-    if platform == "douyin":
+    #: ★★ 2026-12-08 **云端不跑这一段**:CDP 要一个真浏览器(云端容器里没有,
+    #: 也没有可接管的档案)⇒ 在这里空跑只会在日志里造一次**假失败**。
+    if platform == "douyin" and has_browser:
         from config.settings import get_settings as _gs
 
         _s = _gs()
@@ -509,6 +583,18 @@ def _collect(platform: str, keywords: list[str], session=None,
                 route.append(f"CDP失败({type(exc).__name__})")
                 logger.warning("抖音CDP 路失败(%s),回落 MediaCrawler:%s",
                                type(exc).__name__, cdp_verdict[:180])
+    #: ★★ 下面整段都是**浏览器兜底**。云端没有浏览器 ⇒ **不再往里走**:
+    #: 走到这里说明协议路已经失败(抛错已在上面处理),此时正确动作是**如实失败**,
+    #: 而不是让 MediaCrawler 在 Linux 上抛一句"工具未安装",或被误读成"没人在推"。
+    #: ⚠️ 这里**不做冷却探针判断**:冷却的意义是"别打协议",而云端没有"真人形状的
+    #: 浏览器那一跳"可试,探针标记写了也没人读。
+    if not has_browser:
+        route.append("无浏览器可兜底")
+        from app.services import mediacrawler_source as _mc1
+
+        raise _mc1.MediaCrawlerError(
+            f"{_BROWSERLESS_NOTE};平台 {platform} 本轮没有可用取数路"
+            f"(路={'→'.join(route) or '-'})")
     if cooldown and not _browser_probe_allowed(session, user_id):
         logger.warning("抖音验证冷却中且本窗口已探过浏览器 —— 本轮不再打"
                        "(动作是等;反复探针只会延长风控)")

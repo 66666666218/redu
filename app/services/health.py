@@ -54,9 +54,14 @@ def _last_data_age(db: Session, user_id: int, section: str) -> float | None:
         ts = db.scalar(select(func.max(WechatArticle.created_at)).where(
             WechatArticle.user_id == user_id))
     elif section == "pan":
-        # 三条资源链**任一**有新数据就算新鲜(群转存 / 扫盘 / 公开平台发现)。
+        # 资源链**任一**有新数据就算新鲜(群转存 / 扫盘 / 公开平台发现 / 抖音线索)。
         # ⚠️ 必须**先滤掉 None 再 max** —— 空表返回 None,直接 max 会 None>None 报 TypeError
-        from app.db.models import DiscoveredPanLink, XunleiGroupShare, XunleiResource
+        # ★ 2026-12-08 补 `DouyinLead.found_at`:线索链已上云(`role_scope.KIND_SECTION`),
+        #   远程库的 `xunlei_*` 两表**恒 0 行**(它是 wechat 侧的链),只按原三表取 max
+        #   ⇒ 单机(`all`/`both`)部署下若线索链是唯一有产出的那档,会被误判成
+        #   「从未写入数据」。`_KINDS["pan"]` 本来就含 `douyin_leads`,数据龄也该算上它。
+        #   取 max 不会让陈旧表掩盖新鲜表,所以对两侧都安全。
+        from app.db.models import DiscoveredPanLink, DouyinLead, XunleiGroupShare, XunleiResource
 
         stamps = [
             db.scalar(select(func.max(XunleiGroupShare.synced_at)).where(
@@ -65,6 +70,8 @@ def _last_data_age(db: Session, user_id: int, section: str) -> float | None:
                 XunleiResource.user_id == user_id)),
             db.scalar(select(func.max(DiscoveredPanLink.found_at)).where(
                 DiscoveredPanLink.user_id == user_id)),
+            db.scalar(select(func.max(DouyinLead.found_at)).where(
+                DouyinLead.user_id == user_id)),
         ]
         ts = max([t for t in stamps if t]) if any(stamps) else None
     else:
@@ -302,7 +309,12 @@ def check_optional_containers(settings=None) -> list[str]:
     targets = []
     if getattr(st, "wechat_werss_url", ""):
         targets.append(("WeRSS 列表源", st.wechat_werss_url.rstrip("/")))
-    targets.append(("newsnow 热榜源", "http://127.0.0.1:4444"))
+    # ★★ 2026-12-08:地址**不能硬写 `127.0.0.1:4444`** —— 云端是容器部署,newsnow 跑在
+    #   宿主机、容器经网关 `172.22.0.1:4444` 访问(`doc/operations.md` 已记远程配了它)。
+    #   硬写本地回环 ⇒ 远端每轮报一次「newsnow 不可用」的**假红**。
+    #   读配置、缺省才用回环(与 `hot_sources.py` 取数时的兜底同一口径)。
+    _newsnow = str(getattr(st, "hot_newsnow_url", "") or "").strip().rstrip("/")
+    targets.append(("newsnow 热榜源", _newsnow or "http://127.0.0.1:4444"))
     down = []
     for name, base in targets:
         try:

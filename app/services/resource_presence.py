@@ -44,8 +44,32 @@ PLATFORMS = {
 #: 于是每轮"要开浏览器"的平台从 4 个降到 **3 个**(小红书/快手/贴吧)。
 API_PLATFORMS = frozenset({"bilibili", "weibo"})
 
+#: ★★ **有纯协议取数路、不需要浏览器**的平台(2026-12-08,抖音/小红书上云时补)。
+#: · `xiaohongshu`:`xhs_protocol_source`(XYS_ 签名,见 `doc/小红书与抖音-遥测与发包原理`);
+#: · `tieba`:`aiotieba.search_global`(匿名可搜);
+#: · `weibo`/`bilibili` 已在 `API_PLATFORMS`。
+#: ⚠️ **`kuaishou` 不在里面** —— 它只有 MediaCrawler 一条路(必须真浏览器)。
+PROTOCOL_PLATFORMS = frozenset({"xiaohongshu", "tieba", "weibo", "bilibili"})
+
+#: 只剩 MediaCrawler 一条路的平台(= 平台全集 − 有协议路的那些)。
+BROWSER_ONLY_PLATFORMS = frozenset(PLATFORMS) - PROTOCOL_PLATFORMS
+
 # B站 风控**按频率**(连发即 -352),所以逐词之间要隔开(与 cross_accounts 同一套口径)
 _BILI_GAP = 4.0
+
+
+def _browser_capable() -> bool:
+    """本实例有没有**浏览器取数能力**(CDP / 页面渲染 / MediaCrawler 都需要真浏览器)。
+
+    ★★ 2026-12-08 热度采集**迁云端**(`role_scope.KIND_SECTION` 把
+    `resource_presence`/`resource_presence_bili` 归 `hotspot`):远程 Linux 容器
+    **纯 requests、无浏览器** ⇒ 小红书/贴吧只能走纯协议,快手**没有取数路**。
+
+    判据**只有一份**:`role_scope.browser_capable()`;这里保留薄壳名只为可打桩。
+    """
+    from app.services.role_scope import browser_capable
+
+    return browser_capable()
 
 
 def _xhs_egress_guard() -> bool:
@@ -256,6 +280,23 @@ def _crawl_platform(plat: str, names: list[str], session=None) -> list[dict]:
                 "`tools/xhs_guest_probe.py` 确认回 `-101`。"
                 "⚠️ **不要**靠换号/重登绕过 —— 那是同一条出口。")
 
+        if not _browser_capable():
+            #: ★★ 2026-12-08 **云端直走纯协议**(抖音/小红书上云,`KIND_SECTION` 已把
+            #: `resource_presence` 归 `hotspot`)。CDP 要本机浏览器、页面路要 Playwright
+            #: 自己开浏览器,云端一件都没有 ⇒ 在这里空跑只会造一次假失败。
+            #: ⚠️ **协议路失败必须显形**(带 `kind`),别把"号坏了"读成"小红书没人推"。
+            from app.services import xhs_protocol_source as _xp
+
+            try:
+                return _xp.search(names, session=session)
+            except _xp.XhsProtocolError as exc:
+                raise MediaCrawlerError(
+                    "xiaohongshu:**本实例(hotspot/云端)没有浏览器,纯协议是唯一取数路** "
+                    f"—— 协议路失败 kind={getattr(exc, 'kind', '?')}: {str(exc)[:140]}。"
+                    "这不是『小红书没人推』;动作取决于 kind(need_login ⇒ 上传新凭据,"
+                    "其余 ⇒ 等冷却)。"
+                ) from exc
+
         # ★★★ **CDP 路优先**(2026-10-16 用户拍板:「**接 CDP 路**」+「**每轮 1~2 词**」)。
         # 它排在页面路**前面**的理由:CDP 路**用真人开着的那个浏览器**(脚本只
         # `connect_over_cdp` 接管),实测 `navigator.webdriver=False`;
@@ -347,6 +388,16 @@ def _crawl_platform(plat: str, names: list[str], session=None) -> list[dict]:
             raise MediaCrawlerError(
                 f"xiaohongshu:纯协议与页面渲染**两条路都失败** —— 页面路:{str(exc)[:110]}"
             ) from exc
+    if plat == "kuaishou" and not _browser_capable():
+        #: ★★ 2026-12-08:快手只有 MediaCrawler 一条路(没有协议路)。
+        #: 云端没有浏览器 ⇒ **如实失败**(平台名进 `failed`,而不是静默 0 条被读成
+        #: "快手没人推")。⚠️ 别在这里 `return []` —— 那是本仓最忌讳的假阴性。
+        from app.services.mediacrawler_source import MediaCrawlerError
+
+        raise MediaCrawlerError(
+            "kuaishou:**本实例(hotspot/云端)没有浏览器,而快手只有 MediaCrawler 一条路** "
+            "⇒ 该平台在云端无取数能力。若要继续监控快手,只能在本机(wechat 侧)跑,"
+            "或补一条纯协议路(目前没有)。这不是『快手没人推』。")
     if plat == "bilibili":
         from app.services.cross_accounts import search_bilibili_videos
 
@@ -373,10 +424,25 @@ def _crawl_platform(plat: str, names: list[str], session=None) -> list[dict]:
 
         from config.settings import get_settings
 
-        if getattr(get_settings(), "tieba_prefer_protocol", True):
+        _prefer = bool(getattr(get_settings(), "tieba_prefer_protocol", True))
+        _can_browse = _browser_capable()
+        if not _can_browse and not _prefer:
+            #: ★★ 2026-12-08:云端没有浏览器,协议被显式关掉 = 这条平台没有取数路。
+            #: 必须抛,不能落到 `mc.crawl` 换回一句"工具未安装"的假失败。
+            raise MediaCrawlerError(
+                "tieba:**本实例(hotspot/云端)没有浏览器,而 TIEBA_PREFER_PROTOCOL 被关闭** "
+                "⇒ 贴吧在云端没有取数路。请确认 TIEBA_PREFER_PROTOCOL=true。"
+                "这不是『贴吧没人推』。")
+        if _prefer:
             try:
                 return tieba_search.search(names, rn=50, with_detail=True)
             except tieba_search.TiebaSearchError as exc:
+                if not _can_browse:
+                    #: 云端没有浏览器可回落 ⇒ 协议失败必须显形(带 kind),不许静默吞。
+                    raise MediaCrawlerError(
+                        "tieba:**本实例(hotspot/云端)没有浏览器,纯协议是唯一取数路** "
+                        f"—— 协议失败 kind={exc.kind}: {str(exc)[:140]}。"
+                        "这不是『贴吧没人推』。") from exc
                 logger.warning("贴吧纯协议失败(%s),回落 MediaCrawler:%s",
                                exc.kind, str(exc)[:140])
     from app.services import mediacrawler_source as mc
@@ -385,16 +451,30 @@ def _crawl_platform(plat: str, names: list[str], session=None) -> list[dict]:
 
 
 def browser_platforms_of(settings) -> list[str]:
-    """**走浏览器的**平台(MediaCrawler)—— B站不在里面,它有自己的快节奏作业。
+    """**慢节奏作业**(`presence_tick`)该扫的平台 —— B站/微博在快作业里,不归它。
 
     ⚠️ **为什么要拆**(2026-10-07,用户口径「小红书/B站/贴吧能否跟抖音一样两小时一轮」):
     这四个平台的**成本差一个数量级**:
-      · **B站**走公开 API(`API_PLATFORMS`),**不开浏览器、无风控**,加密到 2 小时几乎不要钱;
+      · **B站/微博**走公开 API(`API_PLATFORMS`),**不开浏览器、无风控**,加密到 2 小时几乎不要钱;
       · 小红书/快手/贴吧走 MediaCrawler,**每轮各开一次浏览器**(实测小红书单次 157 秒),
         一轮 5–8 分钟。加密到 2 小时 ⇒ 12 轮/天 ≈ **1~1.5 小时浏览器自动化 + 风控暴露 ×12**。
-    ⇒ 拆成两条:B站每 2 小时;**那三个保持每天两轮**。
+    ⇒ 拆成两条:B站/微博每 2 小时;**其余保持慢节奏**。
+
+    ★★ 2026-12-08 **名字里的"浏览器"已经不准确了**:GUI 侧小红书/贴吧早已改走纯协议,
+    快手仍是浏览器路。云端(`_browser_capable()` 为假)把 **`BROWSER_ONLY_PLATFORMS`
+    剔掉** —— 否则 `presence_tick` 会拿快手去打一轮必然失败的采集(假失败),
+    而它真正的结局应该在运行记录里**写明"本实例无取数能力"**。
     """
-    return [p for p in platforms_of(settings) if p not in API_PLATFORMS]
+    plats = [p for p in platforms_of(settings) if p not in API_PLATFORMS]
+    if not _browser_capable():
+        dropped = [p for p in plats if p in BROWSER_ONLY_PLATFORMS]
+        plats = [p for p in plats if p not in BROWSER_ONLY_PLATFORMS]
+        if dropped:
+            #: ⚠️ **别静默剔**:这些平台在云端**永远不会被探**,要让人在日志里看得到
+            #: (本仓母题:静默跳过 = 假成功)。
+            logger.warning("热度采集:本实例无浏览器,剔除纯浏览器平台 %s "
+                           "(它们在云端没有取数路)", ",".join(dropped))
+    return plats
 
 
 def merge_hits_by_resource(rows: list[dict], names: list[str]) -> list[dict]:
@@ -441,8 +521,15 @@ def probe(session, user_id: int, settings=None, platforms: list[str] | None = No
     plats = platforms if platforms is not None else platforms_of(settings)
     if not names or not plats:
         return {"status": "empty", "platforms": 0, "items": []}
-    # MediaCrawler 只在**真的要开浏览器**的平台才需要 —— 全是 B站 时它装没装都无所谓
-    ok, why = mc.available() if any(p not in API_PLATFORMS for p in plats) else (True, "ok")
+    # MediaCrawler 只在**真的要开浏览器**的平台才需要 —— 全是 B站/微博 时它装没装都无所谓。
+    #: ★★ 2026-12-08 判据收紧(原:`any(p not in API_PLATFORMS)`):
+    #: 那个写法把**小红书/贴吧**也算成"要浏览器"(它们当时确实只有浏览器路),
+    #: 而云端 MediaCrawler 必然不可用 ⇒ **整轮 no_tool 静默跳过**,连有纯协议路的
+    #: 小红书一起被拖死。现在只在「本实例**有浏览器** 且 配了 BROWSER_ONLY 平台」
+    #: 时才问它 —— 云端(`_browser_capable()` 为假)直接进协议路,这道闸不再误伤。
+    _need_mc = _browser_capable() and any(
+        p in BROWSER_ONLY_PLATFORMS for p in plats)
+    ok, why = mc.available() if _need_mc else (True, "ok")
     if not ok:
         logger.info("跨平台热度跳过:MediaCrawler 不可用(%s)", why)
         return {"status": "no_tool", "platforms": 0, "items": []}

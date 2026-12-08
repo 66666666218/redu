@@ -602,10 +602,19 @@ def _search_with(ck: dict, ssk: bytes, kws: list[str], st, pages: int,
                     _n = _metric_int(ii.get(_k))
                     if _n is not None:
                         metrics[_k] = _n
+                #: ★★ **`xsec_token` 必须带出来**(2026-12-08,为 `demand_watch` 云端
+                #: 协议扫评论)。它**就在同一份响应的 `items[].xsec_token`**里(MediaCrawler
+                #: `core.py` 的 `post_item.get("xsec_token")` 同源),而评论接口
+                #: (`/v2/comment/page`)不带它时,笔记会被挡成「暂时无法浏览」。
+                #: ⚠️ 它**不是**长期标识:会话级令牌,换一次登录就失效 ⇒ **别落库**,
+                #: 只在本轮内存里用。缺了就是空串,调用方按"拿不到"处理。
                 rows.append({"uid": str(user.get("user_id") or ""),
                              "name": str(user.get("nickname") or "")[:60],
                              "url": f"https://www.xiaohongshu.com/explore/{it.get('id')}",
                              "snippet": title[:255], "pan_link": "", "keyword": kw,
+                             "note_id": str(it.get("id") or ""),
+                             "xsec_token": str(it.get("xsec_token") or ""),
+                             "comment_count": metrics.get("comment_count", 0),
                              #: ★ 发布时间(2026-10-29):搜索响应**不一定**给,给了就用;
                              #: 给不了就是 0 ⇒ 推送侧新鲜度闸门按"不知道"处理。
                              "publish_at": int(it.get("time") or nc.get("time")

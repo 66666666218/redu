@@ -19,9 +19,20 @@ from config.settings import Settings
 
 #: 板块 → 归属侧。`wechat` 侧 = 公众号 + 闲鱼 + 网盘资源链(`pan` 只出现在健康页,
 #: 没有独立的调度板块,但它对应的 `xunlei_*` / `pan_discovery` 作业确实在 wechat 侧跑)。
+#: ★★ 2026-12-08:抖音/小红书**协议路上云**后,这两个板块归 `hotspot`。
+#:   抖音早就在远程(`douhot`);小红书此前因「必须登录+出口绑 IP」留在本机,
+#:   当天实测「云端跑代码 + 出口经反向隧道回本机家宽」单发 13 条通过 ⇒ 可以上云。
+#:   ⚠️ `xiaohongshu` 一旦登记,`section_allowed` 就会真拦 —— 本机(wechat 角色)
+#:   将不再采它(这正是迁移的目的:同一个号不做两套脚本请求)。
 SECTION_ROLE = {
     "wechat": "wechat", "xianyu": "wechat", "pan": "wechat",
     "weibo": "hotspot", "douhot": "hotspot", "baidu": "hotspot",
+    "xiaohongshu": "hotspot",
+    #: ⚠️ **不是可调度板块**,只为 `KIND_SECTION` 提供一个"整个热点侧"的归属 key ——
+    #: `douyin_leads` 这类跨板块作业(协议路同时服务抖音/小红书/热榜)没有单一真实板块可挂,
+    #: 而 `douyin_peer` 虽属抖音业务却**留本机**(见下方 KIND_SECTION)。
+    #: 与 `"wechat": "wechat"`(既是板块名也是侧名)同一种写法,两边对称。
+    "hotspot": "hotspot",
 }
 
 #: **运行记录 kind → 板块**。`runs.kind` 比 `user_schedules.section` 细
@@ -31,9 +42,38 @@ KIND_SECTION = {
     "weibo": "weibo", "douhot": "douhot", "baidu": "baidu",
     "xianyu": "xianyu", "xianyu_deep": "xianyu",
     "wechat": "wechat", "wechat_listen": "wechat", "wechat_sync": "wechat",
-    "douyin_leads": "wechat",       # 与本机 CDP 档案/登录态绑定(见 scheduler.build_jobs 的归属注释)
-    "douyin_leads_dagua": "wechat",
+    #: ★★ 2026-12-08 起抖音线索/大瓜/对标号需求扫描/资源存在性**都归 hotspot**:
+    #:   线索链的取数面(纯协议)已实测可在云端跑通(单发 13 条),CDP/MediaCrawler
+    #:   兜底在 Linux 上会**如实跳过**而不是静默兜圈;热榜表(微博/百度热搜)也在远程。
+    "douyin_leads": "hotspot",
+    "douyin_leads_dagua": "hotspot",
+    #: 需求名监控(抖音协议 + 小红书)主线可上云;小红书段随协议路上云。
+    "demand_watch": "hotspot", "demand_digest": "hotspot",
+    "dagua_hot": "hotspot",
+    "resource_presence": "hotspot", "resource_presence_bili": "hotspot",
+    #: ⚠️ 这两条**仍留本机**:`douyin_peer` 显式要本机 CDP 浏览器(读主页作品);
+    #: `quark_link_pull` 读远程库写本机库,抖音卡在本机渲染前要靠它把链拉回来。
+    "douyin_peer": "wechat",
+    "quark_link_pull": "wechat",
 }
+
+
+def browser_capable() -> bool:
+    """本实例有没有**浏览器取数能力**(CDP / Playwright 页面渲染 / MediaCrawler 都要真浏览器)。
+
+    ★★ 2026-12-08 引入(抖音/小红书协议路上云时):分体部署后两侧的能力**硬不同** ——
+    `wechat` 侧是本机 Windows(有 Edge、有档案);`hotspot` 侧是 Linux 容器,
+    Dockerfile 明确"纯 requests,无需浏览器"。凡是要问"能不能开浏览器/回落浏览器"的地方,
+    **只许问这里** —— 与 `SECTION_ROLE` 同一个理由:同一判据散落三份,改漏一处就是静默的
+    假失败(无浏览器时回落一句句都变成"工具未安装"的假理由)。
+
+    ⚠️ 判**平台**,不判配置:`DOUYIN_CDP_ENABLED` / `XHS_PREFER_PAGE` 是"本地要不要用"
+    的开关,而平台上根本没有浏览器是硬约束 —— 把两者混在一起会让"关掉 CDP"看起来
+    像"没浏览器"。
+    """
+    import sys
+
+    return sys.platform == "win32"
 
 
 def section_allowed(section: str, settings: Settings) -> bool:

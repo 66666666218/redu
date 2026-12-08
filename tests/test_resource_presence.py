@@ -371,12 +371,20 @@ def test_probe_raises_when_every_platform_fails(session, monkeypatch) -> None:
         raise mc.MediaCrawlerError(f"{plat} 未安装")
 
     from app.services import xhs_page_source as _xhs
+    from app.services import xhs_protocol_source as _xp
 
     def _boom_xhs(kws):
         raise _xhs.XhsPageError("要安全验证")
 
+    #: ★ 2026-12-08:页面路后面**还有一条协议兜底** —— 不桩掉它,本用例会真的发网络请求。
+    #: 本机(wechat 侧)确实有可用凭据,实测那条真路能搜回 30 条 ⇒ 小红书被算成"成功",
+    #: 于是这里根本不是"全平台失败"。单测**一律先桩两条路**,再断言。
+    def _boom_proto(kws, **k):
+        raise _xp.XhsProtocolError("登录已过期", kind="need_login")
+
     monkeypatch.setattr(mc, "crawl", _boom)
-    monkeypatch.setattr(_xhs, "search", _boom_xhs)   # 小红书走的是这条新路
+    monkeypatch.setattr(_xhs, "search", _boom_xhs)          # 小红书第 1 条路
+    monkeypatch.setattr(_xp, "search", _boom_proto)          # 小红书第 2 条路(兜底)
     with pytest.raises(mc.MediaCrawlerError) as ei:
         rp.probe(session, 1, settings=_S())
     assert "全部抓取失败" in str(ei.value)

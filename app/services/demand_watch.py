@@ -2478,12 +2478,29 @@ def scan_xhs(db, user_id: int = 1, settings=None) -> dict:
 
     种子词仍用抖音那套参考作品名;判据与抖音**同一套**(`xhs_demand.stats_from_texts`
     直接复用本模块的归一化与匹配)。频率刻意压得很低:每轮 ≤2 个词、每词 ≤2 篇笔记。
-    """
-    from app.services import xhs_demand as X
 
+    ★★ 2026-12-08 **两条路,按本实例能力选**(`role_scope.browser_capable()`):
+      · **有浏览器**(本机 GUI 侧):CDP 页面路(原来的实现,`_scan_xhs_cdp`);
+      · **无浏览器**(云端 hotspot 侧):纯协议路(`_scan_xhs_protocol`)——
+        搜索用 `xhs_protocol_source`、评论用 `xhs_api.comments`。
+    远端 CDP 不可达时**不再**记一句"跳过"了事 —— 那是"这条链在云端从没跑过"的静默。
+    """
     settings = settings or _settings()
     if not bool(getattr(settings, "demand_xhs_enabled", True)):
         return {"skipped": "disabled"}
+
+    from app.services.role_scope import browser_capable
+
+    if browser_capable():
+        return _scan_xhs_cdp(db, user_id, settings)
+    return _scan_xhs_protocol(db, user_id, settings)
+
+
+def _scan_xhs_cdp(db, user_id: int = 1, settings=None) -> dict:
+    """CDP 页面路(本机一侧;2026-10-30 的原实现,逻辑**逐字保留**)。"""
+    from app.services import xhs_demand as X
+
+    settings = settings or _settings()
     ok, why = X.available(settings)
     if not ok:
         #: CDP 不可达 = 浏览器没开/没登录。**不自己 launch** —— 脚本拉起的浏览器
@@ -2635,6 +2652,167 @@ def scan_xhs(db, user_id: int = 1, settings=None) -> dict:
                       f"小红书 扫{scanned} 命中{flagged_n} 拦{skipped_n} 推{pushed}{age_note}")
     return {"scanned": scanned, "flagged": flagged_n, "pushed": pushed,
             "skipped": skipped_n, "age_stale": age_stale, "age_unknown": age_unknown}
+
+
+def _scan_xhs_protocol(db, user_id: int = 1, settings=None) -> dict:
+    """**云端(hotspot)纯协议版**小红书求/1扫描(2026-12-08)。
+
+    与 `_scan_xhs_cdp` **同一套判据**(`xhs_demand.stats_from_texts` / 主题闸 / 发布时间闸 /
+    `_record_scan` / `push_request`),只有**取数方式**不同:
+
+    | 步骤 | CDP 页面路 | 本路 |
+    |---|---|---|
+    | 搜索 | `xhs_demand.search_notes`(读 `__INITIAL_STATE__`) | `xhs_protocol_source.search` |
+    | 评论 | `xhs_demand.note_comments`(滚 DOM) | `xhs_api.comments(note_id, xsec_token=…)` |
+    | 群聊入口 | `xhs_demand.page_has_group`(读整个 body) | **拿不到**(协议响应里没有该字段) |
+
+    ## 两条**如实**的口径(这两点决定了本路的价值上限,别假装它和 CDP 路等价)
+    1. **`has_group` 恒 False** —— 协议评论响应里没有"群聊入口"字段(页面路的
+       `page_has_group` 是读 body 文本,协议没有 body 可读)⇒ 云端这条链**少掉一类正样本**
+       (实测用户口径「小红书大多都会有加入群聊」)。运行记录里把它单列成 `无群判`,
+       不静默:否则"扫了一堆、一个群都没发现"会被读成"没人挂群"。
+    2. **`xsec_token` 只在本轮内存里用** —— 它随搜索响应一起给(2026-12-08 起
+       `xhs_protocol_source.search` 会带出来),**不落库**(会话级令牌,换登录就失效)。
+
+    ## 失败口径
+    协议路的 `XhsProtocolError` **必须显形**(记 `failed` + `kind`),不许吞成
+    "扫 0 命中 0" —— 那是本仓最忌讳的假阴性。
+    """
+    from app.services import xhs_api, xhs_demand as X, xhs_protocol_source as xp
+
+    settings = settings or _settings()
+    #: 种子词与 CDP 路**完全同一套逻辑**(含 `_rotate_seeds` 的轮转)—— 口径只有一份。
+    xhs_seeds = [w.strip() for w in
+                 str(getattr(settings, "demand_xhs_seed_words", "") or "").split(",")
+                 if w.strip()]
+    seeds = xhs_seeds or [w.strip() for w in
+                          str(getattr(settings, "demand_seed_words", "") or "").split(",")
+                          if w.strip()]
+    if not seeds:
+        return {"skipped": "no_seed_words"}
+    seeds = _rotate_seeds(db, seeds,
+                          int(getattr(settings, "demand_xhs_seeds_per_round", 2) or 2))
+    per_seed = int(getattr(settings, "demand_xhs_notes_per_seed", 2) or 2)
+
+    items: list[dict] = []
+    scanned = flagged_n = skipped_n = no_token = no_group_judged = 0
+    age_stale = age_unknown = 0
+    max_age = int(getattr(settings, "demand_xhs_max_age_days", 3) or 0)
+    min_total = int(getattr(settings, "demand_xhs_min_comments", 8) or 0)
+    try:
+        for kw in seeds:
+            #: ⚠️ 每词**单独搜**(`per_seed` 篇)—— 协议搜索按词发请求,别把两个词塞一次
+            #: (它们的 `search_id`/分页游标是分开的,混在一起会串)。
+            notes = xp.search([kw], session=db, user_id=user_id, pages=1)
+            notes = sorted(notes, key=lambda r: int(r.get("comment_count") or 0),
+                           reverse=True)[:max(1, per_seed)]
+            for idx, note in enumerate(notes):
+                _ts = int(note.get("publish_at") or 0)
+                if max_age > 0 and _ts > 0 and _age_days(_ts) > float(max_age):
+                    age_stale += 1
+                    continue
+                if _ts <= 0:
+                    age_unknown += 1
+                #: 评论太少就别开评论页(省额度也省风控);**每词第一篇照开** ——
+                #: 与 CDP 路同一个理由:群聊型帖子常常评论很少,而"值不值得看"只有开过才知道。
+                if idx > 0 and int(note.get("comment_count") or 0) < max(1, min_total):
+                    continue
+                nid = str(note.get("note_id") or "").strip()
+                token = str(note.get("xsec_token") or "").strip()
+                if not nid:
+                    continue
+                if not token:
+                    #: ★ 缺 `xsec_token` 的评论请求会被挡成「暂时无法浏览」——
+                    #: **单独计数**,别让它混进"评论为空"里(那会把"我们拿不到"读成"没人求")。
+                    no_token += 1
+                    continue
+                try:
+                    raw = xhs_api.comments(nid, xsec_token=token, settings=settings,
+                                           session=db, user_id=user_id)
+                except Exception as exc:  # noqa: BLE001 - 单篇失败不崩整轮,但必须留痕
+                    #: `xhs_api.call` 的异常类叫 `XhsApiError`(它是 `xhs_protocol_source`
+                    #: 那个 `XhsProtocolError` 的**同名兄弟**),两种都收 —— 别按类名写死,
+                    #: 否则换一处调用就把"号坏了"变成未捕获的崩。
+                    no_token += 0
+                    logger.warning("小红书协议评论获取失败 note=%s:%s:%s",
+                                   nid, type(exc).__name__, str(exc)[:120])
+                    continue
+                texts = [str((c or {}).get("content") or "")
+                         for c in (raw.get("comments") or []) if (c or {}).get("content")]
+                #: ★ 协议响应里**没有群聊入口字段** ⇒ `has_group` 恒 False(见 docstring ①)。
+                no_group_judged += 1
+                st = X.stats_from_texts(texts)
+                if not st["total"]:
+                    continue
+                scanned += 1
+                title = str(note.get("snippet") or "")
+                tnames = names_from_title(title)
+                note_name = (tnames[0] if tnames else
+                             (best_tag(title, exclude=str(note.get("name") or ""))
+                              or match_seed(title, seeds)))
+                url = f"https://www.xiaohongshu.com/explore/{nid}"
+                if st["total"] < max(1, min_total):
+                    _record_scan(
+                        db, user_id,
+                        {"aweme_id": nid, "title": title,
+                         "author": note.get("name") or "", "url": url,
+                         "publish_at": _ts},
+                        total=st["total"], ones=st["ones"], demand=st["demand"],
+                        dup=st["dup_ratio"], flagged=False,
+                        why="样本不足", name=note_name,
+                        platform="xiaohongshu", has_group=False)
+                    continue
+                ratio = (st["ones"] + st["demand"]) / st["total"]
+                by_density = (ratio >= float(getattr(settings, "demand_request_density", 0.1) or 0)
+                              and (st["ones"] + st["demand"]) >= 3)
+                by_repeat = (st["dup_ratio"] >= float(
+                    getattr(settings, "demand_repeat_ratio", 0.25) or 0)
+                    and st["total"] >= 10)
+                flagged = bool(by_density or by_repeat)
+                topic_ok = topic_hit(title)
+                _record_scan(
+                    db, user_id,
+                    {"aweme_id": nid, "title": title,
+                     "author": note.get("name") or "", "url": url,
+                     "publish_at": _ts},
+                    total=st["total"], ones=st["ones"], demand=st["demand"],
+                    dup=st["dup_ratio"], flagged=flagged,
+                    why=("求/1密度" if by_density else ("重复评论" if by_repeat else "")),
+                    name=note_name, platform="xiaohongshu", has_group=False)
+                if flagged:
+                    flagged_n += 1
+                    if not topic_ok or not note_name:
+                        skipped_n += 1
+                        continue
+                    items.append({"name": note_name, "desc": title,
+                                  "author": note.get("name") or "",
+                                  "url": url,
+                                  "why": "求/1密度" if by_density else "重复评论",
+                                  "demand": st["demand"], "ones": st["ones"],
+                                  "total": st["total"], "publish_at": _ts})
+    except Exception as exc:  # noqa: BLE001 - 协议层异常不该把整轮带崩
+        logger.exception("小红书协议扫描失败")
+        reason = f"{type(exc).__name__}: {str(exc)[:120]}"
+        _record_run_quiet(db, user_id,
+                          f"小红书[协议] 失败 扫{scanned} {reason}"[:300], status="failed")
+        return {"error": reason, "scanned": scanned}
+
+    db.commit()
+    pushed = len(items) if items and push_request(items, settings, "xiaohongshu") else 0
+    age_note = ""
+    if age_stale:
+        age_note += f" 老{age_stale}"
+    if age_unknown:
+        age_note += f" 无时间{age_unknown}"
+    #: ⚠️ `无群判` / `缺token` 必须单列 —— 见 docstring 的两条如实口径。
+    extra = f" 无群判{no_group_judged} 缺token{no_token}" if no_token else \
+        f" 无群判{no_group_judged}"
+    _record_run_quiet(db, user_id,
+                      f"小红书[协议] 扫{scanned} 命中{flagged_n} 拦{skipped_n} "
+                      f"推{pushed}{age_note}{extra}")
+    return {"scanned": scanned, "flagged": flagged_n, "pushed": pushed,
+            "skipped": skipped_n, "age_stale": age_stale, "age_unknown": age_unknown,
+            "no_group_judged": no_group_judged, "no_token": no_token}
 
 
 def _record_run_quiet(db, user_id: int, detail: str, status: str = "success") -> None:

@@ -604,8 +604,13 @@ def me_is_guest(cookie: dict[str, str], signer: Any, *, sign_format: str = "xyw"
 def adopt_session(t: QrTicket, login_info: dict) -> dict[str, str]:
     """把 `login_info.session` 合进身份 cookie,得到一枚**完整**的登录 cookie。
 
-    ⚠️ 只取 `session`(→ `web_session`);`secure_session`/`ssk` 是**另一类凭据**,
-    不进 cookie 头(页面路会自己带着它们,纯协议用不上)。
+    ⚠️ 这里只处理 **cookie 头**(`session` → `web_session`);
+    `secure_session`/`ssk` 是**另一类凭据**、不进 cookie 头 —— 但**不是说纯协议用不上**:
+    `ssk` 是 `XYS_` 签名 `x6/x7` 的派生源(见 `xhs_xys`),**必须与 cookie 成套保存**
+    (`xhs_accounts` 的 `session_file` 档就是这么存的)。本函数拿不到 ssk 时,
+    协议路会退回 `XYW_` 并回 `461/300011` —— 那只说明**这套凭据不完整**,
+    不是"账号坏了"(★★ 2026-12-08 订正:此前这里写着「纯协议用不上」,与
+    `doc/小红书与抖音-遥测与发包原理-2026-12-02.md` §XYS 的结论冲突)。
     """
     session = str(login_info.get("session") or "")
     if not session:

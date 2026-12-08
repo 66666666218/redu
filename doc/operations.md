@@ -612,7 +612,8 @@ python scripts/wemp_cred.py --check          # 以后想确认还能不能用
 | 公众号监听/候选/续期(`wechat_collect_tick` 等 4 个) | ✅ | — | Cookie 家产家用,搬过去就死 |
 | **闲鱼采集** | ✅ | — | 远程那份**已确认关着** |
 | 微博/抖音/百度热榜 | — | ✅ | 它们的 Cookie 在 VPS 有效 |
-| **资源链**(迅雷扫盘/群采集、抖音线索、网盘发现、跨平台热度) | ✅ | — | 全在本机 |
+| **资源链**(迅雷扫盘/群采集、网盘发现) | ✅ | — | 全在本机(迅雷两张表在远程恒 0 行) |
+| **抖音线索 / 大瓜 / 需求监控 / 跨平台热度** | — | ✅ | ★★ **2026-12-08 上云**(协议路,见 §4j.2);仍留本机的只有 `douyin_peer`(要本机 CDP)与 `quark_link_pull`(链路回传) |
 | 热点侧分析(agent/事件归属/建议结算/窗口) | — | ✅ | |
 | 跨平台对标号发现 / 关键词文章 / 会员续费 / 死号清理 | ✅ | — | |
 | **跨平台共振榜**(`cross_resonance`) | — | ✅ | **2026-10-09 从本机搬过去的**:零本地依赖(纯读库+推飞书),而它数的是**全平台**共振 —— 远程正好握着微博/抖音/百度那侧,公众号那部分由 `remote_sync` 同步过去 ⇒ **放远程看到的才是全的**。⚠️ 搬走后本机面板/体检看不到它的运行记录(**预期**,两边库独立);产出看飞书群 |
@@ -698,6 +699,78 @@ python scripts/wemp_cred.py --check          # 以后想确认还能不能用
 `user_schedules.xianyu` 应关掉(`enabled=0`),否则只要有人手点一次仍会重新积累。
 备选是给远程装浏览器(`playwright install --with-deps chromium` + 图形栈),但那是
 **改架构方向**,不做。
+
+#### 4j.2 ★★ 2026-12-08:抖音/小红书**协议路整体上云**
+
+**决策**(用户口径:「那就都走云端协议不在本地了」):抖音线索、大瓜、需求监控、跨平台热度
+**从本机搬到远程 hotspot 侧**,原因是这些链现在都有**纯协议取数路**(不需要浏览器),
+而远程 24h 在线的稳定性明显高于家用机。
+
+| 作业 | 迁移后归属 | 取数路 |
+| --- | --- | --- |
+| `douyin_leads` / `douyin_leads_dagua` / `dagua_hot` | **hotspot** | `douyin_protocol_source`(带登录态 cookie,实测单发 13 条) |
+| `demand_watch` / `demand_digest` | **hotspot** | 抖音协议 + 小红书协议(`scan_xhs` 分流器) |
+| `resource_presence` / `resource_presence_bili` | **hotspot** | 小红书/贴吧/微博/B站协议;快手**无取数路**(如实进 `failed`) |
+| `douyin_peer` | 仍本机 | 必须本机 CDP 浏览器(读对标号主页作品) |
+| `quark_link_pull` | 仍本机 | 读远程库写本机库,抖音卡片在本机渲染前靠它把链拉回来 |
+
+**代码侧的三个判据(都只许问 `role_scope`,别抄第二份)**:
+
+1. `SECTION_ROLE` 新增 `"xiaohongshu": "hotspot"`;`KIND_SECTION` 把上面那批 kind 登记到
+   `hotspot`,把 `douyin_peer`/`quark_link_pull` 显式留在 `wechat`。
+2. **`browser_capable()`** 新增:判**平台**(`sys.platform == "win32"`),不是判配置。
+   云端 Linux 容器**没有浏览器**(Dockerfile 明确"纯 requests"),凡是要问"能不能开浏览器/
+   回落浏览器"的地方一律问它。判配置(`DOUYIN_CDP_ENABLED`/`XHS_PREFER_PAGE`)会把
+   "关掉 CDP"混成"没浏览器"。
+3. **取数路的分叉点**:`douyin_leads._collect`、`resource_presence._crawl_platform`、
+   `demand_watch.scan_xhs`、`chain_health.check_dependencies/check_xhs_accounts`。
+   无浏览器时:走纯协议;协议失败**必须抛带 kind 的错误**(不许 `return []` 静默成
+   "没人推");快手直接抛"本实例无取数能力"。
+
+**云端跑小红书协议的三个前提**(缺一个就 300011,别读成"账号坏了"):
+
+- **成套凭据**:`data/xhs_session_<档案>.json`(cookie + `ssk` 同源导出,
+  `tools/xhs_browser_login.py` 生成)。`ssk` 是 `XYS_` 签名 `x6/x7` 的派生源(§21.2)。
+- **出口必须是本机家宽**:远程机房 IP 打小红书会被 300011。方案是**反向 SSH 隧道**:
+  本机 `ssh -R 127.0.0.1:18080:127.0.0.1:<本机代理端口>` → 远端 `socat` 把
+  `172.22.0.1:18081` 转到 `127.0.0.1:18080` → 容器 `.env` 配
+  `XHS_PROXY=http://172.22.0.1:18081`。**隧道与 socat 都未持久化**,重启后要重建。
+- **镜像不要是旧的**:旧镜像里 `_search_with` 的签名档位把 `XYW_` 排在 ssk 前面 ⇒
+  有 ssk 也永远走 XYW_ ⇒ 必 300011(§21.2 的第五族)。发版后才对。
+
+**抖音协议的前提**:远程 `user_cookies.douyin` 必须是**完整登录态**(67 键、含 UIFID)。
+远程库原来的 22 键短 cookie 只回 `2483 请先登录`;搬本机登录态后单发 13 条通过。
+短 cookie 的加密备份留在 `system_config:douyin_cookie_backup_20261208`(便于回滚)。
+
+**健康页/体检怎么读这次迁移**(两边的库独立,别拿本机旧数据判远程):
+
+- 本机(wechat 侧):这几条链在 `chain_health.CHAINS` 里标 `remote`,报"跑在远程"是**正常**;
+  `/health` 板块页按 `SECTION_ROLE` 把微博/抖音/百度标 `N/A`(**预期**)。
+  `_chain_runs_remotely()` 把 `remote` 标记**按本实例角色**求值 —— hotspot 侧执行
+  同一份体检时,这些链**按本机记录判**(它就在本机跑)。
+- 远程(hotspot 侧):`resource_presence` 数据龄看小红书/贴吧/B站;`pan` 板块数据龄在
+  云端看 `douyin_leads.found_at` + `discovered_pan_links.found_at`(迅雷两表在远程恒 0 行,
+  它是 wechat 侧的链)。
+- `MediaCrawler venv` / `贴吧登录档案` / `采集浏览器残留` 在云端报 GREEN「不适用」——
+  它们本来就不该存在。**别把这个 GREEN 读成"检查过了"**,它是"这项不适用"。
+- 小红书账号行在云端改看**账号池**(`xhs_accounts.snapshot()` 的 `COOKIE_KINDS`),
+  不再看浏览器档案(`XHS_BROWSER_PROFILES` 在云端是空的,按它会固定假红)。
+
+**远程 `.env` 需要的配置项**(改前 `cp -a .env .env.bak.$(date +%s)`):
+
+```
+PRESENCE_PLATFORMS=kuaishou,tieba,bilibili,weibo,xiaohongshu
+XHS_USE_PROXY=true
+XHS_PROXY=http://172.22.0.1:18081
+DOUYIN_LEADS_USE_PROTOCOL=true
+# 可选:分板块推群(不配就走主群)
+# FEISHU_WEBHOOK_XIAOHONGSHU=
+# FEISHU_WEBHOOK_DOUYIN_PEER=
+```
+
+⚠️ `PRESENCE_PLATFORMS` 里的 `kuaishou` 在云端**会被剔除并记 warning**
+(`resource_presence.browser_platforms_of`),不留着也无妨;留着是为了**两份配置同形**
+(以后本机若重开热度采集,配置不用改)。
 
 **当前配置**(2026-10-04 **登录远程实测确认**):
 - 本机 `.env`:`SCHEDULER_ROLE=wechat` ✅
