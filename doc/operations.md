@@ -711,6 +711,7 @@ python scripts/wemp_cred.py --check          # 以后想确认还能不能用
 | `douyin_leads` / `douyin_leads_dagua` / `dagua_hot` | **hotspot** | `douyin_protocol_source`(带登录态 cookie,实测单发 13 条) |
 | `demand_watch` / `demand_digest` | **hotspot** | 抖音协议 + 小红书协议(`scan_xhs` 分流器) |
 | `resource_presence` / `resource_presence_bili` | **hotspot** | 小红书/贴吧/微博/B站协议;快手**无取数路**(如实进 `failed`) |
+| `douhot_window_tick`(↓ 2026-12-08 补记) | **hotspot** | 旧代码读 `get_cookies()["douyin"]`;新代码走 `douhot_cookie()`(见下方两套鉴权一节) |
 | `douyin_peer` | 仍本机 | 必须本机 CDP 浏览器(读对标号主页作品) |
 | `quark_link_pull` | 仍本机 | 读远程库写本机库,抖音卡片在本机渲染前靠它把链拉回来 |
 
