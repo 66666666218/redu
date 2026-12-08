@@ -331,6 +331,13 @@ class TestAccountTag:
         assert A.account_tag("a1=abc; webId=xyz") == ""
 
 
+class _STwin:
+    """三个档案:前两个**同一个号**(账号段相同),第三个是另一个号。"""
+    xhs_browser_profiles = "data/twinA, data/twinB, data/other"
+    xhs_browser_profile = ""
+    xhs_web_session = ""
+
+
 class TestReloginClears:
     """★ **人把要求做的事做完了 ⇒ 记号要自己摘掉**(2026-10-12 修)。
 
@@ -374,6 +381,56 @@ class TestReloginClears:
     def test_没记录过时调用不报错(self, session, monkeypatch) -> None:
         _wire(monkeypatch, session)
         A.note_relogin("data/从没见过的档案")               #: 不该抛
+
+    #: 两个**同一个号**的档案(账号段相同) + 一个另一个号
+    WS_A = "040069b7366765643da334f0f9384b0899c555"
+    WS_B = "0400698eff879e57bfcf1ff7f9384b95bb1885"
+
+    @staticmethod
+    def _cookies(monkeypatch, mapping) -> None:
+        monkeypatch.setattr(
+            A, "cookie_of",
+            lambda r: mapping.get(A.Path(r.profile or r.key).name, ""))
+
+    def test_重登按账号解除孪生档案的旧记号(self, session, monkeypatch,
+                                     tmp_path) -> None:
+        """★★ **2026-12-08 实测缺口**:重登 `twinA`,但 `twinB`(同一个号)上
+        八天前的 `restricted` 仍把**整个账号**挡在池外 ⇒ 刚验证健康的号被旧记号连坐。
+
+        重登是**账号级**事件:同一个号活着 ⇒ 孪生档案那些"要人动手"的旧红状态
+        不再代表当前账号,必须一并解除。反例:`other`(另一个号)不许被顺手清掉。
+        """
+        _wire(monkeypatch, session)
+        for n in ("twinA", "twinB", "other"):
+            (tmp_path / "data" / n).mkdir(parents=True, exist_ok=True)
+        #: 造出**成套存档**(登录脚本的真实形状)—— `note_relogin` 要据此认出账号段
+        for n, ws in (("twinA", self.WS_A), ("twinB", self.WS_A),
+                      ("other", self.WS_B)):
+            (tmp_path / "data" / f"xhs_session_{n}.json").write_text(
+                '{"cookies": {"web_session": "%s"}}' % ws, encoding="utf-8")
+        self._cookies(monkeypatch, {"twinA": f"web_session={self.WS_A}",
+                                    "twinB": f"web_session={self.WS_A}",
+                                    "other": f"web_session={self.WS_B}"})
+        #: 孪生兄弟先被打成 restricted(旧账),另一个号也红着
+        A.report_profile("data/twinB", A.STATE_RESTRICTED, "code=300011")
+        A.report_profile("data/other", A.STATE_RESTRICTED, "code=300011")
+        #: 人重登了 twinA —— 它的会话活了 ⇒ 这个号整体解除
+        A.note_relogin("data/twinA")
+        g = A.account_state_map(_STwin())[A.account_tag(self.WS_A)]
+        assert g["blocked"] is False, "孪生档案的旧记号还把号挡着 ⇒ 重登等于白做"
+        #: 反例:另一个号的红记号**不许**被顺手清掉
+        assert A.account_state_map(_STwin())[A.account_tag(self.WS_B)]["blocked"] is True
+        #: 且下一轮真的能取到号
+        assert A.pick(_STwin(), kinds=A.COOKIE_KINDS) is not None
+
+    def test_重登不解别人家的别名行(self, session, monkeypatch, tmp_path) -> None:
+        """反例:拿不到账号段(pure profile 行)时**只清自己那一行**,不猜、不连坐。"""
+        _wire(monkeypatch, session)
+        (tmp_path / "data" / "solo").mkdir(parents=True, exist_ok=True)
+        self._cookies(monkeypatch, {})              #: 取不到 cookie ⇒ tag 为空
+        A.report_profile("data/solo", A.STATE_NEED_VERIFY, "要过验证")
+        A.note_relogin("data/solo")
+        assert str(A._load_raw()[A.profile_key("data/solo")]["state"]) == A.STATE_UNKNOWN
 
 
 class TestUsableCount:

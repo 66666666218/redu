@@ -853,12 +853,27 @@ def real_account_count(settings=None,
     return len(tags) + untagged, len(refs)
 
 
+def _tag_of_key(key: str, refs: list[AccountRef] | None = None) -> str:
+    """池里**某一行(key)**所属的账号标识;取不到回空(不抛)。
+
+    ⚠️ `profile:` 行本身拿不出 cookie(凭据住在配对的会话文件里)——
+    所以要在 `refs` 里找**归一到同一 key 的那条**(通常是 `file:` 会话文件,
+    见 `_canon`)来取标识。找不到就回空:**宁可只清自己那一行**,
+    也不要把状态乱并到别的账号头上。
+    """
+    r_all = refs if refs is not None else all_refs()
+    for r in r_all:
+        if _canon(r.key) == key:
+            return _tag_of_ref(r)
+    return ""
+
+
 def note_relogin(profile) -> None:
     """★ **人已经重登了 ⇒ 把"要人动手"的旧记号摘掉**(2026-10-12)。
 
     ## 为什么必须有这一下
-    `need_verify` / `expired` / `guest` 这几种状态**没有"到点自愈"** ——
-    按设计只能靠人来清(它们要的就是"人去重登/过验证")。
+    `need_verify` / `expired` / `guest` / `restricted` 这几种状态**没有"到点自愈"**
+    —— 按设计只能靠人来清(它们要的就是"人去重登/过验证")。
     可**之前没有任何一处会在重登成功后自动清它**:
 
         人跑了 `xhs_browser_login.py` → 会话真的活了 → 池子**还写着** expired
@@ -873,19 +888,51 @@ def note_relogin(profile) -> None:
 
     ⚠️ 之所以回 `unknown` 而不是 `healthy`:重登只说明**会话活了**,
     还没真的取到过数;让下一轮去证明它,别在这儿提前发奖状。
+
+    ## ★ 2026-12-08 补第二个缺口:**重登是账号级的事,不是档案级的事**
+    同一个号常被登记成多个档案(实测:`xhs_1` 与 `xhs_cdp_profile` 的
+    `web_session` 账号段相同 —— `account_tag` 早就认得它们)。过去这里
+    **只清被重登的那一行** ⇒ 孪生档案上八天前的旧 `restricted` 仍把整个账号
+    挡在池外(`pick()` 取组里最坏),刚验证健康的号被**旧记号连坐**。
+    ⇒ 现在:重登成功 ⇒ **同账号段**所有 `NEEDS_HUMAN` 行一并解除(回 `unknown`)。
     """
     key = profile_key(profile)
     data = _load_raw()
+    refs = all_refs()                              #: discover ∪ 库里孤儿行(见下方定义)
+    tag = _tag_of_key(key, refs)
+    now = time.time()
+    cleared: list[tuple[str, str]] = []            #: (key, 旧状态)
+
     row = data.get(key)
-    if not row:
-        return
-    if str(row.get("state") or "") not in NEEDS_HUMAN:
+    if row and str(row.get("state") or "") in NEEDS_HUMAN:
+        old = str(row.get("state"))
+        data[key] = {**row, "state": STATE_UNKNOWN, "cooldown_until": 0.0,
+                     "detail": f"重登成功,解除「{old}」", "last_used": now}
+        cleared.append((key, old))
+
+    #: ★ 孪生档案:同一账号段的其它行 —— 它们的旧红状态**不代表现在的账号**
+    #: (重登这一下已经证明账号活着)。找不到账号段(tag 为空)就不做这一步。
+    if tag:
+        for k, r2 in list(data.items()):
+            if k == key:
+                continue
+            st = str(r2.get("state") or "")
+            if st not in NEEDS_HUMAN:
+                continue
+            if _tag_of_key(k, refs) != tag:
+                continue
+            data[k] = {**r2, "state": STATE_UNKNOWN, "cooldown_until": 0.0,
+                       "detail": f"重登成功,同账号解除「{st}」", "last_used": now}
+            cleared.append((k, st))
+
+    if not cleared:
         return                                     #: 本来就没事 ⇒ 不打扰
-    old = row.get("state")
-    data[key] = {**row, "state": STATE_UNKNOWN, "cooldown_until": 0.0,
-                 "detail": f"重登成功,解除「{old}」", "last_used": time.time()}
     _save_raw(data)
-    logger.info("小红书账号池:%s → %s(人已重登,解除「%s」)", key, STATE_UNKNOWN, old)
+    for k, old in cleared:
+        logger.info("小红书账号池:%s → %s(人已重登,解除「%s」)", k, STATE_UNKNOWN, old)
+    if len(cleared) > 1:
+        logger.info("小红书账号池:重登按**账号**结算 —— 同账号段共解除 %d 条旧记号",
+                    len(cleared))
 
 
 def need_verify_profiles() -> set[str]:

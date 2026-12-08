@@ -435,15 +435,22 @@ def _search_with(ck: dict, ssk: bytes, kws: list[str], st, pages: int,
     _fmt = str(getattr(st, "xhs_sign_format", "xyw") or "xyw")
     _rap = bool(getattr(st, "xhs_sign_x_rap", True))
 
-    #: ★ **签名三档,从"最自主"到"最依赖"**(2026-10-12):
-    #:   1. **纯 Python XYW_**(`xhs_sign_pure`)—— 实测与站点**逐字节一致**,不开浏览器、
-    #:      不依赖 xhshow,且 `x3` 用**我们自己的 a1**(oracle 那条会用页面的 a1,会错配)。
-    #:      这是现在的主路。
-    #:   2. oracle(让页面算)—— 保底:万一站点改了 XYW_ 结构,页面算的仍然对。
+    #: ★ **签名档位的现行顺序(2026-12-08 按控制变量实测重排)**:
+    #:   0. **有 `ssk` ⇒ 完整 `XYS_`(x5/x6/x7)** —— 这是站点**现在只认**的格式。
+    #:      实测矩阵(同一 cookie/出口/会话,只改这一项):
+    #:        `XYS_ + 旧字段` ⇒ **200 / code=0 / 22 条**;
+    #:        `XYW_ + 新字段` ⇒ 200 / **300011**。
+    #:      ⚠️ 以前 `xyw` 档排在它**前面**且默认开启 ⇒ **有 ssk 也永远走 XYW_**,
+    #:      于是每次请求都回 300011,而当时的修法建议是"重登账号" —— 方向完全错了。
+    #:   1. **纯 Python XYW_**(`xhs_sign_pure`)—— 没有 ssk 时的主路(匿名/旧凭据)。
+    #:   2. oracle(让页面算)—— 保底。
     #:   3. `xhshow` 复刻 —— 最后兜底(第三方库,`license: None`)。
-    #: 开关 `xhs_sign_pure`(默认 true)控制第 1 档是否启用。
     _use_pure = bool(getattr(st, "xhs_sign_pure", True))
     _use_oracle = bool(getattr(st, "xhs_sign_oracle", True))
+    if not ssk:
+        logger.warning("小红书凭据没有 `ssk` ⇒ 退回 `XYW_` 签名;站点当前只认 `XYS_`,"
+                       "这一发大概率回 `300011`。修法:用 `tools/xhs_browser_login.py` "
+                       "重登一次(它会把 cookie 与 `localStorage[\"webSsk\"]` 成套导出)")
 
     x = _signer(st)      #: `search_id` 由它生成;纯 Python 路也复用它(它只生成 id,不签名)
     rows: list[dict] = []
@@ -457,7 +464,14 @@ def _search_with(ck: dict, ssk: bytes, kws: list[str], st, pages: int,
                        "search_id": sid, "sort": "general", "note_type": 0,
                        "ext_flags": [], "image_formats": ["jpg", "webp", "avif"]}
             try:
-                if _use_pure:
+                if ssk:
+                    # ★ **完整 `XYS_`**(站点自己的算法:`x5`/`x6`/`x7` 都在)。
+                    #   注意:body 也必须**逐字节**用同一份紧凑 JSON(签名用的字节 = 发出去的字节)
+                    from app.services.xhs_xys import headers as _xys_headers
+
+                    headers = _xys_headers(x, "POST", URI_SEARCH, ck, payload=payload, ssk=ssk)
+                    body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+                elif _use_pure:
                     # ★ 纯 Python XYW_:x-s 逐字节等同站点,且 x3 = 我们自己的 a1
                     from app.services.xhs_sign_pure import headers_xyw as _pure_headers
 
@@ -475,13 +489,6 @@ def _search_with(ck: dict, ssk: bytes, kws: list[str], st, pages: int,
                     from app.services.xhs_sign_oracle import headers as _oracle_headers
 
                     headers = _oracle_headers(URI_SEARCH, ck, payload=payload)
-                    body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
-                elif ssk:
-                    # ★ **完整 `XYS_`**(站点自己的算法:`x5`/`x6`/`x7` 都在)。
-                    #   注意:body 也必须**逐字节**用同一份紧凑 JSON(签名用的字节 = 发出去的字节)
-                    from app.services.xhs_xys import headers as _xys_headers
-
-                    headers = _xys_headers(x, "POST", URI_SEARCH, ck, payload=payload, ssk=ssk)
                     body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
                 else:
                     headers = x.sign_headers_post(URI_SEARCH, ck, payload=payload,
