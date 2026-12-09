@@ -42,14 +42,22 @@ def session():
 
 @pytest.fixture
 def wat(monkeypatch):
-    """把 `weread_app_token` 换成假件,并可指定它的行为。"""
+    """把 `weread_app_token` 换成假件,并可指定它的行为。
+
+    ★ 2026-12-09 起 `_renew_weread_app` **先验活**再决定要不要唤醒模拟器,
+    所以替身也要有 `verify_by_api`:`alive=False`(缺省)模拟"token 已死"、
+    走原来那条唤醒路;`alive=True` 模拟"token 仍可用"、整轮不该碰模拟器。
+    """
     from app.services import weread_app_token
 
     state = {"has": True, "out": {"ok": True, "accessToken": "t", "vid": "1"},
-             "raise": None, "calls": 0}
+             "raise": None, "calls": 0,
+             "alive": False, "verify_calls": 0, "verify_raise": None,
+             "profile": "app"}
 
     def _load(_s, _u, **kw):
-        return {"accessToken": "old", "vid": "1"} if state["has"] else None
+        return ({"accessToken": "old", "vid": "1", "profile": state["profile"]}
+                if state["has"] else None)
 
     def _refresh(_s, _u, **kw):
         state["calls"] += 1
@@ -57,8 +65,17 @@ def wat(monkeypatch):
             raise state["raise"]
         return dict(state["out"])
 
+    def _verify_by_api(_s, _u, **kw):
+        def _verify(_token, _vid):
+            state["verify_calls"] += 1
+            if state["verify_raise"]:
+                raise state["verify_raise"]
+            return state["alive"]
+        return _verify
+
     monkeypatch.setattr(weread_app_token, "load", _load)
     monkeypatch.setattr(weread_app_token, "refresh_with_wake", _refresh)
+    monkeypatch.setattr(weread_app_token, "verify_by_api", _verify_by_api)
     return state
 
 
@@ -72,11 +89,70 @@ def test_续期成功返回_True(session, wat):
     assert wat["calls"] == 1
 
 
+def test_验活通过就不唤醒模拟器(session, wat):
+    """★★ 2026-12-09 减少模拟器依赖的核心行为:**token 还活着就一次都别开机**。
+
+    原来每轮无条件 `refresh_with_wake` ⇒ 2 号 × 5 个 cron 定点 = 每天最多 10 次
+    拉起模拟器,而多数那次 token 根本没坏。现在先真问一次接口,能用就跳过。
+    """
+    wat["alive"] = True
+    assert src._renew_weread_app(session, 1) is True
+    assert wat["verify_calls"] == 1, "应当先验活一次"
+    assert wat["calls"] == 0, "验活通过却仍去唤醒模拟器"
+
+
+def test_验活通过也要刷新_pulled_at(session, wat, monkeypatch):
+    """★ 体检(`_weread_app_row`)按 `pulled_at` 判年龄:跳过了续期却不留痕,
+    好好的凭据会被误报成「续期没接上」(先黄后红)。"""
+    from app.services import cookie_store
+    from app.services import weread_app_token as real_wat
+
+    saved: list[str] = []
+    # 真实 `_renew_weread_app` 走模块级 `wat`;只钉 load/verify/refresh 三处。
+    monkeypatch.setattr(real_wat, "load",
+                        lambda _s, _u, **kw: {"accessToken": "old", "vid": "1",
+                                              "profile": "app",
+                                              "pulled_at": "2026-12-01 00:00:00"})
+    monkeypatch.setattr(real_wat, "verify_by_api",
+                        lambda _s, _u, **kw: (lambda t, v: True))
+    monkeypatch.setattr(real_wat, "refresh_with_wake",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("不该唤醒")))
+    monkeypatch.setattr(cookie_store, "set_cookie",
+                        lambda _s, _u, _p, raw: saved.append(raw))
+    assert src._renew_weread_app(session, 1) is True
+    assert saved, "验活通过也必须写回 pulled_at(否则体检误报黄)"
+    import json as _json
+
+    blob = _json.loads(saved[0])
+    assert blob["accessToken"] == "old", "跳过续期不许动 token"
+    assert blob["pulled_at"] != "2026-12-01 00:00:00", "pulled_at 没被刷新"
+
+
+def test_eink_档不许被验活冻结_一律照旧重取(session, wat):
+    """★★ 2026-10-22 的干净对照:eink token 打列表**恒 `-2041`**,而 `verify_by_api`
+    把 `-2041` 判为"认证已过"⇒ 返回 True。若照此"活着就跳过",eink 凭据会被**永久冻结**,
+    永远升不回 app 档、阅读数永远拿不到。⇒ 只有 app 档能跳过,eink 档照旧唤醒重取。"""
+    wat["alive"] = True
+    wat["profile"] = "eink"
+    assert src._renew_weread_app(session, 1) is True
+    assert wat["calls"] == 1, "eink 档不该因验活通过而被冻结"
+    assert wat["verify_calls"] == 0, "eink 档根本不该走验活"
+
+
 def test_没配_App_凭据是正常分支_不调用也不报错(session, wat):
     """⚠️ 没配过 App 凭据**不是失败** —— 不能把它记成错误(那会变成每天的假告警)。"""
     wat["has"] = False
     assert src._renew_weread_app(session, 1) is False
     assert wat["calls"] == 0, "没凭据就不该去唤醒 App"
+
+
+def test_验活抛错_走唤醒路_返回_False_但不抛(session, wat):
+    """★ 验活自己抛异常(网络/认证)只意味着"这枚现在不可用",不是故障:
+    照旧去唤醒,绝不把整轮续期带崩。"""
+    wat["verify_raise"] = RuntimeError("-2012 登录超时")
+    wat["out"] = {"ok": True, "accessToken": "t", "vid": "1"}
+    assert src._renew_weread_app(session, 1) is True
+    assert wat["calls"] == 1, "验活失败后应当走原来的唤醒重取"
 
 
 def test_模拟器没开_返回_False_但不抛(session, wat):

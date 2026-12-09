@@ -19,6 +19,7 @@ from sqlalchemy import and_, delete, func, or_, select
 
 from sqlalchemy.orm import Session
 
+import json
 import re
 
 
@@ -1038,6 +1039,31 @@ _RENEWAL_FAIL_TEXT = {
     "no_rt": "Cookie 里根本没有 wr_rt,自动续期无从下手(这份 Cookie 十几小时必过期)",
     "exception": "续期流程抛异常(见服务端日志)",
 }
+def _weread_app_alive(wat, db: Session, user_id: int, key: str,
+                      blob: dict) -> bool:
+    """这枚 App 凭据**现在还能不能取数**?真的问一次接口(不打接口的"验活"是假绿灯)。
+
+    ★ 2026-12-09 为什么要有它:定时续期原来是**无条件**重取 —— 每轮对每枚凭据都
+    `refresh_with_wake`,哪怕 token 明明活着。模拟器每天因此被拉起最多 10 次
+    (5 个 cron 定点 × 2 号),而真正需要的只有"token 快死"的那几次。
+    先问一次,活着就不开机 —— 这是本仓减少模拟器依赖的第一刀。
+
+    ⚠️ **身份档必须用这枚凭据自己的 `profile`**:拿 eink 铸的 token 配 app 头去问
+    恒 `-2012`(那是身份不配套,不是 token 坏,2026-10-10 在这上面踩过)。
+    `verify_by_api` 内部已把 `-2041`(额度)判为"认证已过"⇒ 返回 True,与本函数同口径。
+    ⚠️⚠️ **但 eink 档不能这样判**(2026-10-22 的干净对照):eink token 打列表
+    **恒 `-2041`**,会被上面那条判成"活着" ⇒ 跳过续期 ⇒ **永远不会被升回 app 档**、
+    阅读数永远拿不到。⇒ 只有 `profile == "app"` 才允许"验活通过即跳过",
+    eink 档一律照旧去唤醒重取(调用方判,见 `_renew_weread_app`)。
+    """
+    verify = wat.verify_by_api(db, user_id, profile=str(blob.get("profile") or "app"))
+    try:
+        return bool(verify(blob.get("accessToken"), blob.get("vid")))
+    except Exception:             # noqa: BLE001 - 验活抛错(网络/认证)== 不可用
+        logger.info("App 凭据(%s)验活未通过,准备重取", key, exc_info=True)
+        return False
+
+
 def _renew_weread_app(db: Session, user_id: int) -> bool:
     """让**微信读书 App** 刷一次会话并回写新的 `accessToken`。返回是否成功。
 
@@ -1067,12 +1093,30 @@ def _renew_weread_app(db: Session, user_id: int) -> bool:
     for key in keys:
         try:
             blob = wat.load(db, user_id, platform=key) or {}
+            # ★ **先验活:活着就跳过唤醒**(2026-12-09)。定时续期原来**无条件**重取,
+            #   每轮每号都拉起模拟器 —— 2 号 × 5 个 cron 定点 = 每天最多 10 次折腾,
+            #   而多数那次 token 根本没坏。真问一次接口(不是看 pulled_at 的年龄猜),
+            #   能用就不开机。**验活通过也要刷新 `pulled_at`**:体检按它判年龄,
+            #   跳过续期却不留痕的话,凭据会被误报成"续期没接上"(🟡/🔴)。
+            #   ⚠️ **只有 app 档能"活着就跳过"**:eink 档打列表恒 `-2041`、
+            #   会被验活判成"活着",跳过后就再也升不回 app 档(见 `_weread_app_alive`)。
+            if (str(blob.get("profile") or "app") == "app"
+                    and _weread_app_alive(wat, db, user_id, key, blob)):
+                from app.services.cookie_store import set_cookie
+
+                set_cookie(db, user_id, key, json.dumps(
+                    {**blob, "pulled_at": datetime.now().isoformat(" ", "seconds")},
+                    ensure_ascii=False))          # 它内部自己 commit
+                ok_any = True
+                logger.info("App 凭据(%s)验活通过,token 仍可用 —— 本轮**不唤醒模拟器**", key)
+                continue
             # ★ **按这枚凭据自己的模拟器续**(多开):不传 serial 就会"连上哪台读哪台"
             #   (2026-10-18:第二个号接进来之后才补的这一处)。
             out = wat.refresh_with_wake(db, user_id,
                                         serial=str(blob.get("adb_serial") or ""),
                                         platform=key)
         except Exception:  # noqa: BLE001 - 模拟器没开/没装 adb 都不该影响网页续期
+            db.rollback()
             logger.warning("App 凭据定时续期异常(%s,模拟器可能没开)", key, exc_info=True)
             continue
         if out.get("ok"):
