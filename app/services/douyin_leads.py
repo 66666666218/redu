@@ -1078,13 +1078,16 @@ def keyword_yield(session, user_id: int) -> dict[str, tuple[int, int]]:
     —— 搜了个寂寞。本仓的"线索数"把它和真产出混在一个数里,是**误导指标**
     (运行记录里已经拆开,见 `_kouling_summary`)。
     """
-    from sqlalchemy import func, select
+    from sqlalchemy import case, func, select
 
     from app.db.models import DouyinLead
 
+    # ⚠️ `iif()` 是 SQLite 专有函数,云端 MySQL 8.0 没有 ⇒ 2026-12-08 上云后
+    # 每一轮 tick 都炸 `1305 FUNCTION redu.iif does not exist`,抖音链产 0。
+    # `case` 是两边都支持的标准写法(见 tests/test_sql_order_mysql.py 的方言守卫)。
     rows = session.execute(
         select(DouyinLead.keyword, func.count(DouyinLead.id),
-               func.sum(func.iif(DouyinLead.kind.in_(("group", "share")), 1, 0)))
+               func.sum(case((DouyinLead.kind.in_(("group", "share")), 1), else_=0)))
         .where(DouyinLead.user_id == user_id, DouyinLead.keyword != "")
         .group_by(DouyinLead.keyword)).all()
     return {str(k): (int(n or 0), int(ok or 0)) for k, n, ok in rows if k}
