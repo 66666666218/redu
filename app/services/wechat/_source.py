@@ -1075,8 +1075,9 @@ def _renew_weread_app(db: Session, user_id: int) -> bool:
     (卡片「阅读数」全是 `—`)。
     一句话:**没被用到 = 永远不续 = 等真要用时它已经死了。**
 
-    ⚠️ `refresh_with_wake` 走 `adb shell am start`(**安卓内部**),**不抢 Windows 前台**,
-    所以放进定时作业是安全的;但它要十几秒,而且**模拟器没开就一定失败**。
+    ⚠️ `refresh_with_wake` **2026-12-09 起先走纯 HTTP**(原生签名铸 App 档 token,
+    与 App 自己签发的逐字相同)⇒ **模拟器不用开也能续期**;HTTP 失败才回落
+    唤醒 App(`adb shell am start`,**不抢 Windows 前台**,可放进定时作业)。
     失败**算这一路失败,不算"续期失败"** —— 那面旗子是给网页凭据用的:网页挂了监听会**断源**,
     App 挂了只是**阅读数拿不到**,两件事的严重程度不一样。
     """

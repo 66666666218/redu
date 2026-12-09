@@ -88,36 +88,41 @@ class TestRefreshWithWake:
         assert calls["n"] == 3, "三次都要试满"
         assert "人工" in out["reason"], f"全失败时要给出人要做的那一步:{out['reason']}"
 
-    def test_默认先走模拟器_App_token优先(self, monkeypatch) -> None:
-        """★★ 2026-10-22 17:45 实测定案:**App token 才能取数**,HTTP 只兜底。
+    def test_默认先走纯HTTP_App档免开机(self, monkeypatch) -> None:
+        """★★★ 2026-12-09 定案:**HTTP 优先**,不是"模拟器优先"。
 
-        同一分钟、同一本书、两个身份档:
-
-            纯 HTTP 现铸 eink token + eink 头  ⇒ `-2041`(**换新铸也一样**)
-            模拟器 App 签发 token  + app 头   ⇒ **97 篇 / 93 篇带读数**
-
-        当天 00:40 曾按"HTTP 新鲜也能用"把顺序改成 HTTP 优先 —— 那个对照只证明了
-        **认证**能过,没证明**能取数**。白天 08:04 / 14:05 / 17:20 全 `-2041`,
-        正是因为库里的凭据是 eink 档。⇒ 默认顺序:**模拟器优先**,HTTP 只在取不到时兜底。
+        2026-10-22 那组对照证明的是「eink 档取不到数」;现在原生签名铸出的是
+        **App 档**(实测与模拟器 App 签发的 token 逐字相同)⇒ 不打开模拟器也能续期。
+        这条守卫的就是"别再退回模拟器优先":HTTP 成功时**一次都不该碰 adb**。
         """
+        def _boom(*a, **k):
+            raise AssertionError("HTTP 已铸出 App 档 token,不该再碰模拟器")
+        monkeypatch.setattr(wat, "emulator_ready", _boom)
+        monkeypatch.setattr(wat, "ensure_emulator", _boom)
+        monkeypatch.setattr(wat, "wake_app", _boom)
+        monkeypatch.setattr(wat, "refresh_via_http",
+                            lambda *a, **k: {"ok": True, "via": "http", "profile": "app"})
+        out = wat.refresh_with_wake(None, 1)          # 默认(prefer_emulator=None)
+        assert out["ok"] is True and out.get("via") == "http"
+        assert out.get("profile") == "app"
+
+    def test_HTTP失败才回落唤醒App(self, monkeypatch) -> None:
+        """纯 HTTP 失败(RefreshToken 过期/被吊销)⇒ 才拉模拟器走唤醒那一路。"""
         calls = self._patch(monkeypatch, [{"ok": True, "accessToken": "APP",
                                            "profile": "app"}])
+        monkeypatch.setattr(wat, "refresh_via_http",
+                            lambda *a, **k: {"ok": False, "reason": "refreshToken 过期"})
         monkeypatch.setattr(wat, "emulator_ready", lambda *a, **k: True)
-
-        def _http(*a, **k):
-            raise AssertionError("模拟器已取到 App token,不该再走纯 HTTP")
-        monkeypatch.setattr(wat, "refresh_via_http", _http)
-
-        out = wat.refresh_with_wake(None, 1)          # 默认(prefer_emulator=None)
+        out = wat.refresh_with_wake(None, 1)
         assert out["ok"] is True and out["accessToken"] == "APP"
         assert calls["n"] == 1
 
-    def test_模拟器不在才回落HTTP并标明只有eink档(self, monkeypatch) -> None:
-        """模拟器不可用时 HTTP 兜底仍要写回(认证可用),但必须留下"取不到读数"的痕迹。"""
+    def test_模拟器不在HTTP仍可续期(self, monkeypatch) -> None:
+        """模拟器不在也不影响续期 —— 这正是 2026-12-09 的目标(不再依赖模拟器)。"""
         monkeypatch.setattr(wat, "emulator_ready", lambda *a, **k: False)
         monkeypatch.setattr(wat, "ensure_emulator", lambda *a, **k: False)
         monkeypatch.setattr(wat, "refresh_via_http",
-                            lambda *a, **k: {"ok": True, "via": "http", "profile": "eink"})
+                            lambda *a, **k: {"ok": True, "via": "http", "profile": "app"})
         out = wat.refresh_with_wake(None, 1)
         assert out["ok"] is True and out.get("via") == "http"
 
@@ -135,7 +140,7 @@ class TestRefreshWithWake:
         assert out["ok"] is False and "两条路都没成" in out["reason"]
 
     def test_按需启动_取到token后关掉实例(self, monkeypatch) -> None:
-        """★ 2026-10-22:HTTP 失败 → 按需拉起模拟器;**取到就关**。"""
+        """★ 2026-12-09:HTTP 失败 → 按需拉起模拟器;**取到就关**。"""
         monkeypatch.setattr(wat, "emulator_ready", lambda *a, **k: False)
         monkeypatch.setattr(wat, "ensure_emulator", lambda *a, **k: True)
         monkeypatch.setattr(wat, "refresh_via_http",
@@ -174,13 +179,8 @@ class TestRefreshWithWake:
         assert wat.emulator_index("emulator-5556") == 1
         assert wat.emulator_index("127.0.0.1:5555") is None
 
-    def test_模拟器不在就直接走纯HTTP(self, monkeypatch) -> None:
-        """模拟器不在 ⇒ **不浪费**三次唤醒,直接走 HTTP。
-
-        依据(2026-10-18):只有 **App 自己签发**的 token 能打 `/book/articles`
-        (实测 60 发连打全成功);纯 HTTP 铸的那枚(身份档 `eink`)会被 `-2041` 拒。
-        所以"在"时优先 App、"不在"时 HTTP 仍是有效回落(至少认证是活的)。
-        """
+    def test_明确只走HTTP时不碰adb(self, monkeypatch) -> None:
+        """`prefer_emulator=False` = 明确只走纯 HTTP(测试/特殊场景)。"""
         def _boom(*a, **k):
             raise AssertionError("模拟器不在时不该尝试唤醒 App")
         monkeypatch.setattr(wat, "wake_app", _boom)

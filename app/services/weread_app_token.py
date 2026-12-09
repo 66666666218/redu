@@ -50,6 +50,14 @@ DEFAULT_LDCONSOLE = r"D:\leidian\LDPlayer14\ldconsole.exe"
 #: **错**。当时试过 4 种拼法(排序 JSON / 原序 k=v / 去掉 sig 字段再哈希,md5+sha256),
 #: 唯独没试过**最朴素的纯拼接**。2026-10-10 按上面的写法一次就通(HTTP 200 + 有效 accessToken)。
 #:
+#: ★★★ **2026-12-09 定案:上面那组 sha256 式子是 App 的 **anti-replay** 签名
+#: (`getAntiReplaySignature`,login 的 vid 路才用);`/login` 请求体里的 `signature`
+#: 字段是 `EncryptUtils.i(String[])` → `libencrypt.so::GenSignature` 的输出,
+#: 已完整逆向并复刻到 `gen_native_signature`(frida 逐字对拍 9/9 + frida 实测
+#: A/B:原生签名 200 TOK / sha256 式 → 499)。两条公式**不是同一个东西**,
+#: 别再拿 sha256 那个当 /login 的签名。用原生签名铸出的是 **App 档**,
+#: 与模拟器 App 自己签发的 token 逐字相同 ⇒ 与 app 头配套即可。
+#:
 #: ⚠️ **第二个坑(实测踩到)**:**token 必须与铸它的客户端身份配套用**。
 #: 用 eink 身份铸、却拿安卓 App 的头去调 `/book/articles`,回 `-2012 登录超时`;
 #: 换成**同一套 eink 头**再调 → 200,`review.mpInfo.readNum` 正常拿到(实测 31)。
@@ -69,6 +77,94 @@ EINK_HEADERS = {
 }
 _EINK_DEVICE_NAME = "BOOX"
 _EINK_DEVICE_TYPE = 3
+
+#: ★★★ **安卓 App 身份档**(2026-12-09):与 `weread_app_client._DEFAULT_HEADERS` 同一套
+#: (App 8.2.6 / Android 14)。用**原生签名**(见 `gen_native_signature`)铸出的 token
+#: 就是这一档 —— 与模拟器 App 自己签发的 token **逐字相同**(2026-12-09 实测定案:
+#: 同一 refreshToken 铸出来的值 = 唤醒 App 后读到的值)。调用时必须配这一套头。
+APP_HEADERS = {
+    "Accept-Charset": "UTF-8",
+    "Accept": "*/*",
+    "baseapi": "34",
+    "appver": "8.2.6.10163989",
+    "basever": "8.2.6.10163989",
+    "osver": "14",
+    "channelId": "0",
+    "User-Agent": ("WeRead/8.2.6 WRBrand/other Dalvik/2.1.0 "
+                   "(Linux; U; Android 14; 25060RK16C)"),
+}
+ANDROID_DEVICE_NAME = "other"
+#: `LoginService.token` 字段的默认值(`FeatureGuestTokenWrapper` 里的常量,见
+#: `data/weread_apk/src/sources/moai/feature/FeatureGuestTokenWrapper.java`)。
+#: `/login`(refreshToken 路)与 `/guestLogin` 的签名入参都以它打头。
+#: ⚠️ 它是**常量而不是账号级凭据**(2026-12-09 从 APK 源码核实),不会随会话变。
+GUEST_TOKEN = "5ecdcfd7f"
+
+#: `GenSignature` 的 256 字节 Remap 表(原生函数 `.rodata` vaddr 0xd9fc,2026-12-09 反汇编取)。
+#: **每个入参元素先逐字节过此表替换**,再参与排序 — 这是"公式看着对、结果却对不上"的
+#: 唯一原因(切分方式不同⇒remap 后不同⇒排序结果不同)。
+_SIG_REMAP_TABLE = bytes.fromhex(
+    "34ca55401db693c63130293532a7b811c2b516fa8bb124a4109004e908f83b8a"
+    "9c8c44f9bc5c69e2a1dad2d37589f71e2d5056d77253bf22fb200f012e45876e"
+    "6648f2e0cdfe67a943f49451cea54aee13268eccaa33145d0e39bbcf912b814d"
+    "ea99ec1a2c85c5d936744b18e1f13d9d419fb4170dd64cbedcaf972877f062ff"
+    "71c1c8278f6c68a89be6591c1b1209984e3f063700ba1f0a192fc9d5d05749"
+    "6ffd25e4610c42cb96645fdbad60238d9a6dc3c45e3eb9926abd5b077f7695e"
+    "d4fab847a80e778c7e5eb73836bfc38467d4765b352633a05d1efa3a6de9e3c"
+    "02aeb27ba0f6f32ac0ac86035a540bf582d47ee3dfb0d8dd21e87c88a2795870"
+    "b715"
+)
+
+
+def gen_native_signature(parts: list[str]) -> str:
+    """复刻 `weread.encrypt.EncryptUtils.i(String[])` → `GenSignature`(libencrypt.so)。
+
+    算法(2026-12-09 反汇编 + frida 逐字对拍 9/9):
+      1. 每个入参**逐字节过 256 字节 Remap 表**;
+      2. 追加常量 `"5a6f1"`(**不 remap**);
+      3. 字典序排序(对 remap 后的字节串);
+      4. 拼接 → 按 `XOR_all % 11` 循环右移;
+      5. `sha256` → hex;再按 hex 的 `XOR_all % 11` 循环右移;
+      6. 再 `sha256` → 64 位小写 hex。
+
+    ⚠️ **"拼起来一样就等价"是错的**:remap 是对**每个元素分别**做的、且发生在排序**之前** ——
+    `['a','b']` 与 `['ab']` 拼接后同为 `ab`+盐,但 remap 后排序结果不同,签名不同。
+    """
+    import hashlib
+
+    def _remap(s: str) -> bytes:
+        return bytes(_SIG_REMAP_TABLE[ord(c) & 0xFF] for c in s)
+
+    def _xor_all(bs: bytes) -> int:
+        x = 0
+        for c in bs:
+            x ^= c
+        return x
+
+    def _rot(bs: bytes, h: int) -> bytes:
+        n = len(bs)
+        out = bytearray(n)
+        for i, c in enumerate(bs):
+            out[(h + i) % n] = c
+        return bytes(out)
+
+    items = [_remap(p) for p in parts]
+    items.append(b"5a6f1")
+    items.sort()
+    joined = b"".join(items)
+    t1 = _rot(joined, _xor_all(joined) % 11)
+    hex1 = hashlib.sha256(t1).hexdigest().encode()
+    t2 = _rot(hex1, _xor_all(hex1) % 11)
+    return hashlib.sha256(t2).hexdigest()
+
+
+def gen_login_signature(device_id: str, timestamp: str | int, random: int | str,
+                        refresh_token: str) -> str:
+    """`/login`(refreshToken 路)的 5 元素签名 —— 与 App `LoginService.refreshToken` 一致:
+    `[guest_token, deviceId, timestamp(ms), random, refreshToken]`。
+    """
+    return gen_native_signature([GUEST_TOKEN, str(device_id), str(timestamp),
+                                 str(random), str(refresh_token)])
 
 
 class WereadAppTokenError(RuntimeError):
@@ -287,7 +383,7 @@ def pull_from_emulator(adb: str = "", tmpdir: str | None = None,
             "refreshTokenExpired": row.get("refreshTokenExpired"),
             "userName": row.get("userName") or "",
             #: 这枚 token 是**安卓 App** 签发的 ⇒ 调用时要用安卓 App 的身份头
-            #: (与 HTTP 铸出来的 eink token 不能混用,见 `EINK_HEADERS` 上面的实测)
+            #: (2026-12-09 起纯 HTTP 铸的也是这一档,见 `mint_access_token_http`)
             "profile": "app",
             #: ★ **纯 HTTP 续期要用的设备号**(与上面这枚 token 无关,但同一个 App 账号)
             "deviceId": device_id,
@@ -322,12 +418,16 @@ def mint_access_token_http(device_id: str, refresh_token: str, *,
                            timeout: float = 25.0) -> dict[str, Any]:
     """**纯 HTTP** 换新 `accessToken`(不需要模拟器、不需要 App)。失败抛异常。
 
-    签名 = `sha256(f"{timestamp}{deviceId}{random}")`,**无密钥**;身份用 eink(见 `EINK_HEADERS`)。
-    ⚠️ 调用方拿到的 token **必须配 `EINK_HEADERS` 去用**(`WereadAppClient(profile="eink")`),
-    混用安卓 App 的头会 `-2012`。
+    ★★ **2026-12-09:改用原生签名(App 身份档)**。签名是
+    `gen_login_signature(...)`(复刻 `libencrypt.so::GenSignature`,见函数注释),
+    身份头用 `APP_HEADERS`。这样铸出来的 token **就是 App 档** —— 实测(2026-12-09):
+    · 第二号的 refreshToken 铸出来的 token 与模拟器库里那枚**逐字相同**;
+    · 第一号铸出的新 token,唤醒 App 后模拟器库里的值也变成它。
+    ⇒ 它不再是以前的 eink 档兜底品,**可以直接拿 `profile="app"` 调 `book/articles`**。
+    ⚠️ 旧实现(eink 档、`sha256(ts+did+random)` 签名)依然保留在历史注释里:
+    那条只能过认证,列表接口恒 `-2041`(2026-10-22 干净对照)。
     ⚠️ 响应里**可能带新的 `refreshToken`**(会轮换)⇒ 有就**必须写回**,否则用一次就废。
     """
-    import hashlib
     import random as _random
 
     import requests
@@ -337,13 +437,12 @@ def mint_access_token_http(device_id: str, refresh_token: str, *,
     ts = int(time.time() * 1000)
     rnd = _random.randint(1, 1000)
     body = {
-        "deviceId": device_id, "deviceName": _EINK_DEVICE_NAME, "inBackground": 0,
+        "deviceId": device_id, "deviceName": ANDROID_DEVICE_NAME, "inBackground": 0,
         "kickType": 1, "random": rnd, "refCgi": "", "refreshToken": refresh_token,
-        "signature": hashlib.sha256(f"{ts}{device_id}{rnd}".encode()).hexdigest(),
-        "timestamp": ts, "trackId": "",
-        "deviceType": _EINK_DEVICE_TYPE,
+        "signature": gen_login_signature(device_id, ts, rnd, refresh_token),
+        "timestamp": ts, "trackId": "", "virtualChannelId": "", "wxToken": 0,
     }
-    r = requests.post(LOGIN_URL, headers={**EINK_HEADERS,
+    r = requests.post(LOGIN_URL, headers={**APP_HEADERS,
                                           "content-type": "application/json; charset=UTF-8"},
                       data=json.dumps(body), timeout=timeout)
     j = r.json()
@@ -354,7 +453,8 @@ def mint_access_token_http(device_id: str, refresh_token: str, *,
     return {"accessToken": tok, "vid": str(j.get("vid") or ""),
             "refreshToken": str(j.get("refreshToken") or refresh_token),
             "userName": str((j.get("user") or {}).get("name") or ""),
-            "profile": "eink"}
+            #: ★ 原生签名铸出来的是 **App 档**(2026-12-09 实证,见函数注释)
+            "profile": "app"}
 
 
 def app_keys(session: Session, user_id: int) -> list[str]:
@@ -444,7 +544,8 @@ def verify_by_api(session: Session, user_id: int, *, profile: str = ""):
     配**安卓 App 的头**去问,一定回 `-2012` —— 那是"身份不配套",**不是 token 坏了**。
     我第一版就是从**库里旧凭据**读 profile,而此刻库里还是旧档,于是**刚铸出来的好 token
     被验活自己否掉**。⇒ 现在由**每条路各自声明**它要验的是哪个档:
-    `refresh_via_http` 声明 `eink`、`refresh`(唤醒 App 那条)声明 `app`。
+    `refresh_via_http` 与 `refresh`(唤醒 App 那条)都声明 `app`
+    (2026-12-09 起纯 HTTP 铸的也是 App 档)。
     """
     def _verify(token, vid) -> bool:
         from sqlalchemy import select
@@ -508,7 +609,7 @@ def refresh_via_http(session: Session, user_id: int, *, verify=None,
         return {"ok": False, "reason": f"{type(exc).__name__}: {str(exc)[:140]}"}
 
     if verify is None:
-        verify = verify_by_api(session, user_id, profile="eink")   # ★ 我铸的就是 eink 档
+        verify = verify_by_api(session, user_id, profile="app")   # ★ 原生签名铸的就是 app 档
     try:
         if not verify(blob["accessToken"], blob["vid"] or cur.get("vid")):
             return {"ok": False, "reason": "铸出来的 token 验活失败(接口不认)"}
@@ -531,31 +632,35 @@ def refresh_via_http(session: Session, user_id: int, *, verify=None,
 def refresh_with_wake(session: Session, user_id: int, *, adb: str = "",
                       attempts: int = 3, prefer_emulator: bool | None = None,
                       serial: str = "", platform: str = PLATFORM) -> dict[str, Any]:
-    """**唤醒 App → 重取 → 立刻验活**,不行就重试。返回 `{ok, ...}`。
+    """**先纯 HTTP 铸(App 档),不行才唤醒 App** 重取 → 验活 → 写回。返回 `{ok, ...}`。
 
     ⚠️ 这是"阅读数自愈"的入口。原来的 `_reget` 只是"重取一次、拿到**同一个值**、再失败"
     —— 那是**空转**(见 quark_kouling 里同一条教训):它让"这条路全断了"在日志里
     长得像"自愈机制在正常工作"。**有验活的才叫自愈。**
     ⚠️ 全部尝试都失败才返回 `ok=False` —— 那时才该惊动人工。
+
+    ★★★ **顺序在 2026-12-09 改回「HTTP 优先」—— 因为这条 HTTP 已经不是以前那条**:
+    2026-10-22 那组对照(「纯 HTTP 现铸 eink token ⇒ 恒定 -2041;模拟器 App token ⇒ 97 篇」)
+    说明的是 **eink 档**不能取数。当天的「HTTP 优先」之所以错,是因为它铸的是 eink 档;
+    现在 `mint_access_token_http` 用**原生签名**铸出的是 **App 档**,实测:
+      · 第二号:铸出的 token 与模拟器库里那枚**逐字相同**;
+      · 第一号:铸出新 token,唤醒 App 后模拟器库里的值**也变成它**。
+    ⇒ 两种来源在服务端是同一枚 token,不再有身份档差异。因此**默认先走 HTTP**:
+    模拟器根本不用开(以前每轮开机 10 次的折腾就此消失);HTTP 失败(RefreshToken
+    过期/被吊销/网络断)才去唤醒 App 兜底。
+    `prefer_emulator=True` = 明确只走 App 那一路(保留给特殊场景)。
     """
     last: dict[str, Any] = {"ok": False, "reason": "未尝试"}
-    # ★★★ **顺序在 2026-10-22 17:50 二次定案:模拟器 App token 优先,HTTP 只做兜底**。
-    #
-    # 当天 00:40 曾把顺序改成"HTTP 优先、模拟器只回落",理由是"19:52 铸的 token 回 -2012
-    # 是过期,不是 HTTP 不能用"。那个理由只证明了**认证**能过,**没有证明能取数** ——
-    # 17:45 的干净对照(同一分钟、同一本书、两个身份档):
-    #
-    #     纯 HTTP 现铸 eink token + eink 头  ⇒ `-2041`(恒定,换新铸也一样)
-    #     模拟器里 App 签发 token  + app 头   ⇒ **97 篇 / 93 篇带精确读数**
-    #
-    # ⇒ `-2041` 在 eink 档上是**身份档不被接受**,不是"额度被打光"。白天所有轮次
-    #   (08:04 / 14:05 / 17:20 / 17:42)全 `-2041`,正是因为这半天库里的凭据是 eink 档。
-    # ⚠️ **别再按"额度"处理这条**:加预算只能少发几次,拿不到读数还是拿不到。
-    #   eink 档只在**模拟器起不来**时兜底(它至少能证明认证通过,能触续期);
-    #   一旦取了 App token,就以 App 档为准(`profile="app"`)。
     http_reason = "未尝试"
     emu_online = False
     started_here = False
+    if prefer_emulator is not True:
+        http_out = refresh_via_http(session, user_id, platform=platform)  # 自己按 app 档验活
+        if http_out.get("ok"):
+            logger.info("微信读书 App token 已纯 HTTP 续期(App 档,模拟器未开机)")
+            return http_out
+        http_reason = str(http_out.get("reason"))[:80]
+        logger.info("纯 HTTP 铸 token 未成(%s),回落唤醒 App", http_reason[:80])
     if prefer_emulator is not False:
         #: ★ **按需启停**:模拟器不必一直开着,续期这一刻拉起来、取到就关。
         was_ready = emulator_ready(adb, serial=serial)
@@ -580,18 +685,6 @@ def refresh_with_wake(session: Session, user_id: int, *, adb: str = "",
             http_reason = "未尝试(只走 App 那一路)"
     else:
         last = {"ok": False, "reason": "模拟器不在"}
-    #: 模拟器取不到(没装/起不来/App 未登录)才回落纯 HTTP。
-    #: ⚠️ 这条路铸出来的是 **eink 档**:能过认证,但列表接口实测恒 `-2041`
-    #: (见上面的对照)。**不要**因为它 ok=True 就以为阅读数恢复了。
-    #: `prefer_emulator=False` = 明确只走 HTTP(测试/特殊场景),行为与旧版一致。
-    if prefer_emulator is not True:
-        http_out = refresh_via_http(session, user_id, platform=platform)  # 自己按 eink 档验活
-        if http_out.get("ok"):
-            logger.warning("本次只有 **eink 档** token(模拟器不可用)—— 认证可用,"
-                           "但列表接口实测会回 -2041,精确阅读数取不到;"
-                           "下次续期必须在模拟器可用时重取 App token")
-            return http_out
-        http_reason = str(http_out.get("reason"))[:60]
     return {"ok": False,
             # ⚠️ **全失败时必须给出"人要做的那一步"**(这条被 `test_全失败才报错并给出人工步骤` 守着):
             #    我 2026-10-11 加纯 HTTP 那条路时,把消息改成了"两条路都没成 —— …",

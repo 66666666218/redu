@@ -790,9 +790,10 @@ def _weread_collect(user_id: int, b: WechatBenchmark, weread: WereadClient,
                             "  · 若报「HTTP 铸 token 失败」⇒ 多半是 **`refreshToken` 本身过期/被吊销**,\n"
                             "    那才需要**开一次**雷电模拟器读账号库重取(用 "
                             "`scripts/weread_app_token.py`),**不必像以前那样一直开着**;\n"
-                            "  · 若报「身份不配套 / -2012」⇒ token 与客户端身份档对不上(见 "
-                            "`EINK_HEADERS` 的注释):纯 HTTP 铸出来的**只能是 eink 档**,\n"
-                            "    必须配 `profile=\"eink\"` 去调,拿安卓 App 的头一定回 `-2012`。")
+                            "  · 若报「身份不配套 / -2012」⇒ token 与客户端身份档对不上;"
+                            "2026-12-09 起纯 HTTP 铸的是 **App 档**(原生签名),"
+                            "配 `profile=\"app\"` 即可(旧库里若还是 eink 档,"
+                            "跑一次续期就会升上来)。")
                 except Exception:  # noqa: BLE001 - 告警失败不影响监听
                     logger.debug("App 路失效告警推送失败", exc_info=True)
     # 正文:先直抓 mp.weixin.qq.com(不占微信读书配额),**抓空了再用这篇的 reviewId

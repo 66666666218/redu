@@ -242,7 +242,10 @@ UC / 迅雷只有 `pan_types` 标签、没有我方链(卡片上是 `—`),要�
   - **两个曾把功劳挡住的缺陷(已修)**:① `refresh_with_wake` 原来先试纯 HTTP,而 HTTP 的验活
     把 `-2041` 当作"token 好"⇒ 永远不回落模拟器 ⇒ 库里始终是一枚打不通的 token;
     ② `cover` 用网页 cookie 一失败就整号判死 ⇒ 唯一能出读数的 App 路**根本没被调用**。
-  - **依赖**:模拟器要开着(`weread_refresh_tick` 在 `03:52/07:52/13:52/19:52` 各续一次)。
+  - **依赖**(2026-12-09 更新):**模拟器不必开着** —— 纯 HTTP 用原生签名铸 App 档 token
+    (见下方 2026-12-09 那条);`weread_refresh_tick` 在 `03:52/07:52/13:52/19:52` 各续一次,
+    平时不碰 adb,只在 HTTP 失败时按需拉起、取到即关。
+  - ⚠️ 上面这句 2026-10-18 时期的原文是「模拟器要开着」,已被 2026-12-09 的 D 方案取代。
   - **账号池**(`app/services/weread_accounts.py`)保留:单账号时行为与输出逐字不变,
     真要多账号时用 `python scripts/weread_accounts.py add --key weread#2 --cookie '<粘贴>'`
     (**先验后存**)。它**不是**本次的答案 —— 换账号那条已被实测证伪。
@@ -280,8 +283,32 @@ UC / 迅雷只有 `pan_types` 标签、没有我方链(卡片上是 `—`),要�
     + 同档内「最久没问过列表」轮转 + App 池冷静期 10 分钟。它们防的是 10-18 记过的**真额度**
     (硬打 80+ → `-2041` → `-2014`),**不是今天这条主因**。
   - **排查顺序(下次直接照这个来)**:`app=0` 且 `app_err=-2041` ⇒ **先查库里凭据的
-    `profile` 是不是 `eink`**,是就开模拟器重取 App token;只有 `profile=app` 仍 `-2041`
-    才轮到"额度"的处置。
+    `profile` 是不是 `eink`**,是就跑一次续期(`refresh_via_http` 现在会升成 app 档);
+    只有 `profile=app` 仍 `-2041` 才轮到"额度"的处置。
+- ★★★ **2026-12-09:纯 HTTP 直接铸 **App 档** token —— 模拟器可以彻底不开了**
+  - **签名已逆完并固化**:`/login` 请求体里的 `signature` 是
+    `weread.encrypt.EncryptUtils.i(String[])` → `libencrypt.so::GenSignature` 的输出。
+    算法(已复刻在 `app/services/weread_app_token.py::gen_native_signature`):
+    每个入参逐字节过 256 字节 Remap 表(表在 `.rodata` vaddr `0xd9fc`)→ 追加常量 `5a6f1`
+    → 字典序排序 → 拼接 → 按 `XOR_all % 11` 循环移位 → sha256→hex → 再按 hex 的
+    `XOR_all % 11` 移位 → 再 sha256。⚠️ `refreshToken` 路的入参是 **5 元素**:
+    `[guest_token(常量 5ecdcfd7f), deviceId, ts(毫秒), random, refreshToken]`。
+  - **校准与验收**:frida 在 App 进程里直接调原生函数,**9/9 golden 向量逐字一致**
+    (离线固定进 `tests/test_weread_native_signature.py`);真实 `/login` A/B 对照
+    同一时刻同一 token:原生签名+app 头 → **200 TOK**,旧 sha256 式 → **499 `-2041`**。
+  - **为什么这就解耦了模拟器**:实测(2026-12-09)同一 refreshToken 走纯 HTTP 铸出的
+    token 与唤醒 App 后库里那枚**逐字相同**(第二号直接相同;第一号铸出新值、唤醒 App 后
+    库里也变成它)⇒ 两种来源在服务端是同一枚 token、同一身份档。
+    ⇒ `refresh_with_wake` 顺序改回 **HTTP 优先**(模拟器只在 HTTP 失败时才按需拉起)。
+  - ⚠️ **别把两条公式弄混**:`sha256(ts+deviceId+random)` 是 **anti-replay 签名**
+    (`getAntiReplaySignature`,login 的 vid 路用),不是请求体里的 `signature`。
+    旧实现用它铸出来的是 eink 档(列表接口恒 `-2041`,2026-10-22 的对照)。
+  - ⚠️ **`-2041` 仍可能是额度**(与身份档无关):2026-12-09 两个号的 app 通道在
+    14:17 / 14:24 都撞 `-2041`,同一分钟模拟器现成 token 也一样 ⇒ 那是额度层,
+    按 `app_fail` 计数与冷静期处置,别再去开模拟器。
+  - 历史抓包(`data/_mitm_weread.txt` 2026-10-05 那条)对不上复刻公式:当时用的是
+    **旧 refreshToken**(`…@uote0PBtV004sRLdeQnWfQAA`,现已轮换)且 guest_token 可能不同;
+    live 200 + golden 对拍才是判据。
 
 看三处就知道本轮有没有兑现(不要把"success + new=2"当成"全推到了"):
 
