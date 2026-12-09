@@ -45,6 +45,7 @@ from sqlalchemy import func, or_, select
 
 from app.db.models import XunleiGroupShare
 from app.utils import get_logger
+from app.utils.sql_order import desc_nulls_last
 from app.services.chain_delivery import mark_newly_moved
 
 logger = get_logger(__name__)
@@ -1077,7 +1078,9 @@ def list_group_shares(session, user_id: int, status: str = "", limit: int = 200)
     if status:
         stmt = stmt.where(XunleiGroupShare.status == status)
     rows = session.scalars(
-        stmt.order_by(XunleiGroupShare.msg_time.desc().nullslast(),
+        #: ⚠️ MySQL 8.0 没有 `NULLS LAST`(2026-12-09 云端 1064),
+        #: 统一走 `desc_nulls_last`(见 app/utils/sql_order.py)。
+        stmt.order_by(*desc_nulls_last(XunleiGroupShare.msg_time),
                       XunleiGroupShare.id.desc()).limit(limit)).all()
     return [{"group_id": r.group_id, "group_name": r.group_name, "title": r.title,
              "origin_url": r.origin_url, "our_url": r.our_url, "pass_code": r.pass_code,

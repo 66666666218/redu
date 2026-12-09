@@ -26,6 +26,7 @@ from typing import Any
 import time
 
 from app.utils import get_logger
+from app.utils.sql_order import desc_nulls_last
 logger = get_logger(__name__)
 import app.services.feishu as _pkg  # 兼容 monkeypatch:FeishuClient 等经包命名空间运行时查找
 from app.services.feishu._cards import SECTIONS, SECTION_LABELS, _SERIES, _SHORT, _TABLES, _TS_COL, _agent_confidence_rank, _aligned_row, _batches, _col_set_row, _delta, _keyword_entries_rows, _md_safe, _section_lines, _split_messages, _w, build_daily, build_keyword_card, mask_own
@@ -104,7 +105,9 @@ def run_feishu_wechat_analysis(settings: Settings | None = None, db: Session | N
         for user in repository.list_enabled_users(db):
             rows = db.scalars(
                 select(WechatArticle).where(WechatArticle.user_id == user.id)
-                .order_by(WechatArticle.publish_at.desc().nulls_last()).limit(200)
+                #: ⚠️ MySQL 8.0 没有 `NULLS LAST`(2026-12-09 云端 1064),
+                #: 统一走 `desc_nulls_last`(见 app/utils/sql_order.py)。
+                .order_by(*desc_nulls_last(WechatArticle.publish_at)).limit(200)
             ).all()
             if not rows:
                 continue

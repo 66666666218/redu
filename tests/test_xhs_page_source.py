@@ -105,18 +105,34 @@ class TestWiring:
         out = rp._crawl_platform("xiaohongshu", ["网盘资源"])
         assert called["names"] == ["网盘资源"] and out[0]["snippet"] == "笔记标题"
 
-    def test_页面路被拦要转成平台硬失败(self, monkeypatch) -> None:
-        """★ **必须冒泡**:静默跳过会让"小红书被拦"长得像"小红书没热度"。"""
+    def test_页面路被拦且协议路也失败_才转成平台硬失败(self, monkeypatch) -> None:
+        """★ **必须冒泡**:静默跳过会让"小红书被拦"长得像"小红书没热度"。
+
+        ⚠️ **2026-12-09 订正**(迁移提交 `1b8b04c` 后本用例一直红,且会**真出网**):
+        上云改造把语义改成了「**页面路失败 ⇒ 回落协议路**,两条都挂才抛」——
+        只打页面路的桩会让协议路带着真实档案发请求(日志里实测读到了 `xhs_2`)。
+        所以两条路都要打桩,并断言**页面路的原因被留住**(那是人该看的那句)。
+        """
         from app.services import resource_presence as rp
+        from app.services import xhs_cdp_source as cdp
+        from app.services import xhs_protocol_source as xp
         from app.services.mediacrawler_source import MediaCrawlerError
 
-        def _boom(names):
+        def _boom_page(names):
             raise x.XhsPageError("要安全验证")
 
-        monkeypatch.setattr(x, "search", _boom)
+        def _boom_proto(names, settings=None, session=None, user_id=1, pages=1):
+            raise xp.XhsProtocolError("账号全在冷却中", kind="restricted")
+
+        #: CDP 路也要钉死 —— 本机 9223 上真开着浏览器时它会抢先返回真数据
+        monkeypatch.setattr(cdp, "available", lambda st=None: (False, "测试:端点不可达"))
+        monkeypatch.setattr(cdp, "ensure_running", lambda st=None: (False, "测试:不自启"))
+        monkeypatch.setattr(x, "search", _boom_page)
+        monkeypatch.setattr(xp, "search", _boom_proto)
         with pytest.raises(MediaCrawlerError) as e:
             rp._crawl_platform("xiaohongshu", ["网盘资源"])
         assert "xiaohongshu" in str(e.value) and "安全验证" in str(e.value)
+        assert "restricted" in str(e.value), "协议路的原因也要在报错里"
 
 
 class TestMultiAccount:

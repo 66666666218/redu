@@ -14,6 +14,7 @@ from app.services.weread_client import WereadAuthError, WereadError
 from app.services.wechat_analyzer import analyze_articles
 from app.services import wechat_monitor
 from app.utils import get_logger
+from app.utils.sql_order import desc_nulls_last
 
 logger = get_logger(__name__)
 
@@ -129,7 +130,9 @@ def wechat_analyze(limit: int = 200, user: User = Depends(get_current_user), db:
     """对已录入的公众号文章跑内容选题分析,返回报告(含盘链偏好/类目阅读/最佳时段洞察)。"""
     rows = db.scalars(
         select(WechatArticle).where(WechatArticle.user_id == user.id)
-        .order_by(WechatArticle.publish_at.desc().nulls_last()).limit(min(max(int(limit or 200), 1), 500))
+        #: ⚠️ MySQL 8.0 没有 `NULLS LAST`(2026-12-09 云端 1064),
+        #: 统一走 `desc_nulls_last`(见 app/utils/sql_order.py)。
+        .order_by(*desc_nulls_last(WechatArticle.publish_at)).limit(min(max(int(limit or 200), 1), 500))
     ).all()
     articles = [{"title": r.title, "content": r.content, "author": r.author, "publish_at": r.publish_at} for r in rows]
     return {"articles": len(articles), "insights": _traffic_insights(rows),

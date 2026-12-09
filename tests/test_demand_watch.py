@@ -2237,3 +2237,65 @@ def test_热榜作品名进搜索词表_喂过的不再喂(session):
     session.commit()
 
     assert hot_cycle.unfed_hot_work_names(session, 1, top=5) == ["饥困荒野"]
+
+
+# ---------------------------------------------------------------------------
+# tick 的"没登录态 = 跳过,不是故障"(2026-12-09 补)
+# ---------------------------------------------------------------------------
+
+
+class _TickS(_S):
+    demand_latest_enabled = True
+    demand_expand_enabled = True
+    demand_xhs_enabled = False
+
+
+def _raise_need_login(*a, **k):
+    from app.services.douyin_protocol_source import DouyinProtocolError
+
+    raise DouyinProtocolError("请先登录,再继续搜索吧", kind="need_login")
+
+
+def test_没有登录态的租户_四段都跳过且不刷ERROR(monkeypatch, caplog):
+    """云端只有 user=1 有 `douyin` 凭据;4/5/3/2 每 4 小时各刷 2 条 ERROR traceback。
+
+    判据必须落在 `kind="need_login"` —— 「这个租户本来就没有采集号」不是链路故障。
+    ⚠️ `demand_watch_tick` **自己从 app.db 取 session**,所以库也要换成有用户的替身库
+    (fixture 的 session 是另一个连接,直接用会「循环体一次都不进」而测试空转 ——
+    第一版就是这么假绿的)。
+    """
+    import logging
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db.database import Base
+    from app.db.models import User
+    from app.services import demand_watch as _dw
+
+    eng = create_engine("sqlite://")
+    Base.metadata.create_all(eng)
+    maker = sessionmaker(bind=eng, autoflush=False, expire_on_commit=False)
+    seed = maker()
+    seed.add(User(id=1, username="u1", email="u1@b.c", password_hash="x", enabled=True))
+    seed.commit()
+    seed.close()
+    monkeypatch.setattr("app.db.get_session_local", lambda: maker)
+
+    #: `run_user` 的生产行为:自己在内部吃掉 need_login 并返回 skipped —— 不往外抛,
+    #: 所以外层的 `except` 不该有任何 ERROR。后两段没有这层内处理,靠 tick 自己的判据。
+    monkeypatch.setattr(_dw, "run_user",
+                        lambda db, uid, st=None: {"skipped": "no_douyin_credential"})
+    monkeypatch.setattr(_dw, "discover_latest", _raise_need_login)
+    monkeypatch.setattr(_dw, "discover_names", _raise_need_login)
+
+    with caplog.at_level(logging.INFO, logger=_dw.logger.name):
+        assert _dw.demand_watch_tick(_TickS()) == 0
+
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert not errors, (
+        "没有登录态被记成了 ERROR —— 会每 4 小时刷一次假故障:"
+        + ";".join(r.getMessage() for r in errors))
+    #: 两段都该留下"跳过"的记录(而不是什么都不说 —— 静默跳过也是本仓忌讳)
+    skipped = [r.getMessage() for r in caplog.records if "没有抖音登录态" in r.getMessage()]
+    assert len(skipped) >= 2, f"两段都应记录跳过,实际只有:{skipped}"

@@ -1872,10 +1872,7 @@ def run_user(db, user_id: int = 1, settings=None) -> dict:
     try:
         videos = source_videos(db, user_id, settings, stats=age_stats)
     except Exception as exc:  # noqa: BLE001 - 只拦"这个号没登录",其余照旧往上抛
-        from app.services.douyin_protocol_source import DouyinProtocolError
-
-        if not (isinstance(exc, DouyinProtocolError)
-                and getattr(exc, "kind", "") == "need_login"):
+        if not _is_need_login(exc):
             raise
         logger.info("需求名监控:user=%s 没有抖音登录态(%s),本轮跳过 —— 不是链路故障",
                     user_id, str(exc)[:60])
@@ -2950,6 +2947,18 @@ def _settings():
     return get_settings()
 
 
+def _is_need_login(exc: BaseException) -> bool:
+    """`DouyinProtocolError(kind="need_login")` —— 「这个租户本来就没采集号」。
+
+    判据落在**响应自己说的原因**上,不靠预先检查凭据(预先检查会把"凭据刚好过期"
+    也一起吞掉,那才是真的要人动手的那种;见 `run_user` 的同一段说明)。
+    """
+    from app.services.douyin_protocol_source import DouyinProtocolError
+
+    return (isinstance(exc, DouyinProtocolError)
+            and getattr(exc, "kind", "") == "need_login")
+
+
 def demand_watch_tick(settings=None) -> int:
     """计划任务入口:每个用户跑一轮。返回推出去的卡片数。"""
     from app.db import get_session_local
@@ -2983,6 +2992,17 @@ def demand_watch_tick(settings=None) -> int:
                     if kept and push_latest(kept, settings):
                         record(db, int(uid), "douyin", kept)
                         n += 1
+            except Exception as exc:  # noqa: BLE001 - 单段失败不影响其他平台
+                #: ★ **没有抖音登录态 = 跳过,不是故障**(与 `run_user` 同一条纪律,
+                #: 2026-12-09 补):云端只有 user=1 有 `douyin` 凭据,4/5/3/2 每 4 小时
+                #: 每人刷 2 条 ERROR traceback —— 而那是「这个租户本来就没有采集号」,
+                #: 不是链路坏了。判据落在**响应自己说的原因**(`kind="need_login"`)。
+                if _is_need_login(exc):
+                    logger.info("最新大瓜:user=%s 没有抖音登录态(%s),跳过 —— 不是链路故障",
+                                uid, str(exc)[:60])
+                else:
+                    logger.exception("最新大瓜失败 user=%s", uid)
+                db.rollback()
             except Exception:  # noqa: BLE001 - 单段失败不影响其他平台
                 logger.exception("最新大瓜失败 user=%s", uid)
                 db.rollback()
@@ -2993,6 +3013,13 @@ def demand_watch_tick(settings=None) -> int:
                     names = discover_names(db, int(uid), settings)
                     if names and push_expand(names, settings):
                         n += 1
+            except Exception as exc:  # noqa: BLE001 - 单段失败不影响其他平台
+                #: 同上:没登录态的租户不该每 4 小时刷一条 ERROR traceback。
+                if _is_need_login(exc):
+                    logger.info("发现新名字:user=%s 没有抖音登录态,跳过 —— 不是链路故障", uid)
+                else:
+                    logger.exception("发现新名字失败 user=%s", uid)
+                db.rollback()
             except Exception:  # noqa: BLE001 - 单段失败不影响其他平台
                 logger.exception("发现新名字失败 user=%s", uid)
                 db.rollback()

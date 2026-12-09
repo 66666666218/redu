@@ -35,6 +35,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.utils import get_logger
+from app.utils.sql_order import desc_nulls_last
 from app.services.chain_delivery import mark_newly_moved
 
 if TYPE_CHECKING:
@@ -917,7 +918,10 @@ def group_keywords(session, user_id: int, top: int = 3, days: int = 7) -> list[s
         select(XunleiGroupShare.title, XunleiGroupShare.msg_time)
         .where(XunleiGroupShare.user_id == user_id,
                XunleiGroupShare.title != "")
-        .order_by(XunleiGroupShare.msg_time.desc().nullslast(),
+        #: ⚠️ 原来写的是 `.desc().nullslast()` —— **MySQL 8.0 没有 `NULLS LAST` 语法**
+        #: (2026-12-09 云端 `douyin_leads_dagua_tick` 每轮 1064,本机 SQLite 上正常),
+        #: 统一改走 `desc_nulls_last`(见 app/utils/sql_order.py)。
+        .order_by(*desc_nulls_last(XunleiGroupShare.msg_time),
                   XunleiGroupShare.id.desc()).limit(top * 6)).all()
     words: list[str] = []
     for title, msg_time in rows:

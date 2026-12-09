@@ -733,9 +733,21 @@ python scripts/wemp_cred.py --check          # 以后想确认还能不能用
 - **成套凭据**:`data/xhs_session_<档案>.json`(cookie + `ssk` 同源导出,
   `tools/xhs_browser_login.py` 生成)。`ssk` 是 `XYS_` 签名 `x6/x7` 的派生源(§21.2)。
 - **出口必须是本机家宽**:远程机房 IP 打小红书会被 300011。方案是**反向 SSH 隧道**:
-  本机 `ssh -R 127.0.0.1:18080:127.0.0.1:<本机代理端口>` → 远端 `socat` 把
+  本机 `ssh -R 127.0.0.1:18080:127.0.0.1:26967` → 远端 `socat` 把
   `172.22.0.1:18081` 转到 `127.0.0.1:18080` → 容器 `.env` 配
-  `XHS_PROXY=http://172.22.0.1:18081`。**隧道与 socat 都未持久化**,重启后要重建。
+  `XHS_PROXY=http://172.22.0.1:18081`。
+  **隧道已持久化(2026-12-09)**:`scripts/win/xhs_tunnel_loop.bat`(ssh 退出即 20 秒后
+  重连,内置远端 socat 缺失时的 `pgrep || setsid socat` 预检)+
+  `scripts/win/xhs_tunnel_hidden.vbs`;注册走
+  `scripts/win/install_xhs_tunnel.bat`(每小时 `RedianXhsTunnel_Watchdog` 用
+  `schtasks`、登录自启用启动文件夹 `RedianXhsTunnel_AutoStart.vbs`,均免管理员)。
+  日志 `data/xhs_tunnel.log`。⚠️ **sshd 必须用 Git 的**
+  (`C:\Program Files\Git\usr\bin\ssh.exe`)——Windows 自带 OpenSSH 会因为
+  `data/remote_sync_key` 的 ACL 太宽直接拒绝加载密钥,报「UNPROTECTED PRIVATE KEY FILE」。
+  ⚠️ 幂等判据是「**是否有另一个 `xhs_tunnel_loop.bat` 在跑**」,且要**排除判据自己的父 cmd**
+  (第一版没排除 ⇒ 永远判「已在跑」⇒ 一行日志都没有)。
+  ⚠️ **反向隧道死掉时远端 18081 照样 LISTEN**(socat 还活着),云端只会看到
+  `Proxy CONNECT aborted` —— 判活要**穿过隧道打一次**,不能只看端口。
 - **镜像不要是旧的**:旧镜像里 `_search_with` 的签名档位把 `XYW_` 排在 ssk 前面 ⇒
   有 ssk 也永远走 XYW_ ⇒ 必 300011(§21.2 的第五族)。发版后才对。
 
@@ -795,6 +807,20 @@ python scripts/wemp_cred.py --check          # 以后想确认还能不能用
   **给已被限的账号继续记账**(每次协议探测都是「第三方脚本浏览」的证据),结论也写错侧。
   同理,抖音 Cookie 那行的验活失败自动重导(`_douyin_reheal`)在云端会如实报
   「无法从浏览器档案重导」而不是假装做了。
+
+**★ 2026-12-09 两件云端事故(都只在部署侧可见,本机 SQLite 全程正常)**:
+
+1. **`NULLS LAST` 在 MySQL 上不存在** —— `douyin_leads.group_keywords` 等 4 处写成
+   `.desc().nullslast()`(`.nulls_last()` 拼法同样差),云端 `douyin_leads_dagua_tick`
+   **每轮 1064**、`/api/wechat/analyze` 500,本机测试全绿。统一改走
+   `app/utils/sql_order.desc_nulls_last()`(`ORDER BY (col IS NULL), col DESC` ——
+   SQLite/MySQL 都认)。守卫 `tests/test_sql_order_mysql.py`:MySQL 方言编译 + **AST**
+   扫全仓不许再出现这两个方法调用。⚠️ 判据:凡「本机绿、云端炸」的排序/函数差异,
+   **先把 SQL 在两套方言里各编译一次**,别只跑 SQLite 测试。
+2. **"没有抖音登录态"不是故障(第二处)** —— `demand_watch.run_user` 早就是这么判的,
+   但 `discover_latest`/`discover_names` 两段仍 `logger.exception`,云端 user=4/5/3/2
+   (库里只有 user=1 有 `douyin` 凭据)**每 4 小时各刷 2 条 ERROR traceback**。
+   改用 `_is_need_login(exc)`(`kind="need_login"`)判据,记 INFO「跳过 —— 不是链路故障」。
 
 **远程 `.env` 需要的配置项**(改前 `cp -a .env .env.bak.$(date +%s)`):
 
