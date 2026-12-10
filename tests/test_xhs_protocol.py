@@ -212,10 +212,23 @@ class TestErrors:
         monkeypatch.setattr(xp, "_GAP", 0.0)
         return xp.search(["甲"], settings=_S(), session=None)
 
-    def test_461_是签名问题不是没搜到(self, monkeypatch) -> None:
+    def test_461静默空是设备级风控不是签名问题(self, monkeypatch) -> None:
+        """★★ 2026-12-10 一手对照**推翻了旧判据**(旧断言是 `kind == "sign"`)。
+
+        同一枚会话、同一出口、同一指纹下:
+          · `user/me` / `unread_count`(GET) 仍 **200 真数据** ⇒ 会话活着;
+          · search 换 `XYS_`/`XYW_`、补 `x-rap-param`、换 `so`/`v2` —— **全是 461 静默空**;
+          · **真浏览器页面自己发的搜索**同样 461 静默空,页面停在
+            `website-login/captcha?verifyType=217&verifyBiz=461`。
+        ⇒ 这不是"签名没算对",是**服务端对这台设备的搜索风控**。
+        ⚠️ 旧归因的代价:`kind="sign"` ⇒ 池标 `unknown` + **0 秒冷却** ⇒ 每 2 小时空烧
+        一发、连 20 轮、告警还写着「签名/指纹没通过」,没人知道要人去验。
+        """
         with pytest.raises(xp.XhsProtocolError) as e:
             self._run(monkeypatch, _Resp(status=461))
-        assert e.value.kind == "sign" and "461" in str(e.value)
+        assert e.value.kind == "risk_control", str(e.value)
+        assert e.value.needs_human, "设备级风控必须进告警 —— 否则又是一个'烧 20 轮没人管'"
+        assert "461" in str(e.value)
 
     def test_406_提示换XYW格式(self, monkeypatch) -> None:
         with pytest.raises(xp.XhsProtocolError) as e:

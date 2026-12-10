@@ -306,9 +306,20 @@ def _classify(status: int, text: str, d: dict | None) -> None:
                 f" `x-*` 是不是 8 个(见 `tools/xhs_api_trace.py`);\n"
                 f"  · **真账号级处罚**:换号或过验证 `python tools/xhs_pass_verify.py <档案目录>`"
                 + _fp_note(), kind="restricted", needs_human=True)
+        #: ★★★ **2026-12-10 一手对照推翻了「461 静默空 = 签名坏了」**(同
+        #: `xhs_protocol_source._search_with` 的同一段):
+        #: 身份类 GET(`user/me`/`unread_count`)仍 200 ⇒ 会话活着;
+        #: 而**真浏览器页面自己发的搜索**也回 461 静默空,页面停在
+        #: `website-login/captcha?verifyType=217&verifyBiz=461` ⇒
+        #: 这是**服务端对这台设备的搜索/互动类请求整体开的风控**,不是签名没算对。
+        #: 换签名格式/补 `x-rap-param`/换 host·版本**都不改变这个码**。
         raise XhsApiError(
-            f"**HTTP 461** —— 签名/指纹没通过(不是「没数据」)。响应:{body[:90]}"
-            f" —— 照 `doc/小红书纯协议-链路拆解.md` §5 排查", kind="sign")
+            f"**HTTP 461(静默空)** —— 搜索/互动类请求被**服务端风控**拦下,不是签名问题。"
+            f"同一枚会话的身份 GET 仍 200,真浏览器自己搜也一样被拦"
+            f"(`website-login/captcha?verifyBiz=461`)。响应:{body[:90]}"
+            f" —— 修法:浏览器里过人机验证(`tools/xhs_pass_verify.py <档案目录>`)或换号;"
+            f"别再调签名。见 `doc/小红书纯协议-链路拆解.md` §19",
+            kind="risk_control", needs_human=True)
     if status == 406:
         raise XhsApiError("**HTTP 406** —— 这个接口要 `XYW_` 格式(不是 `XYS_`)", kind="sign")
     if status == 404:
@@ -469,8 +480,10 @@ def call(name: str, *, params: dict[str, Any] | None = None,
             _classify(int(r.status_code), str(r.text or ""), d)
         except XhsApiError as exc:
             pool.report(ref, pool.from_error(exc.kind, str(exc)), str(exc))
-            if exc.kind in ("sign", "api"):
-                #: 签名/代码 bug —— 换号无用,别烧别人的额度
+            if exc.kind in ("sign", "api", "risk_control"):
+                #: 签名/代码 bug —— 换号无用,别烧别人的额度。
+                #: ★ `risk_control`(2026-12-10):搜索/互动类请求被**设备级**风控,
+                #: 换号躲不过(真浏览器自己发也 461)⇒ 别拿别的号去撞。
                 raise
             last_exc = exc
             logger.warning("小红书账号 %s 失败(%s),换下一个", ref.label or ref.key, exc.kind)

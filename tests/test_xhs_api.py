@@ -285,13 +285,19 @@ class TestClassify:
         assert "代码 bug" in str(e.value)
 
     def test_461静默空不能被读成没数据(self, monkeypatch) -> None:
-        """★ `461 + code:0,data:{}` 是**签名没过**,不是"这个资源没人发"。"""
+        """★ `461 + code:0,data:{}` **绝不能**被读成"这个资源没人发"。
+
+        ⚠️ 2026-12-10 订正:`kind` 是 **`risk_control`** 而不是旧的 `sign` ——
+        同一枚会话的身份 GET 仍 200、真浏览器页面自己发的搜索**也是** 461 静默空
+        (页面停在 `captcha?verifyBiz=461`)⇒ 设备级风控,不是签名没算对。
+        """
         _FakePool().install(monkeypatch)
         _capture(monkeypatch, _Resp(status=461, payload={"code": 0, "success": True,
                                                          "data": {}}))
         with pytest.raises(xhs_api.XhsApiError) as e:
             xhs_api.comments("n1", settings=_S())
-        assert e.value.kind == "sign"
+        assert e.value.kind == "risk_control", str(e.value)
+        assert e.value.needs_human, "设备级风控不进告警 = 又一轮静默空烧"
 
     def test_461带300011是账号级(self, monkeypatch) -> None:
         _FakePool().install(monkeypatch)

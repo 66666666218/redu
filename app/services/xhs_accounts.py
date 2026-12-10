@@ -427,6 +427,12 @@ def from_error(kind: str, msg: str = "") -> str:
     k = str(kind or "").lower()
     if k == "restricted":
         return STATE_RESTRICTED
+    if k == "risk_control":
+        #: ★ 2026-12-10:461 静默空 = **设备级风控**(真浏览器自己发也被拦),
+        #: 与"账号被封"不是一回事 —— 但它**要人去过验证**,故归 `need_verify`(12h 冷却)。
+        #: ⚠️ 过去这一支被归成 `sign` ⇒ `unknown` + **0 秒冷却** ⇒ 每 2 小时空烧一发、
+        #: 连续 20 轮也没人被告警升级(告警文案还写着"签名/指纹没通过")。
+        return STATE_NEED_VERIFY
     if k == "need_login":
         #: ⚠️ `need_login` 既可能是"游客档"也可能是"过期" —— 看文案区分:
         #: 说"已过期"是 expired,否则按 guest(要靠重登而不是刷新)

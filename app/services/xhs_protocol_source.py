@@ -518,16 +518,26 @@ def _search_with(ck: dict, ssk: bytes, kws: list[str], st, pages: int,
                 raise XhsProtocolError(f"请求失败:{type(exc).__name__}: {str(exc)[:90]}",
                                        kind="network") from exc
             if r.status_code == 461:
-                # ⚠️ **461 的响应体要分开读**(2026-10-10 实测矩阵):
-                #   · 响应体 `code:0, data:{}`(**静默空**)⇒ 多半是**签名/指纹没通过**;
-                #   · 带 `300011` ⇒ 这个码有**四族**(见 `doc` §14.1 与
-                #     `xhs_api._classify` 的同一段):签名格式 / 模板版本 / `x-rap-param`
-                #     没发 / **脚本请求密度**。⚠️ 2026-12-01 实测:前 4 发全 200 真数据、
-                #     第 5 发才 300011,而**同一时刻浏览器里那枚会话被销** ⇒ 最常见的成因
-                #     是「刚铸的会话 + 连发脚本请求」,**修法是重登,不是换号**
-                #     (更不是"账号级封禁、只能等解封" —— 那句 10-15 之后就不成立了:
-                #     两个不同号、两枚全新会话回的是同一个 300011)。
-                # 混成一句话的代价:会把"我们自己把会话打死"读成"账号被判了"。
+                # ★★★ **2026-12-10 一手对照把「461 静默空 = 签名坏了」这条判据推翻了**:
+                #
+                #   | 条件(同一枚会话、同一出口、同一指纹) | 结果 |
+                #   |---|---|
+                #   | `user/me` / `unread_count`(GET,身份类) | **200 真数据** |
+                #   | search POST · `XYS_` 现状(无反爬头) | 461 静默空 |
+                #   | search POST · `XYS_` **补全** `x-rap-param`/`x-mns`/`xy-direction` | **461 静默空(照旧)** |
+                #   | search POST · `XYW_`(带反爬头) | 200 + **300011** |
+                #   | search POST · `so.xiaohongshu.com` + **v2** 路径 + 浏览器同款 body | 461 静默空 |
+                #   | homefeed POST(非搜索) | 461 + **300011** |
+                #   | **真浏览器页面自己发的 v2 搜索**(`webdriver=false`、完整 JS 环境) | **461 静默空** |
+                #
+                #   ⇒ 头集/签名已经不是分界线:**换签名格式、补反爬头、换 host/版本都不变**。
+                #   而真浏览器自己也被拦 ⇒ 不是我们在算法上做错了什么,是**服务端对这台
+                #   设备的搜索类请求整体开了风控**(同期浏览器停在
+                #   `website-login/captcha?verifyType=217&verifyBiz=461`)。身份类 GET 不受影响,
+                #   说明会话本身**是活的**。
+                #
+                # 另外保留旧矩阵的教训(2026-10-10):`code:0, data:{}` 的静默空**绝不能**
+                # 被读成"没搜到";`300011` 那一支继续按四族分开报(见下)。
                 _body = r.text[:300]
                 if "300011" in _body or "账号存在异常" in _body or "Account abnormal" in _body:
                     raise XhsProtocolError(
@@ -543,9 +553,16 @@ def _search_with(ck: dict, ssk: bytes, kws: list[str], st, pages: int,
                         + _fp_note(),
                         kind="restricted", needs_human=True)
                 raise XhsProtocolError(
-                    f"**HTTP 461** —— 签名/指纹没通过(不是「没搜到」)。"
+                    f"**HTTP 461(静默空)** —— 搜索/互动类请求被**服务端风控**拦下,"
+                    f"**不是签名没算对**。2026-12-10 对照:同一枚会话的 `user/me`/`unread_count` "
+                    f"仍 **200**,而**真浏览器页面自己发的搜索**同样回 461 静默空(它停在 "
+                    f"`website-login/captcha?verifyBiz=461`)⇒ 换签名格式(`XYS_`/`XYW_`)、补 "
+                    f"`x-rap-param`、换 host(`so`)/版本(`v2`)**都不改变这个码**。"
                     f"当前格式 `{_fmt}`、x_rap={_rap};响应体:{_body[:90]}"
-                    f" —— 照 `doc/小红书纯协议-链路拆解.md` §5 排查", kind="sign")
+                    f" —— 修法:在浏览器里**过人机验证**(`tools/xhs_pass_verify.py <档案目录>`)"
+                    f"或**换一个没被风控的号**;别再调签名。"
+                    f"排查记录见 `doc/小红书纯协议-链路拆解.md` §19",
+                    kind="risk_control", needs_human=True)
             if r.status_code == 406:
                 raise XhsProtocolError(
                     "**HTTP 406** —— 这个接口要 `XYW_` 格式(不是 `XYS_`)。"
@@ -647,6 +664,8 @@ def search(keywords: list[str], settings=None, session=None, user_id: int = 1,
       · 两条路(协议 / 页面)**共用同一份健康状态**。
 
     ⚠️ **签名类错误(`kind="sign"`)不换号** —— 那是算法问题,换号没用,直接抛。
+    ★ **`kind="risk_control"` 也不换号**(2026-12-10):该**设备**的搜索类请求被服务端
+    整体风控(真浏览器自己发也 461)⇒ 换号在同一台设备上躲不过,只会多烧一枚号。
     """
     kws = [str(k).strip() for k in (keywords or []) if str(k).strip()]
     if not kws:
@@ -743,8 +762,11 @@ def search(keywords: list[str], settings=None, session=None, user_id: int = 1,
         except XhsProtocolError as exc:
             state = pool.from_error(exc.kind, str(exc))
             pool.report(ref, state, str(exc))
-            if exc.kind == "sign":
-                #: 签名/算法问题 —— 换号无用,别浪费轮次
+            if exc.kind in ("sign", "risk_control"):
+                #: 签名/算法问题 ⇒ 换号无用,别浪费轮次。
+                #: ★ `risk_control`(2026-12-10 新增):该**设备**的搜索类请求被服务端
+                #: 整体风控 —— 换号在同一台设备上也躲不过,把轮次打在别的号上只是
+                #: "多烧一枚号"。真要恢复得过人机验证(`xhs_pass_verify`)。
                 raise
             last_exc = exc
             failures.append((label, f"{exc.kind}: {str(exc)[:120]}"))

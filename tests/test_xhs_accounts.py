@@ -172,6 +172,19 @@ class TestFromError:
         把好号一串串地误封 ⇒ 必须映射成 `unknown`(不设冷却)。"""
         assert A.from_error("sign", "461") == A.STATE_UNKNOWN
 
+    def test_设备级风控要人去过验证(self) -> None:
+        """★★ 2026-12-10:461 静默空 = **设备级风控**(真浏览器自己搜也被拦)。
+
+        ⚠️ 它过去被归成 `sign` ⇒ `unknown` + **0 秒冷却** ⇒ 每 2 小时空烧一发、
+        连 20 轮也没引起注意(告警文案还写着「签名/指纹没通过」)。
+        ⇒ 现在映射成 `need_verify`:12 小时冷却 + 进 `NEEDS_HUMAN` 告警。
+        """
+        assert A.from_error("risk_control", "HTTP 461 静默空") == A.STATE_NEED_VERIFY
+        assert A.STATE_NEED_VERIFY in A.NEEDS_HUMAN
+        assert A.COOLDOWN_S[A.STATE_NEED_VERIFY] >= 3600, "冷却必须够长,别再每 2 小时空烧"
+        assert A.STATE_NEED_VERIFY not in A.HARMFUL_STATES, (
+            "硬试一轮不会更糟 ⇒ 不该和 restricted 一样被当'绝不能再碰'")
+
 
 class _SProfile:
     """只配一枚档案 `data/prof1`(孪生实验用:它同时有档案目录与会话文件)。"""
