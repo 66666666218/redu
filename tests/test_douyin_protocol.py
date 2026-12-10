@@ -598,6 +598,74 @@ def test_没有_session_时也不能每次随机() -> None:
 
 
 # ---------------------------------------------------------------------------
+# ★ 2026-12-10:这个租户**加密库里有没有可用的登录凭据**(`has_login`)
+# ---------------------------------------------------------------------------
+#
+# 云端实况:uid2–5 的加密库没有 `douyin` 行,却每轮照发匿名搜索固定回 2483。
+# 判据 = 有行 **且** 能解开 **且** 明文非空;它与「过没过期」是两回事(后者要发请求)。
+
+
+@pytest.fixture
+def cookie_session():
+    """带 `UserCookie` 的内存库(与 `fp_session` 分开:那个只建 system_config)。"""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db import models  # noqa: F401
+    from app.db.database import Base
+
+    eng = create_engine("sqlite://")
+    Base.metadata.create_all(eng)
+    db = sessionmaker(bind=eng)()
+    yield db
+    db.close()
+
+
+def test_has_login_没有库时按有凭据处理() -> None:
+    """调用方拿不到 session 时没有判据 —— 维持旧行为(发请求),别静默停链。"""
+    assert dp.has_login(None, 1) is True
+
+
+def test_has_login_没有行时为假(cookie_session) -> None:
+    """★ 云端 uid2–5 的正是这个形状:一行都没有 ⇒ False(调用方据此跳过)。"""
+    assert dp.has_login(cookie_session, 2) is False
+
+
+def test_has_login_有可解密的非空行时为真(cookie_session) -> None:
+    from app.services.cookie_store import set_cookie
+
+    set_cookie(cookie_session, 1, "douyin", "sessionid=abc; ttwebid=1")
+    assert dp.has_login(cookie_session, 1) is True
+
+
+def test_has_login_空明文行不算有效凭据(cookie_session) -> None:
+    """行在、能解密,但明文是空串 —— 等于没配,发出去照样 2483。"""
+    from app.services.cookie_store import set_cookie
+
+    set_cookie(cookie_session, 1, "douyin", "   ")
+    assert dp.has_login(cookie_session, 1) is False
+
+
+def test_has_login_只看指定的账号键(cookie_session) -> None:
+    """`douyin#2` 有行不代表默认账号 `douyin` 有 —— 两个号是独立凭据。"""
+    from app.services.cookie_store import set_cookie
+
+    set_cookie(cookie_session, 1, "douyin#2", "sessionid=second")
+    assert dp.has_login(cookie_session, 1) is False
+    assert dp.has_login(cookie_session, 1, cookie_key="douyin#2") is True
+
+
+def test_has_login_坏行按有凭据处理(cookie_session) -> None:
+    """解密失败(密钥轮换/临时密钥时期)⇒ 当「有」:让请求去报 failed,
+    而不是把有号租户静默停掉(与 `in_verify_cooldown` 的"读不到就当不在"同向)。"""
+    from app.db.models import UserCookie
+
+    cookie_session.add(UserCookie(user_id=1, platform="douyin", cookie="not-a-fernet-token"))
+    cookie_session.commit()
+    assert dp.has_login(cookie_session, 1) is True
+
+
+# ---------------------------------------------------------------------------
 # ★★ 验证冷却闸(用户口径「处理埋点避免再出滑块」)
 # ---------------------------------------------------------------------------
 

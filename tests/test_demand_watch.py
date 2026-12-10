@@ -2299,3 +2299,107 @@ def test_没有登录态的租户_四段都跳过且不刷ERROR(monkeypatch, cap
     #: 两段都该留下"跳过"的记录(而不是什么都不说 —— 静默跳过也是本仓忌讳)
     skipped = [r.getMessage() for r in caplog.records if "没有抖音登录态" in r.getMessage()]
     assert len(skipped) >= 2, f"两段都应记录跳过,实际只有:{skipped}"
+
+
+# ---------------------------------------------------------------------------
+# ★ 2026-12-10:云端无凭据租户在**发请求之前**就跳过(不是发完靠 need_login 吞)
+# ---------------------------------------------------------------------------
+
+
+def test_云端无凭据时抖音三段不发请求_小红书照跑(monkeypatch, caplog):
+    """云端实况:uid2–5 加密库没有 `douyin` 行,三段每轮各发一次匿名搜索回 2483。
+
+    ⚠️ 判据只在**无浏览器取数能力**的实例上启用(`_browser_ok()` False = 云端 hotspot);
+    本机有 Edge 档案 ⇒ 库里没行也能取数,不该跳过。
+    断言四件事:三段零调用、`dps.search` 零调用、留 ≥2 条「没有抖音登录态」INFO、
+    `scan_xhs` 仍被调用(它不受抖音凭据影响)。
+    """
+    import logging
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db.database import Base
+    from app.db.models import User
+    from app.services import demand_watch as _dw, douyin_protocol_source
+
+    eng = create_engine("sqlite://")
+    Base.metadata.create_all(eng)
+    maker = sessionmaker(bind=eng, autoflush=False, expire_on_commit=False)
+    seed = maker()
+    seed.add(User(id=1, username="u1", email="u1@b.c", password_hash="x", enabled=True))
+    seed.commit()
+    seed.close()
+    monkeypatch.setattr("app.db.get_session_local", lambda: maker)
+    monkeypatch.setattr(_dw, "_browser_ok", lambda: False)
+
+    calls: dict[str, int] = {"run_user": 0, "latest": 0, "names": 0, "xhs": 0, "search": 0}
+
+    def _spy_run(db, uid, st=None) -> dict:
+        calls["run_user"] += 1
+        return {"pushed": 0}
+
+    def _spy_latest(db, uid, st=None) -> list:
+        calls["latest"] += 1
+        return []
+
+    def _spy_names(db, uid, st=None) -> list:
+        calls["names"] += 1
+        return []
+
+    monkeypatch.setattr(_dw, "run_user", _spy_run)
+    monkeypatch.setattr(_dw, "discover_latest", _spy_latest)
+    monkeypatch.setattr(_dw, "discover_names", _spy_names)
+    monkeypatch.setattr(_dw, "scan_xhs", lambda db, uid, st: calls.__setitem__("xhs", calls["xhs"] + 1))
+    monkeypatch.setattr(douyin_protocol_source, "search",
+                        lambda *a, **k: calls.__setitem__("search", calls["search"] + 1) or [])
+
+    class _Sxhs(_TickS):
+        demand_xhs_enabled = True   # 基线 `_TickS` 默认关掉小红书段,本用例要验它照跑
+
+    with caplog.at_level(logging.INFO, logger=_dw.logger.name):
+        assert _dw.demand_watch_tick(_Sxhs()) == 0
+
+    assert calls["run_user"] == calls["latest"] == calls["names"] == calls["search"] == 0, calls
+    assert calls["xhs"] == 1, "小红书不受抖音凭据影响,必须照跑"
+    skipped = [r.getMessage() for r in caplog.records if "没有抖音登录态" in r.getMessage()]
+    assert len(skipped) >= 2, f"跳过必须留痕,实际:{skipped}"
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert not errors, "没有凭据不是链路故障,不该刷 ERROR"
+
+
+def test_有凭据行时照旧跑三段(monkeypatch):
+    """反面:库里有可解密的 `douyin` 行 ⇒ 判据放行,三段照旧调用(过期由 2483 回答)。"""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db.database import Base
+    from app.db.models import User
+    from app.services import cookie_store, demand_watch as _dw
+
+    eng = create_engine("sqlite://")
+    Base.metadata.create_all(eng)
+    maker = sessionmaker(bind=eng, autoflush=False, expire_on_commit=False)
+    seed = maker()
+    seed.add(User(id=1, username="u1", email="u1@b.c", password_hash="x", enabled=True))
+    cookie_store.set_cookie(seed, 1, "douyin", "sessionid=x")
+    seed.commit()
+    seed.close()
+    monkeypatch.setattr("app.db.get_session_local", lambda: maker)
+    monkeypatch.setattr(_dw, "_browser_ok", lambda: False)
+
+    calls: dict[str, int] = {"run_user": 0, "latest": 0, "names": 0}
+
+    def _mk(key: str, ret):
+        def _f(db, uid, st=None):
+            calls[key] += 1
+            return ret
+        return _f
+
+    monkeypatch.setattr(_dw, "run_user", _mk("run_user", {"pushed": 0}))
+    monkeypatch.setattr(_dw, "discover_latest", _mk("latest", []))
+    monkeypatch.setattr(_dw, "discover_names", _mk("names", []))
+    monkeypatch.setattr(_dw, "scan_xhs", lambda db, uid, st: None)
+
+    _dw.demand_watch_tick(_TickS())
+    assert calls == {"run_user": 1, "latest": 1, "names": 1}, calls

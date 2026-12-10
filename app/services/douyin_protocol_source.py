@@ -487,6 +487,43 @@ def account_keys(session=None, user_id: int = 1) -> list[str]:
     return keys
 
 
+def has_login(session, user_id: int = 1, cookie_key: str = "douyin") -> bool:
+    """这个租户**加密库里有没有可用的登录凭据**?——**不回落 `.env`**。
+
+    ★★ 2026-12-10 云端实况:只有 uid1 有 `douyin` 行,uid2–5 每轮照发匿名搜索,
+    固定回 `2483 请先登录`(`kind="need_login"`),而 `need_login` 不在重试豁免词里
+    ⇒ 每个用户每天约 20 次 `douyin_leads` + 72 段 `demand_watch` 无效请求 ——
+    它们本身就是**同一出口 IP** 上 uid1 撞 `verify_check` 的风控输入。
+    ⇒ 调用方在**发请求之前**问这个问题:False = 这个租户**本来就没有采集号**,
+    跳过并如实留痕(**不要**写 failed —— 它不是链路故障)。
+
+    ⚠️ 只回答「有没有」,**不回答「过没过期」**:有行但 cookie 过期,仍然要发一次
+    请求、由 2483 回答(那种是真失败,要人重导)。所以这里**不检查冷却**、不探活。
+    判据 = 库里有行 **且** 能解密 **且** 明文非空 —— 只看行在不在会把坏行也当"有",
+    而解密失败丢进 except 则按"有"(让请求去报 failed,而不是静默停掉)。
+
+    读不到库/异常 ⇒ 当 True(宁可多打一次,也别把有号租户静默停掉 ——
+    与 `in_verify_cooldown` 的"读不到就当不在"同一条)。
+    """
+    if session is None:
+        return True   # 不查库就没有判据;调用方无 session 时维持旧行为
+    try:
+        from sqlalchemy import select
+
+        from app.db.models import UserCookie
+        from app.security import decrypt_cookie
+
+        row = session.scalar(select(UserCookie).where(
+            UserCookie.user_id == user_id,
+            UserCookie.platform == cookie_key))
+        if row is None:
+            return False
+        return bool((decrypt_cookie(row.cookie) or "").strip())
+    except Exception:  # noqa: BLE001 - 判不出来就按"有"(维持旧行为,别静默停号)
+        logger.debug("读取抖音登录凭据失败,按「有凭据」继续", exc_info=True)
+        return True
+
+
 def in_verify_cooldown(session=None, user_id: int = 1,
                        cookie_key: str = "douyin") -> bool:
     """**现在是不是在验证冷却期里**(公开只读查询,给体检/别的调用方用)。

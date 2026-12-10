@@ -2959,6 +2959,18 @@ def _is_need_login(exc: BaseException) -> bool:
             and getattr(exc, "kind", "") == "need_login")
 
 
+def _browser_ok() -> bool:
+    """本实例有没有**浏览器取数能力**(云端 hotspot 容器没有,本机有 Edge 档案)。
+
+    判据只有一份:`role_scope.browser_capable()`。这里保留薄壳名,是为测试能打桩
+    (与 `douyin_leads._browser_capable` 同一手法)。用途仅一处:决定 tick 是否启用
+    「加密库没有 douyin 行 ⇒ 抖音三段跳过」(2026-12-10);本机有档案,不启用。
+    """
+    from app.services.role_scope import browser_capable
+
+    return browser_capable()
+
+
 def demand_watch_tick(settings=None) -> int:
     """计划任务入口:每个用户跑一轮。返回推出去的卡片数。"""
     from app.db import get_session_local
@@ -2969,60 +2981,84 @@ def demand_watch_tick(settings=None) -> int:
     n = 0
     try:
         for uid in db.scalars(select(User.id)).all():
+            #: ★★ **2026-12-10 无凭据租户在发请求之前就跳过**(云端实况):uid2–5 的
+            #: 加密库里根本没有 `douyin` 行,此前三段(需求名监控/最新大瓜/发现新名字)
+            #: 每轮都发匿名搜索,固定回 `2483 请先登录` —— 而 `need_login` 被当成
+            #: 「跳过」吞掉(2026-12-09 补的那层)是**发完才知道**,请求已经出去了。
+            #: 每用户每天约 72 段无效请求,它们本身就是**同一出口 IP** 的风控输入。
+            #: ⇒ 判据提前到**发请求之前**;False = 这个租户本来就没有采集号。
+            #: ⚠️ 只在**没有浏览器取数能力**的实例上启用(云端 hotspot):本机有 Edge
+            #: 档案,库里没行也能取数,不该跳过。⚠️ `scan_xhs` 不受影响,照跑。
+            _has_dy = True
+            if not _browser_ok():
+                from app.services import douyin_protocol_source as _dps
+
+                _has_dy = _dps.has_login(db, int(uid))
             #: ★★ **四段各自 try**(2026-11-26):此前整段一个 `try`,
             #: 抖音的 `discover_latest` 抛 `DouyinProtocolError(need_login)` 就把
             #: **小红书那段一起跳过了**,而外层只记一条 `需求名监控失败` 的日志,
             #: 小红书在 `runs` 里**什么都没有** —— 与"调度没触发"长得一模一样。
             #: 实测 11-26 04:53 / 08:53 两轮就是这么"扫0"的。
             #: 判据:凡是「一轮里串多个平台」的作业,平台之间**不许共用一个 try**。
-            try:
-                out = run_user(db, int(uid), settings)
-                n += 1 if out.get("pushed") else 0
-            except Exception:  # noqa: BLE001 - 抖音主段失败不影响后面的平台
-                logger.exception("需求名监控失败 user=%s", uid)
-                db.rollback()
-            # ★ 「最新的大瓜」:顺参考作品找同款账号 → 他们最近的作品。
-            # ⚠️ 过 `push_ledger` 去重:4 小时一轮,同一批新作品不该每轮都推一遍。
-            try:
-                if bool(getattr(settings, "demand_latest_enabled", True)):
-                    from app.services.push_ledger import drop_recent, record
+            if not _has_dy:
+                #: 跳过要说出来 —— 静默跳过也是本仓忌讳(这三段本来就不落 runs 行,
+                #: INFO 是唯一的痕迹)。三段各一条,与下面的逐段计量口径对应。
+                logger.info("需求名监控:user=%s 没有抖音登录态(加密库无 douyin 行),"
+                            "本轮跳过 —— 不是链路故障", uid)
+                logger.info("最新大瓜:user=%s 没有抖音登录态(无采集号),本轮跳过 —— "
+                            "不是链路故障", uid)
+                logger.info("发现新名字:user=%s 没有抖音登录态(无采集号),本轮跳过 —— "
+                            "不是链路故障", uid)
+            else:
+                try:
+                    out = run_user(db, int(uid), settings)
+                    n += 1 if out.get("pushed") else 0
+                except Exception:  # noqa: BLE001 - 抖音主段失败不影响后面的平台
+                    logger.exception("需求名监控失败 user=%s", uid)
+                    db.rollback()
+                # ★ 「最新的大瓜」:顺参考作品找同款账号 → 他们最近的作品。
+                # ⚠️ 过 `push_ledger` 去重:4 小时一轮,同一批新作品不该每轮都推一遍。
+                try:
+                    if bool(getattr(settings, "demand_latest_enabled", True)):
+                        from app.services.push_ledger import drop_recent, record
 
-                    items = discover_latest(db, int(uid), settings)
-                    kept, _dropped = drop_recent(db, int(uid), "douyin", items, settings)
-                    if kept and push_latest(kept, settings):
-                        record(db, int(uid), "douyin", kept)
-                        n += 1
-            except Exception as exc:  # noqa: BLE001 - 单段失败不影响其他平台
-                #: ★ **没有抖音登录态 = 跳过,不是故障**(与 `run_user` 同一条纪律,
-                #: 2026-12-09 补):云端只有 user=1 有 `douyin` 凭据,4/5/3/2 每 4 小时
-                #: 每人刷 2 条 ERROR traceback —— 而那是「这个租户本来就没有采集号」,
-                #: 不是链路坏了。判据落在**响应自己说的原因**(`kind="need_login"`)。
-                if _is_need_login(exc):
-                    logger.info("最新大瓜:user=%s 没有抖音登录态(%s),跳过 —— 不是链路故障",
-                                uid, str(exc)[:60])
-                else:
+                        items = discover_latest(db, int(uid), settings)
+                        kept, _dropped = drop_recent(db, int(uid), "douyin", items, settings)
+                        if kept and push_latest(kept, settings):
+                            record(db, int(uid), "douyin", kept)
+                            n += 1
+                except Exception as exc:  # noqa: BLE001 - 单段失败不影响其他平台
+                    #: ★ **没有抖音登录态 = 跳过,不是故障**(与 `run_user` 同一条纪律,
+                    #: 2026-12-09 补):云端只有 user=1 有 `douyin` 凭据,4/5/3/2 每 4 小时
+                    #: 每人刷 2 条 ERROR traceback —— 而那是「这个租户本来就没有采集号」,
+                    #: 不是链路坏了。判据落在**响应自己说的原因**(`kind="need_login"`)。
+                    #: ⚠️ 2026-12-10 起上面有前置判据,这一段只是"行还在但已过期"的兜底。
+                    if _is_need_login(exc):
+                        logger.info("最新大瓜:user=%s 没有抖音登录态(%s),跳过 —— 不是链路故障",
+                                    uid, str(exc)[:60])
+                    else:
+                        logger.exception("最新大瓜失败 user=%s", uid)
+                    db.rollback()
+                except Exception:  # noqa: BLE001 - 单段失败不影响其他平台
                     logger.exception("最新大瓜失败 user=%s", uid)
-                db.rollback()
-            except Exception:  # noqa: BLE001 - 单段失败不影响其他平台
-                logger.exception("最新大瓜失败 user=%s", uid)
-                db.rollback()
-            # ★ 顺着参考作品**发现新名字**(用户「根据这些来找方法去发现新的大瓜」)。
-            # 判据是"同款作者的多条作品里反复出现",一次出现不算。
-            try:
-                if bool(getattr(settings, "demand_expand_enabled", True)):
-                    names = discover_names(db, int(uid), settings)
-                    if names and push_expand(names, settings):
-                        n += 1
-            except Exception as exc:  # noqa: BLE001 - 单段失败不影响其他平台
-                #: 同上:没登录态的租户不该每 4 小时刷一条 ERROR traceback。
-                if _is_need_login(exc):
-                    logger.info("发现新名字:user=%s 没有抖音登录态,跳过 —— 不是链路故障", uid)
-                else:
+                    db.rollback()
+                # ★ 顺着参考作品**发现新名字**(用户「根据这些来找方法去发现新的大瓜」)。
+                # 判据是"同款作者的多条作品里反复出现",一次出现不算。
+                try:
+                    if bool(getattr(settings, "demand_expand_enabled", True)):
+                        names = discover_names(db, int(uid), settings)
+                        if names and push_expand(names, settings):
+                            n += 1
+                except Exception as exc:  # noqa: BLE001 - 单段失败不影响其他平台
+                    #: 同上:没登录态的租户不该每 4 小时刷一条 ERROR traceback。
+                    if _is_need_login(exc):
+                        logger.info("发现新名字:user=%s 没有抖音登录态,跳过 —— 不是链路故障", uid)
+                    else:
+                        logger.exception("发现新名字失败 user=%s", uid)
+                    db.rollback()
+                except Exception:  # noqa: BLE001 - 单段失败不影响其他平台
                     logger.exception("发现新名字失败 user=%s", uid)
-                db.rollback()
-            except Exception:  # noqa: BLE001 - 单段失败不影响其他平台
-                logger.exception("发现新名字失败 user=%s", uid)
-                db.rollback()
+                    db.rollback()
             # ★ **小红书**那条链(CDP 页面路,需要人开着那个浏览器)。
             # 不可达时 `scan_xhs` 自己返回 skip,不会把整轮带崩。
             try:

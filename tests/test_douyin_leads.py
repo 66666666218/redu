@@ -4404,3 +4404,98 @@ class TestFoldByResource:
                  for i in range(6)]
         dl.push_leads(leads, _Settings())
         assert seen["n"] == 1, f"AI 应按折叠后的 1 行收,实收 {seen['n']} 行"
+
+
+# ---------------------------------------------------------------------------
+# ★ 2026-12-10:云端无凭据租户**不发请求**(加密库没有 douyin 行 ⇒ 跳过)
+# ---------------------------------------------------------------------------
+
+
+class TestNoDouyinLoginSkipsRound:
+    """云端实况:uid2–5 加密库里没有 `douyin` 行,却每轮照发匿名搜索固定回 2483。
+
+    判据在 `run_douyin_leads` 里、取词之前;⚠️ 只在**无浏览器取数能力**的实例上启用
+    (`_browser_capable()` False,即云端 hotspot)—— 本机有 Edge 档案,凭据缺了也能取数,
+    不该因库里没行就跳过。本文件在 win32 上跑 ⇒ 必须显式打桩成 False 才能验这条。
+    """
+
+    def _spy_collect(self, monkeypatch, calls: list):
+        def collect(keywords, *, platform="douyin", session=None, user_id=1, pages=1,
+                    stats=None):
+            calls.append((platform, list(keywords)))
+            if stats is not None:
+                stats["search_window"] = list(keywords)
+            return [], "测试搜索"
+
+        monkeypatch.setattr(dl, "collect_leads", collect)
+
+    def test_云端无凭据直接跳过_不发请求不记runs(
+            self, session: Session, resource_round_settings: Settings,
+            monkeypatch: pytest.MonkeyPatch, caplog) -> None:
+        import logging
+
+        from app.db.models import RunRecord
+        from app.services import category_topics
+
+        st = resource_round_settings
+        calls: list = []
+        self._spy_collect(monkeypatch, calls)
+        monkeypatch.setattr(dl, "_browser_capable", lambda: False)
+        #: 库是空的 ⇒ 真实 `has_login` 就会回 False;不桩它,测的才是真判据。
+        monkeypatch.setattr(dl, "hot_seed_words", lambda *a, **k: [])
+        before = category_topics.current_index(session)
+
+        with caplog.at_level(logging.INFO, logger=dl.logger.name):
+            assert dl.run_douyin_leads(session, 1, st, category="问卷", advance=False) == 0
+
+        assert calls == [], f"没有凭据却发了请求:{calls}"
+        assert session.query(RunRecord).count() == 0, "跳过不许写 runs 行(会被判红)"
+        assert category_topics.current_index(session) == before, "跳过的轮次不该推进游标"
+        assert any("没有抖音登录凭据" in r.getMessage() for r in caplog.records), (
+            "静默跳过是本仓忌讳 —— 必须留 INFO")
+
+    def test_有凭据行就照旧发请求(
+            self, session: Session, resource_round_settings: Settings,
+            monkeypatch: pytest.MonkeyPatch) -> None:
+        """★ 需求 2 的反面:**有行**就照旧发请求 —— 过没过期由 2483 回答。"""
+        from app.services.cookie_store import set_cookie
+
+        st = resource_round_settings
+        st.douyin_leads_keywords = 2
+        calls: list = []
+        self._spy_collect(monkeypatch, calls)
+        monkeypatch.setattr(dl, "_browser_capable", lambda: False)
+        monkeypatch.setattr(dl, "hot_seed_words", lambda *a, **k: [])
+        set_cookie(session, 1, "douyin", "sessionid=x")
+
+        dl.run_douyin_leads(session, 1, st, category="问卷", advance=False)
+        assert calls == [("douyin", ["问卷", "调研"])], calls
+
+    def test_本机有浏览器能力时不启用凭据判据(
+            self, session: Session, resource_round_settings: Settings,
+            monkeypatch: pytest.MonkeyPatch) -> None:
+        """反例:本机(有 Edge 档案)即便库里没行也照旧取数 —— 判据不能伤到本机链。"""
+        st = resource_round_settings
+        st.douyin_leads_keywords = 2
+        calls: list = []
+        self._spy_collect(monkeypatch, calls)
+        monkeypatch.setattr(dl, "_browser_capable", lambda: True)
+        monkeypatch.setattr(dl, "hot_seed_words", lambda *a, **k: [])
+
+        dl.run_douyin_leads(session, 1, st, category="问卷", advance=False)
+        assert calls == [("douyin", ["问卷", "调研"])], calls
+
+    def test_混合平台只摘掉抖音_快手照跑(
+            self, session: Session, resource_round_settings: Settings,
+            monkeypatch: pytest.MonkeyPatch) -> None:
+        """云端 `leads_platforms=douyin,kuaishou` 时,快手不需要抖音凭据,照跑。"""
+        st = resource_round_settings
+        st.leads_platforms = "douyin,kuaishou"
+        st.douyin_leads_keywords = 2
+        calls: list = []
+        self._spy_collect(monkeypatch, calls)
+        monkeypatch.setattr(dl, "_browser_capable", lambda: False)
+        monkeypatch.setattr(dl, "hot_seed_words", lambda *a, **k: [])
+
+        dl.run_douyin_leads(session, 1, st, category="问卷", advance=False)
+        assert [p for p, _ in calls] == ["kuaishou"], calls

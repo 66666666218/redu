@@ -612,6 +612,33 @@ def retry_run(db: Session, run_id: str, settings=None) -> dict:
         return {"ok": False, "msg": redact_proxy_creds(str(exc))[:200]}
 
 
+def _douyin_retry_no_login(run, db) -> bool:
+    """这条抖音失败该不该**因为「租户根本没有采集号」而不重试**?(2026-12-10)
+
+    ★★ 事故形状:云端 uid2–5 的加密库里没有 `douyin` 行,而它们的失败记录每 30 分钟
+    被 `retry_failed_runs` 捞起重跑一次 —— 每次都是匿名搜索、固定回
+    `2483 请先登录`,它们本身就是**同一出口 IP** 上 uid1 撞 `verify_check` 的风控输入。
+    ⇒ 「没有凭据」不是瞬时故障,重试治不了;补号/补 row 才是动作。
+
+    ⚠️ 只在**无浏览器取数能力**的实例上启用(云端 hotspot):本机有 Edge 档案,
+    凭据缺了也能靠浏览器取数,不该因库里没行就不重试。判据委托 `role_scope.browser_capable`
+    —— 与 `douyin_leads._browser_capable`/`demand_watch._browser_ok` 同一份来源。
+    ⚠️ 有行但 cookie 过期**不在这里**拦:那种重试有意义(凭据可能刚被补好),
+    且由 2483 回答 —— 与需求 2「有行但 2483 仍算真失败」一致。
+    读不到库/判不出来 ⇒ False(照旧重试,宁可多试一次)。
+    """
+    from app.services import douyin_protocol_source as dps
+    from app.services.role_scope import browser_capable
+
+    try:
+        if browser_capable():
+            return False
+        return not dps.has_login(db, run.user_id)
+    except Exception:  # noqa: BLE001 - 判不出来就照旧重试
+        logger.info("重试:查抖音登录凭据失败,按「有凭据」处理", exc_info=True)
+        return False
+
+
 def _douyin_verify_cooldown_active(db, user_id: int, settings) -> bool:
     """抖音现在是不是处于「被要求过验证」的冷却期(判不出来就当**不在**,照旧重试)。
 
@@ -717,6 +744,13 @@ def retry_failed_runs(max_retry: int = 3) -> dict:
                 #: 不标 recovered(它在本机仍可能失败),保持原状等本机自己的调度。
                 logger.info("重试跳过:%s 不属于本实例(角色=%s)", run.kind,
                             getattr(settings, "scheduler_role", "all"))
+                continue
+            if run.kind == "douyin_leads" and _douyin_retry_no_login(run, db):
+                #: ★★ **2026-12-10**:这个租户**本来就没有采集号**(加密库无 `douyin` 行)
+                #: —— 重试只会再发一轮匿名搜索、固定回 `2483 请先登录`,而每次都是
+                #: **同一出口 IP** 上的风控输入。只在**无浏览器取数能力**的实例(云端
+                #: hotspot)上启用;本机有 Edge 档案,凭据缺了也能取数,照旧重试。
+                #: 不标 recovered:凭据补上后(或人补 row 后)这条失败仍可正常恢复。
                 continue
             if run.kind == "douyin_leads" and _douyin_risk_control_failure(run):
                 #: ★ 2026-10-19:风控/空结果失败**永不自动重试** —— 重试会消耗

@@ -3359,6 +3359,29 @@ def run_douyin_leads(db: Session, user_id: int, settings=None, category: str | N
         if only_platform not in plats:
             return 0
         plats = [only_platform]
+    #: ★★ **2026-12-10 无凭据租户不发请求**(云端实况):uid2–5 的加密库里根本没有
+    #: `douyin` 行,而平台循环照样每轮发匿名搜索 —— 固定回 `2483 请先登录`
+    #: (`kind="need_login"`),`need_login` 又不在重试豁免词里 ⇒ 每人每天约 20 次无效
+    #: 请求,它们本身就是**同一出口 IP** 上 uid1 撞 `verify_check` 的风控输入。
+    #: ⇒ 判据放在**取词之前**:没有凭据 = 这个租户**本来就没有采集号**,不是链路故障。
+    #: ⚠️ **只在没有浏览器取数能力的实例上生效**(`_browser_capable()` False,即云端
+    #: hotspot):本机有 Edge 档案,凭据缺了也能靠浏览器取数,不该因库里没行就跳过。
+    #: ⚠️ 跳过**不写 runs 行**(否则 `chain_health` 会把 skipped 判成 RED,每轮一次);
+    #: 留一条 INFO,与 `demand_watch.run_user` 的 `{"skipped": ...}` 口径一致。
+    #: ⚠️ 有行但 cookie 过期仍照旧发请求 —— 那种由 2483 回答,是真失败、要人重导。
+    if "douyin" in plats and not _browser_capable():
+        from app.services import douyin_protocol_source as _dps
+
+        #: ⚠️ 混合平台(如 `douyin,kuaishou`)只摘掉抖音,快手不需要抖音凭据,照跑;
+        #: 摘空 ⇒ 整轮跳过(**提前 return,不推进轮换游标、不记 runs** ——
+        #: 与上面「预算关闭」那条分支同一口径:零名额的轮次不算跑过)。
+        if not _dps.has_login(db, user_id):
+            plats = [p for p in plats if p != "douyin"]
+            logger.info("抖音线索:user=%s 没有抖音登录凭据(加密库无 douyin 行),"
+                        "本轮跳过抖音、不发请求 —— 不是链路故障;其余平台:%s",
+                        user_id, "/".join(plats) or "无")
+            if not plats:
+                return 0
     cat = category or category_topics.current_category(db)   # 本轮搜哪个类目(轮换)
     #: ★★ **主轮不许搜专轮类目**(2026-11-19,用户口径「我们资源的监控,和大瓜的监控分开,
     #: 不要互占资源」)。`current_category` 已经跳过大瓜,这里挡的是**别的调用方**

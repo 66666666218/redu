@@ -560,3 +560,57 @@ class Test抖音验证冷却期不许重试:
         assert calls == ["ran"]
         assert kw[0].get("category") == "影视", f"主轮重试丢了类目:{kw[0]}"
         assert "round_tag" not in kw[0], f"主轮不该带专轮标记:{kw[0]}"
+
+
+class Test抖音无凭据不重试:
+    """★ 2026-12-10:云端 uid2–5 的加密库没有 `douyin` 行,失败记录每 30 分钟被
+    `retry_failed_runs` 捞起重跑 —— 每次都是匿名搜索回 2483,是同一出口 IP 的风控输入。
+
+    判据只在**无浏览器取数能力**的实例(云端 hotspot)启用;本机有 Edge 档案 ⇒ 不启用,
+    与本文件其余用例(win32 上跑)互不影响。这里显式打桩 `browser_capable` 验云端语义。
+    """
+
+    def _setup(self, session, monkeypatch, *, has_row: bool):
+        import app.admin as admin_svc
+        import app.db as appdb
+        from app.services import douyin_protocol_source as dps
+        from app.services import role_scope
+
+        monkeypatch.setattr(appdb, "get_session_local", lambda: (lambda: session))
+        monkeypatch.setattr(session, "close", lambda: None)
+        monkeypatch.setattr(dps, "in_verify_cooldown", lambda *a, **k: False)
+        monkeypatch.setattr(role_scope, "browser_capable", lambda: False)
+
+        class _S:
+            douyin_retry_skip_in_cooldown = True
+            douyin_verify_cooldown_hours = 6.0
+
+        monkeypatch.setattr("config.settings.get_settings", lambda: _S())
+        session.add(User(id=2, username="b", email="b@b.c", password_hash="x", role="admin"))
+        if has_row:
+            from app.services.cookie_store import set_cookie
+
+            set_cookie(session, 2, "douyin", "sessionid=x")
+        session.add(RunRecord(run_id="9", user_id=2, kind="douyin_leads", status="failed",
+                              detail="douyin: 退出码 1:playwright timeout", retry_count=0,
+                              started_at=datetime.now() - timedelta(hours=2)))
+        session.commit()
+        calls: list[str] = []
+
+        from app.services import douyin_leads as dl
+
+        monkeypatch.setattr(dl, "run_douyin_leads", lambda db, uid, st=None, **kw:
+                            calls.append("ran") or {"count": 0})
+        return admin_svc, calls
+
+    def test_无凭据不重试_记录保持failed(self, session, monkeypatch) -> None:
+        admin_svc, calls = self._setup(session, monkeypatch, has_row=False)
+        assert admin_svc.retry_failed_runs(max_retry=3)["retried"] == 0
+        assert calls == [], "没有采集号,重试只会再发一轮匿名搜索"
+        run = session.scalar(select(RunRecord).where(RunRecord.run_id == "9"))
+        assert run.status == "failed", "跳过 ≠ 恢复:补上凭据后仍要能恢复"
+
+    def test_有凭据就照旧重试(self, session, monkeypatch) -> None:
+        admin_svc, calls = self._setup(session, monkeypatch, has_row=True)
+        admin_svc.retry_failed_runs(max_retry=3)
+        assert calls == ["ran"], f"有采集号却没重试:{calls}"
