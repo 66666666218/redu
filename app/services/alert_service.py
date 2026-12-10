@@ -395,18 +395,38 @@ def _collect_verdict(db: Session, user_id: int, kind: str) -> str:
     ⇒ 能**确定**的时候直接把判定写进告警(判据是协议路自己的 `verify_cooldown` ——
     它只有在**真的见过 `search_nil_info.search_nil_type=verify_check`** 之后才会被打开);
     **判不出来就一个字都不写** —— 猜错比不写更坏(会让人去重扫一次码 = 一次设备信号)。
-    """
-    if kind != "douyin_leads":
-        return ""
-    try:
-        from app.services import douyin_protocol_source as dps
 
-        if dps.in_verify_cooldown(db, user_id):
-            return ("  ✅ **判定:平台要求过验证(verify_check)** —— **不是登录态过期**"
-                    " ⇒ 动作是**等**,别重扫、别重登(登录态是好的);"
-                    "协议路在冷却里一个请求都不发,自然轮次由浏览器兜底照跑。")
-    except Exception:  # noqa: BLE001 - 判不出来就**不写判定**(不猜)
-        logger.info("采集失败告警:查抖音验证冷却失败,不写判定", exc_info=True)
+    ★ **2026-12-10 新增 `demand_watch_xhs`**:461 至少五族(签名/模板/x-rap/脚本密度/设备级),
+    而告警正文只写「签名/指纹没通过」,会把人(把用户)引去**调签名、重导凭据** ——
+    那几轮正是**白跑**。判据用**账号池里有没有 `need_verify`**(它由 `xhs_accounts.classify`
+    按响应体分流后写入:**461 + 静默空(无 `300011`)= 设备级风控**,不是签名)。
+    """
+    if kind == "douyin_leads":
+        try:
+            from app.services import douyin_protocol_source as dps
+
+            if dps.in_verify_cooldown(db, user_id):
+                return ("  ✅ **判定:平台要求过验证(verify_check)** —— **不是登录态过期**"
+                        " ⇒ 动作是**等**,别重扫、别重登(登录态是好的);"
+                        "协议路在冷却里一个请求都不发,自然轮次由浏览器兜底照跑。")
+        except Exception:  # noqa: BLE001 - 判不出来就**不写判定**(不猜)
+            logger.info("采集失败告警:查抖音验证冷却失败,不写判定", exc_info=True)
+        return ""
+    if kind == "demand_watch_xhs":
+        try:
+            from app.services import xhs_accounts as xa
+
+            #: ⚠️ 池是**全局共用**的(不分租户)⇒ 任一 `need_verify` 行都能定性整个池。
+            raw = xa._load_raw()
+            if any((row or {}).get("state") == xa.STATE_NEED_VERIFY for row in raw.values()):
+                return ("  ✅ **判定:设备级风控(461 静默空)** —— **不是签名/指纹没算对**"
+                        "(真浏览器页面自己发搜索也回 461,见 `doc/小红书纯协议-链路拆解.md` §19);"
+                        "动作是**人去过人机验证**(`python tools/xhs_pass_verify.py <档案目录>`)"
+                        "或**换一个没被风控的号**(`python tools/xhs_browser_login.py <新档案>`)"
+                        " —— **别再调签名、别重导凭据**(那几轮解决不了它)。")
+        except Exception:  # noqa: BLE001 - 判不出来就**不写判定**(不猜)
+            logger.info("采集失败告警:读小红书账号池失败,不写判定", exc_info=True)
+        return ""
     return ""
 
 

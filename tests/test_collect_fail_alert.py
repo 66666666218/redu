@@ -157,3 +157,45 @@ class Test抖音的判据要写进告警:
         alert_service.check_collect_failures(_s(), session)
         msg = next(m for m in stub_send if "tieba" in m)
         assert "判定" not in msg, msg
+
+
+class Test小红书的判据要写进告警:
+    """★ 2026-12-10:用户收到「小红书[协议] 失败 扫0 XhsProtocolError: HTTP 461
+    —— 签名/指纹没通过」之后,**去调签名、重导凭据** —— 而那一族 461 是**设备级风控**
+    (真浏览器页面自己发搜索同样回 461)。正文那句「签名/指纹没通过」会把人引向白跑的动作。
+
+    判据 = 账号池里有没有 `need_verify` 行(`xhs_accounts.classify` 按响应体分流后写入:
+    461 + **静默空 `data:{}`(无 `300011`)** ⇒ `need_verify`;带 300011 ⇒ 走账号那族)。
+    判不出来**一个字都不写**(不猜)。
+    """
+
+    def _fail(self, session, n: int = 3) -> None:
+        from datetime import datetime, timedelta
+        base = datetime.now() - timedelta(minutes=30 * (n + 1))
+        for i in range(n):
+            session.add(RunRecord(
+                user_id=1, run_id=f"xhs{i}", kind="demand_watch_xhs", status="failed",
+                detail='小红书[协议] 失败 扫0 XhsProtocolError: HTTP 461;响应体:{"code":0,"data":{}}',
+                started_at=base + timedelta(minutes=i * 30)))
+        session.commit()
+
+    def test_号池有need_verify时写判定(self, session, stub_send, monkeypatch) -> None:
+        from app.services import xhs_accounts as xa
+
+        monkeypatch.setattr(xa, "_load_raw", lambda: {
+            "profile:/app/data/xhs_cdp_profile": {"state": xa.STATE_NEED_VERIFY}})
+        self._fail(session, 3)
+        alert_service.check_collect_failures(_s(), session)
+        msg = next(m for m in stub_send if "demand_watch_xhs" in m)
+        assert "判定" in msg and "设备级风控" in msg, msg
+        assert "不是签名" in msg and "人机验证" in msg, msg
+        assert "别再调签名" in msg, msg
+
+    def test_判不出来就不写_不许猜(self, session, stub_send, monkeypatch) -> None:
+        from app.services import xhs_accounts as xa
+
+        monkeypatch.setattr(xa, "_load_raw", lambda: {})
+        self._fail(session, 3)
+        alert_service.check_collect_failures(_s(), session)
+        msg = next(m for m in stub_send if "demand_watch_xhs" in m)
+        assert "判定" not in msg, msg
