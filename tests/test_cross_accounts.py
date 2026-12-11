@@ -268,6 +268,113 @@ def test_library_search_word_drops_solicit_titles() -> None:
     assert cp.library_search_word("高分韩剧《末路兼职》")
 
 
+def test_library_search_word_strips_group_category_prefix() -> None:
+    """群标题为排序加的**单字母分类前缀**(实测近 500 条群标题 ~19% 带)`D-` `S ` `Z《` 都不能进词。
+
+    `AI`/`BG`/`BL` 紧贴中文时保留(可能是名字的一部分);`A`/`B` 单字母例外(疑似名字开头)。
+    """
+    assert cp.library_search_word("Z《主神追猎》17+露营") == "主神追猎"
+    assert cp.library_search_word("S 兽王掌心宝（近20个番外）") == "兽王掌心宝"
+    assert cp.library_search_word("N-那家伙是傻子（第二季03）+第一季全") == "那家伙是傻子"
+    assert cp.library_search_word("C-春风渡第二季 31【第一季全🥩➕先转存✅】") == "春风渡第二季"
+
+
+def test_library_search_word_strips_mid_episode_number() -> None:
+    """中段集号(`顶级训犬大师14+花房18`)是进度不是名字;但**开头的 4 位年份不是集号**。
+
+    回归(2026-12-11):`^(.{2,}?)` 版把 `2027年…` 的 `20` 当集号,切完只剩 `20` ⇒ 整条出空。
+    """
+    assert cp.library_search_word("D 顶级训犬大师14+花房18+卧室22+浴室19") == "顶级训犬大师"
+    assert cp.library_search_word("2027年日历带农历节假日，每月一张A4可打印，2027年高清日历表（可打印）") == \
+        "2027年日历带农历节假日"
+    assert cp.library_search_word("最新2027年全年日历（可以免费下载保存）") == "最新2027年全年日历"
+
+
+def test_library_search_word_strips_hype_and_plus_separator() -> None:
+    """`➕` 必须在 emoji 剥离**之前**换成 `+`(`_EMOJI_RE` 的 `☀-➿` 区间包含 ➕)。
+
+    且口水词要**循环剥**(`超级火闭眼` 连挂两个,只剥一次会剩 `侵蚀闭眼`)。
+    这是真资源,出空是因为名字只有 2 字(长度闸),不是清洗错。
+    """
+    assert cp.library_search_word("侵蚀【第一季全➕第二季03】超级火闭眼👀🔥") == ""
+    assert cp.library_search_word("侵蚀➕超级火闭眼") == ""   # 剥干净就是 2 字名 ⇒ 长度闸
+    # 悬空 `+` 必须收掉(`_PUNCT + "＋➕+"`:ASCII 加号在 ➕→+ 之后才出现,以前漏列)
+    assert cp.library_search_word("伪装直男➕超级火") == "伪装直男"
+
+
+def test_library_search_word_takes_name_from_bookmark_head() -> None:
+    """`《X》+长尾巴`:名字在书名号里,`》` 之后 ≥6 字的尾巴是集数/花絮说明,只取书名号内。
+
+    旧行为只在**整名恰好是 `《…》`** 时才剥;带尾巴的整串会被留在词里
+    (`《失恋歌牌》全8集高清完整版` 搜索时召不回来)。
+    `高分韩剧《末路兼职》` 不以 `《` 开头 ⇒ 不受影响(见上一条)。
+    """
+    assert cp.library_search_word("后劲太大《失恋歌牌》全8集高清完整版") == "失恋歌牌"
+    assert cp.library_search_word("《顶级训犬大师》狗哥花房18分钟") == "顶级训犬大师"
+
+
+def test_library_search_word_split_editorial_pipe() -> None:
+    """编辑性竖线两侧是两件事 —— 整串带 `｜` 去搜召回极差,按「左半≥3 字取左,否则取右」拆。
+
+    ⚠️ 与 `test_library_search_word_cuts_at_separator_not_mid_phrase` 不冲突:那条的竖线
+    在位置 ≥6 之后按「补充说明」切;这条是**剥完尾巴后仍整串带竖线**的最后兜底。
+    """
+    assert cp.library_search_word("计划日历｜2027年全年日历表打印版竖版（可下载打印）") == "计划日历"
+    # 左半不足 3 字时取右半(`2026｜50款英文四线三格纸模板` 与年份前缀规则同向)
+    assert cp.library_search_word("周报｜50款英文四线三格纸模板") == "50款英文四线三格纸模板"
+
+
+def test_library_search_word_drops_news_headline() -> None:
+    """★ 新闻/资讯标题不是资源名(2026-12-11 实测共振榜第一词就是它)。
+
+    「东北师范大学宣布:明年将放109天超长暑假」在公众号里顺手挂了资料包盘链 ⇒ 进了资源榜;
+    拿它去搜小红书/抖音只会召回新闻本身。判据:`：` + ≥20 字 + 无书名号 + 无资源信号 + 新闻动词。
+    """
+    assert cp.library_search_word("东北师范大学宣布：明年将放109天“超长暑假”") == ""
+    # 同长度带资源信号词的(日历/模板)照旧出词 —— 闸门必须窄
+    assert cp.library_search_word("2027年日历带农历节假日，每月一张A4可打印，2027年高清日历表") == \
+        "2027年日历带农历节假日"
+
+
+def test_library_search_word_keeps_three_char_names() -> None:
+    """3 个汉字的名字(`下厨房`)是能搜的真资源 —— 以前 <4 一律丢(2026-12-11 改正)。"""
+    assert cp.library_search_word("《下厨房》1-23") == "下厨房"
+    assert cp.library_search_word("短的") == ""  # 2 字仍丢,口径不变
+
+
+def test_library_search_word_drops_pasted_promo_and_date_titles() -> None:
+    """整段粘贴的搬运话术(带 URL/话题标签/课程路径)与纯日期占位**都不出词**。
+
+    实测 1260 条源名里这两类各占一撮:`所有资料定期更新，需要资料请登录：…`(×7)、
+    `11.14🍜`(群里的每日更新占位)。判据是**样板句**,不是"含链接"——
+    很多真资源标题里也带盘链(`走马上任更25 夸 http://… #走马上任#` 应出 `走马上任`)。
+    """
+    assert cp.library_search_word("所有资料定期更新，需要资料请登录： 🔗xm.mulupan.cn 课程路径:首页") == ""
+    assert cp.library_search_word("11.14🍜") == ""
+    assert cp.library_search_word("11.15（深夜🍚）") == ""
+    # 带 URL/话题标签但主体是真资源 ⇒ 剥掉噪声仍出词
+    assert cp.library_search_word("🔥走马上任 更25 夸 http://t.cn/AXYQvDJe #走马上任##综艺更新#") == "走马上任"
+
+
+def test_library_search_word_strips_trailing_progress_before_digits() -> None:
+    """`恶女得宠 1-100+番外` 剥 `+番外` 后剩 `恶女得宠1-`,必须先收末尾标点再读数字。
+
+    否则数字规则看不见尾巴(`-`),后面再 strip 只去 `-` 留下 `1` ⇒ 出词 `恶女得宠1`(实测)。
+    """
+    assert cp.library_search_word("E-恶女得宠 1-100+ 番外（先转存再观看）") == "恶女得宠"
+
+
+def test_library_search_word_takes_bookmark_name_after_short_comment() -> None:
+    """软文把短评语挂在书名号前面(`AI漫剧推荐《玻璃房子》-17集连载`):名字在书名号里。
+
+    判据收紧:恰好一对书名号、左前缀 ≤6 字、`》` 后还有尾巴。
+    """
+    assert cp.library_search_word("完成度极高《活佛济公之降龙现世》全22集4K完整版百度网盘资源") == \
+        "活佛济公之降龙现世"
+    assert cp.library_search_word("《三皇子来啦bg【穿成短命炮灰】更5 ? 三皇子来啦?bg") in (
+        "三皇子来啦bg", "三皇子来啦bg更")  # 该源标题本身残缺(尾部 `更`),两种收法都可接受
+
+
 def test_search_zhihu_raises_on_rate_limit_instead_of_empty(monkeypatch) -> None:
     """⚠️ 被限流必须**抛**,不能返回空列表冒充"没有结果"。
 

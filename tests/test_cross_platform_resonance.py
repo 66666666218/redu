@@ -94,9 +94,11 @@ class TestCrossPlatformResonance:
         r = rows[0]
         assert r["platform_count"] == 3 and r["account_count"] == 4, r
         assert set(r["platforms"]) == {"公众号", "weibo", "tieba"}
-        # 四种原始标题里有两条的**中间清洗结果本就同名**,所以合并数 ≥3 而不是硬等于 4 ——
+        # 四种原始标题里有两条的**中间清洗结果本就同名**,所以合并数不是硬等于 4 ——
         # 钉死具体数字会让这条测试变成"清洗器的快照",它一改就红,而红的原因跟共振无关。
-        assert r["variant_count"] >= 3, "多种写法该被并成一条,而不是散成多条"
+        # ⚠️ 2026-12-11 清洗器开始剥 `pdf电子版`/页数尾巴,写法**更早归一** ⇒ 变体数 3→2;
+        # 真正要守的是「并成一行」(上面 names 断言),变体数只是量尺,下限随清洗能力放宽。
+        assert r["variant_count"] >= 2, "多种写法该被并成一条,而不是散成多条"
 
     def test_单平台的不上榜(self, session) -> None:
         _wx(session, "某个只在一处的资源合集", "甲", "https://pan.quark.cn/s/x")
