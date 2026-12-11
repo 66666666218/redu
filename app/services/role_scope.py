@@ -70,6 +70,12 @@ KIND_SECTION = {
     #: 只带 kuaishou。⚠️ 别再按 `browser_capable()` 在运行时分派 kind —— 归属判断必须能
     #: 问到 `runs.kind` 上(重试/手动采集/失败告警拿到的都是 kind,见 `kind_allowed`)。
     "resource_presence_ks": "kuaishou",
+    #: ★★ 2026-12-11:网盘发现(贴吧/知乎/微博盘链源)**一直是本机作业**(调度 role=wechat),
+    #:   但 kind 此前没登记 ⇒ `kind_allowed` 对它放行,体检的凭据归属闸问不到它
+    #:   (知乎凭据行因此仍会在云端报「库里没有该平台 Cookie」的假红)。
+    #:   登记后:云端重试/手动采集护栏也会正确拦下这两个 kind(它们本就不该在云端跑)。
+    "pan_discovery": "wechat",
+    "cross_account_discover": "wechat",
     #: ⚠️ 这两条**仍留本机**:`douyin_peer` 显式要本机 CDP 浏览器(读主页作品);
     #: `quark_link_pull` 读远程库写本机库,抖音卡在本机渲染前要靠它把链拉回来。
     "douyin_peer": "wechat",

@@ -748,3 +748,74 @@ def test_小红书协议路归属他侧时_一个请求都不发(monkeypatch):
     assert hit == [], f"他侧实例不许替本机探活(打了 {hit})"
     assert row["level"] == "🟡"
     assert "不发请求" in row["detail"]
+
+
+def test_非归属侧凭据行不探活不报红(monkeypatch):
+    """★★ 2026-12-11 守卫:凭据的消费者链回迁本机后,**云端体检不许再拿旧状态吓人**。
+
+    当天云端体检三行假红:抖音「要求过验证」、微博「登录态已失效」、B站「库里没有」
+    —— 而这三家凭据的消费者(`douyin_leads`/`resource_presence`/`resource_presence_bili`)
+    都已归 wechat,云端不发一个请求;同真实产线状态(微博热榜 38 轮 success)对不上,
+    人看到就会来问"云端是不是都挂了"。⇒ 凭据归谁消费,就由谁验;
+    非消费侧 GREEN 一行说明,探针一个不发。
+    """
+    import types
+
+    import config.settings as cs
+
+    from app.services import chain_health as ch
+    from app.services import cookie_store
+
+    monkeypatch.setattr(cs, "get_settings",
+                        lambda: types.SimpleNamespace(scheduler_role="hotspot"))
+    probes: list = []
+    monkeypatch.setattr(cookie_store, "get_cookie", lambda *a, **k: "ck")
+
+    def _boom(plat, ck, db):
+        probes.append(plat)
+        raise AssertionError("非归属侧不许发探针")
+
+    monkeypatch.setattr(ch, "_cred_alive", _boom)
+    rows = ch.check_credentials(_FakeDB())
+    for label in ("抖音", "微博", "B站", "知乎"):
+        row = [r for r in rows if r["name"].startswith(label)][0]
+        assert row["level"] == "🟢", f"{label} 行该降级为绿:{row}"
+        assert "跑在**本机(wechat 侧)**" in row["detail"], row
+    assert probes == [], f"非归属侧不许发任何验活探针(打了 {probes})"
+
+
+def test_归属侧凭据行照常验活(monkeypatch):
+    """反面:归属侧(本机)的抖音/微博凭据行**必须照旧探** —— 闸不许把归属侧也放空。"""
+    import types
+
+    import config.settings as cs
+
+    from app.services import chain_health as ch
+    from app.services import cookie_store
+
+    monkeypatch.setattr(cs, "get_settings",
+                        lambda: types.SimpleNamespace(scheduler_role="wechat"))
+    monkeypatch.setattr(cookie_store, "get_cookie", lambda *a, **k: "ck")
+    probed: list = []
+    monkeypatch.setattr(ch, "_cred_alive",
+                        lambda p, c, d: probed.append(p) or (True, "搜到 5 条"))
+    rows = ch.check_credentials(_FakeDB())
+    row = [r for r in rows if r["name"].startswith("微博")][0]
+    assert row["level"] == "🟢" and "验活 ✓" in row["detail"], row
+    assert "weibo" in probed, f"归属侧要真探(探了 {probed})"
+
+
+def test_非归属侧小红书池行降级(monkeypatch):
+    """★★ 2026-12-11:小红书板块回迁本机后,云端池里的旧 `need_verify` 记号
+    不挡任何会跑的链 —— 这行照旧验会一直报「1/1 需要人工处理」。"""
+    import types
+
+    import config.settings as cs
+
+    from app.services import chain_health as ch
+
+    monkeypatch.setattr(cs, "get_settings",
+                        lambda: types.SimpleNamespace(scheduler_role="hotspot"))
+    row = ch.check_xhs_accounts()[0]
+    assert row["level"] == "🟢", row
+    assert "跑在**本机(wechat 侧)**" in row["detail"], row

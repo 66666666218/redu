@@ -331,6 +331,21 @@ def check_credentials(db, settings=None) -> list[dict]:
     out: list[dict] = []
     rows = db.scalars(select(UserCookie).where(UserCookie.user_id == 1)).all()
     have = {str(r.platform): r.updated_at for r in rows}
+    # ★★ **非归属侧不探活、不报红**(2026-12-11,与 `_kuaishou_row`/`_xhs_protocol_row`
+    #     同一先例)。当天云端体检一手抓到三行**误导性假红**:抖音「要求过验证」、
+    #     微博「登录态已失效」、B站「库里没有该平台 Cookie」—— 这三家凭据的**消费者链**
+    #     当天全部回迁本机(抖音线索 `douyin_leads`、微博搜索的消费者 `resource_presence`/
+    #     `hot_forecast`、B站对标号 `resource_presence_bili`,见 `role_scope.KIND_SECTION`);
+    #     云端还按旧状态验活并报红,人看到就会来问"云端抖音/小红书/微博是不是都挂了"
+    #     —— 实测同一时刻微博**热榜**采集 38 轮全 success(公开接口,不消费这份 cookie)。
+    #     ⇒ 凭据归谁消费,就由谁验:非消费侧只说"跑在另一侧",一个探针都不发
+    #     (探针本身也是一次风控输入,与「闸内不探」同一纪律)。
+    #     ⚠️ 闸要放在「库里有没有这行」的检查**之前** —— 缺失分支的
+    #     「库里没有该平台 Cookie」对非消费侧同样是假红(云端本来就不需要它)。
+    _CRED_CONSUMER = {"douyin": "douyin_leads",
+                      "weibo": "resource_presence",
+                      "zhihu": "pan_discovery",
+                      "bilibili": "resource_presence_bili"}
     # 只需要凭证的平台(公众号/抖音/贴吧走匿名或档案,不在这张表里)
     for plat, label in (("weread", "微信读书(Cookie/书架)"),
                         ("zhihu", "知乎(盘链搜索)"),
@@ -357,6 +372,17 @@ def check_credentials(db, settings=None) -> list[dict]:
         # `check_read_num_coverage`(产出层那条,判据取库里的真值)。
         note = ("(⚠️ 本条**只验书架**,不含列表接口 —— 阅读数看「产出」层的「精确阅读数」)"
                 if plat == "weread" else "")
+        consumer_kind = _CRED_CONSUMER.get(plat)
+        if consumer_kind:
+            from app.services.role_scope import kind_allowed
+
+            if not kind_allowed(consumer_kind, get_settings()):
+                out.append({"name": label, "level": GREEN,
+                            "detail": (f"凭据由「{consumer_kind}」那条链消费,该链"
+                                       "跑在**本机(wechat 侧)** —— 本实例不探活、"
+                                       "不发请求。这行不探是**正常**,别读成凭据坏了;"
+                                       "链路产出看「产出」层对应行")})
+                continue
         if at is None:
             # 夸克/百度缺失时转存会降级,不一定是红
             out.append({"name": label, "level": YELLOW if plat in ("quark", "baidupan") else RED,
@@ -576,6 +602,23 @@ def check_xhs_accounts() -> list[dict]:
         from app.services import xhs_page_source as xp
         from app.services.role_scope import browser_capable
 
+        # ★★ **非归属侧整行降级**(2026-12-11):小红书板块当天回迁本机
+        # (`SECTION_ROLE["xiaohongshu"]="wechat"`),云端池里残留的旧记号
+        # (`need_verify`/冷却)不再代表任何会跑的链 —— 照旧验会一直报
+        # 「1/1 需要人工处理」,而云端**本来就不会发一个请求**。
+        # 与 `_xhs_protocol_row`(协议凭据行)同一先例:非归属侧只说"跑在另一侧"。
+        # ⚠️ 用**板块归属**判(池是「小红书板块」的账号面,不是某个 kind 的);
+        #    `kind_allowed` 对未登记 kind 放行,问不到,这里必须直接问 SECTION_ROLE。
+        _st = get_settings()
+        from app.services.role_scope import SECTION_ROLE
+
+        _cur = (getattr(_st, "scheduler_role", "all") or "all").strip().lower()
+        _owner = SECTION_ROLE.get("xiaohongshu")
+        if _owner and _cur not in ("all", "both") and _cur != _owner:
+            return [{"name": "小红书账号", "level": GREEN,
+                     "detail": (f"小红书链跑在**本机({_owner} 侧)** —— 本实例不开浏览器、"
+                                "不探账号池,池里的旧记号不挡任何会跑的链。"
+                                "这行不探是**正常**,别读成号坏了")}]
         # ★★ **2026-12-08:云端判据换成「账号池里有没有能取的凭据」**。
         # 原判据只看 `XHS_BROWSER_PROFILES`(浏览器档案)—— 云端清单里**本来就没有档案**
         # (没有 Chromium 可开),照原样会固定报「一个档位都没配 ⇒ 这条链不会产出」——
@@ -1435,12 +1478,22 @@ def check_chains(db, days: int = 3, settings=None) -> list[dict]:
         # ★ 2026-12-08:标记按**本实例角色**求值(见 `_chain_runs_remotely`)——
         #   归属侧实例要看自己的记录,别把"跑在本机"写成"看不到"。
         if _chain_runs_remotely(kind, side == "remote", _role):
-            #: 把 `desc` 一并带出来 —— 远程侧的链**没法用本机记录判产出**,那这份报告
+            #: 把 `desc` 一并带出来 —— 对端的链**没法用本机记录判产出**,那这份报告
             #: 至少得告诉读的人**上哪儿看**(夸克口令那条的 `desc` 就写着本机观测口
-            #: 是 `quark_link_pull`)。否则"跑在远程"之后就没有下文了。
+            #: 是 `quark_link_pull`)。否则"跑在对端"之后就没有下文了。
+            # ★ 2026-12-11:**视角按本实例角色翻转**。文案原来写死「跑在**远程**」,
+            #   那是 wechat 侧的视角;12-11 回迁后云端体检会把 douyin_leads 这批
+            #   **跑在本机的链**也判成"对端",照旧输出"跑在远程,登录远程查" ——
+            #   在云端读这份报告的人被指去查"远程",而链其实在**他自己对面的本机**。
+            if _role == "hotspot":
+                _peer = "本机(wechat 侧)"
+                _go = "要查它得看本机"
+            else:
+                _peer = "远程 hotspot 侧"
+                _go = "要查它得登录远程"
             out.append({"name": label, "level": YELLOW,
-                        "detail": "跑在**远程**,本机库看不到它的运行记录(属正常;"
-                                  "要查它得登录远程)" + (f";{desc}" if desc else "")})
+                        "detail": f"跑在**{_peer}**,本实例库看不到它的运行记录(属正常;"
+                                  f"{_go})" + (f";{desc}" if desc else "")})
             continue
         rows = _rows(db, kind)
         if not rows:

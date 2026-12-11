@@ -174,12 +174,18 @@ def test_归属侧上下文的链_跑在本实例时按本地判(session) -> Non
     assert row_a["level"] == ch.GREEN, f"归属侧应按本地记录判:{row_a}"
     assert "线索=13" in row_a["detail"]
 
-    #: hotspot 侧(非归属侧):只报"跑在远程",绝不按本机的化石/记录判红
+    #: hotspot 侧(非归属侧):只报"跑在对端",绝不按本机的化石/记录判红。
+    #: ★ 2026-12-11:**视角要翻转** —— 在 hotspot 侧读报告,对端是"本机(wechat 侧)";
+    #:   文案写死「跑在远程」会把云端读者指去"登录远程查",而链其实在它对面的本机。
+    #:   (断言锁「本机(wechat 侧)」—— detail 的 desc 部分含「远程已搬成 N」,
+    #:    单独锁「远程」两个字会被 desc 碰巧满足,锁不住视角。)
     row_b = next(r for r in ch.check_chains(session,
                                            settings=types.SimpleNamespace(
                                                scheduler_role="hotspot"))
                  if r["name"] == "抖音·口令线索")
-    assert row_b["level"] == ch.YELLOW and "远程" in row_b["detail"], row_b
+    assert row_b["level"] == ch.YELLOW, row_b
+    assert "跑在**本机(wechat 侧)**" in row_b["detail"], row_b
+    assert "要查它得看本机" in row_b["detail"], row_b
 
 
 def test_远程侧那条链_本机留着化石记录也不许按本地标准判(session) -> None:
