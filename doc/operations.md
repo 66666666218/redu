@@ -640,7 +640,7 @@ python scripts/wemp_cred.py --check          # 以后想确认还能不能用
 | **闲鱼采集** | ✅ | — | 远程那份**已确认关着** |
 | 微博/抖音/百度热榜 | — | ✅ | 它们的 Cookie 在 VPS 有效 |
 | **资源链**(迅雷扫盘/群采集、网盘发现) | ✅ | — | 全在本机(迅雷两张表在远程恒 0 行) |
-| **抖音线索 / 大瓜 / 需求监控 / 跨平台热度** | — | ✅ | ★★ **2026-12-08 上云**(协议路,见 §4j.2);仍留本机的只有 `douyin_peer`(要本机 CDP)与 `quark_link_pull`(链路回传) |
+| **抖音线索 / 大瓜 / 需求监控 / 跨平台热度 / 小红书** | ✅ | — | ★★ **2026-12-11 回迁本机**(云端协议反复 461、CDP 搜索页被验证码挡;详见 §4j.2)。仍留本机的只有 `douyin_peer`(要本机 CDP)与 `quark_link_pull`(链路回传) |
 | 热点侧分析(agent/事件归属/建议结算/窗口) | — | ✅ | |
 | 跨平台对标号发现 / 关键词文章 / 会员续费 / 死号清理 | ✅ | — | |
 | **跨平台共振榜**(`cross_resonance`) | — | ✅ | **2026-10-09 从本机搬过去的**:零本地依赖(纯读库+推飞书),而它数的是**全平台**共振 —— 远程正好握着微博/抖音/百度那侧,公众号那部分由 `remote_sync` 同步过去 ⇒ **放远程看到的才是全的**。⚠️ 搬走后本机面板/体检看不到它的运行记录(**预期**,两边库独立);产出看飞书群 |
@@ -727,6 +727,15 @@ python scripts/wemp_cred.py --check          # 以后想确认还能不能用
 备选是给远程装浏览器(`playwright install --with-deps chromium` + 图形栈),但那是
 **改架构方向**,不做。
 
+> ★★ **2026-12-11 回迁本机(本节以下内容保留为历史)**:用户口径「继续想办法解决抖音和小红书,暂时先回到本地保证项目稳定」。
+> 云端在「都走云端协议」之后**反复出问题**:小红书协议路持续 `461`(12-11 12:50 需求监控又 461、池 `need_verify×1`)、
+> 抖音 CDP 路在容器里**没有浏览器**(`browser_capable()=False`),协议路单发虽能出数,稳定性仍低于家用机。
+> 本机侧实测:①小红书**滑块已过**(`check code=0`,搜索页 22 卡)、凭据已成套写回(`_xhs_writeback_live` + `xhs_session_xhs_cdp_profile.json`)、
+> 池记号已清(`note_relogin`)、协议单发 **n=18**;②抖音协议路单发 **14 条**(作者名真实),CDP 9333 档案被验证码挡着,**先走协议**。
+> **归属改动只动本机代码**(`role_scope`/`scheduler`),云端跑的是它自己那次部署的旧代码 ⇒ **云端不会因为本次回迁而停跑**,
+> 要停云端这两条链需**重建云端镜像**(`docker compose up -d redu-api`,见 §4j.1 部署命令;需用户同意)。
+> ⚠️ 回迁后 `presence_tick` 与 `presence_ks_tick` **各开一次浏览器覆盖 kuaishou**,预期重复,先量再优化。
+
 #### 4j.2 ★★ 2026-12-08:抖音/小红书**协议路整体上云**
 
 **决策**(用户口径:「那就都走云端协议不在本地了」):抖音线索、大瓜、需求监控、跨平台热度
@@ -735,9 +744,9 @@ python scripts/wemp_cred.py --check          # 以后想确认还能不能用
 
 | 作业 | 迁移后归属 | 取数路 |
 | --- | --- | --- |
-| `douyin_leads` / `douyin_leads_dagua` / `dagua_hot` | **hotspot** | `douyin_protocol_source`(带登录态 cookie,实测单发 13 条) |
-| `demand_watch` / `demand_digest` | **hotspot** | 抖音协议 + 小红书协议(`scan_xhs` 分流器) |
-| `resource_presence` / `resource_presence_bili` | **hotspot** | 小红书/贴吧/微博/B站协议;快手**无取数路**(见下一行) |
+| `douyin_leads` / `douyin_leads_dagua` / `dagua_hot` | **wechat**(12-08 曾上云,12-11 回迁) | `douyin_protocol_source`(带登录态 cookie,实测单发 13 条) |
+| `demand_watch` / `demand_digest` | **wechat**(12-08 曾上云,12-11 回迁) | 抖音协议 + 小红书协议(`scan_xhs` 分流器) |
+| `resource_presence` / `resource_presence_bili` | **wechat**(12-08 曾上云,12-11 回迁) | 小红书/贴吧/微博/B站协议;快手**无取数路**(见下一行) |
 | `resource_presence_ks`(★★ 2026-12-11 新增) | **仍本机(wechat)** | 快手只有 MediaCrawler 一条路(真浏览器 + 登录态)。云端实测:无签名 GraphQL 回 `result:2`、其余端点 SSL 握手超时、正式路签名要 `page.evaluate` 调页面 `$encode` ⇒ **回本机跑**。专属 kind 见 `role_scope.KIND_SECTION` |
 | `douhot_window_tick`(↓ 2026-12-08 补记) | **hotspot** | 旧代码读 `get_cookies()["douyin"]`;新代码走 `douhot_cookie()`(见下方两套鉴权一节) |
 | `douyin_peer` | 仍本机 | 必须本机 CDP 浏览器(读对标号主页作品) |
@@ -745,8 +754,9 @@ python scripts/wemp_cred.py --check          # 以后想确认还能不能用
 
 **代码侧的三个判据(都只许问 `role_scope`,别抄第二份)**:
 
-1. `SECTION_ROLE` 新增 `"xiaohongshu": "hotspot"`;`KIND_SECTION` 把上面那批 kind 登记到
-   `hotspot`,把 `douyin_peer`/`quark_link_pull` 显式留在 `wechat`。
+1. `SECTION_ROLE` 新增 `"xiaohongshu": "hotspot"`(**2026-12-11 已改回 `wechat`**);
+   `KIND_SECTION` 把上面那批 kind 登记到 `hotspot`(**12-11 已改回 `wechat`**),
+   把 `douyin_peer`/`quark_link_pull` 显式留在 `wechat`。
 2. **`browser_capable()`** 新增:判**平台**(`sys.platform == "win32"`),不是判配置。
    云端 Linux 容器**没有浏览器**(Dockerfile 明确"纯 requests"),凡是要问"能不能开浏览器/
    回落浏览器"的地方一律问它。判配置(`DOUYIN_CDP_ENABLED`/`XHS_PREFER_PAGE`)会把

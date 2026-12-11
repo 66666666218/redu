@@ -759,9 +759,9 @@ def _xhs_protocol_row(db, settings=None) -> dict:
     #: ★★ **平台关着就别探活** —— 见 `_xhs_enabled` 的说明:每一次探测都是"第三方脚本浏览"的证据,
     #: 而账号处罚期内尤其不能自己给自己加证据。这里**报一行说明**,而不是静默跳过
     #: (静默跳过会让人以为"体检漏了"或"这条链好好的")。
-    #: ★★ 2026-12-08:协议路已上云(hotspot 侧)。**不在归属侧的实例一个请求都不许发** ——
-    #: 本机(wechat)的这行原来自顾自打 `xp.search(...)`,日志里那发 `HTTP 461` 就是它;
-    #: 而这条链在本机已无人消费,探活只会**给已被限的账号再记一笔**、还把结论写进本机报告。
+    #: ★★ 2026-12-08:协议路归属另侧时,**本实例一个请求都不许发**(150 行那发 `HTTP 461` 就是它)。
+    #: ★★ 2026-12-11:协议路随抖音/小红书**回迁本机**(`resource_presence` 归 `wechat`),
+    #: 归属侧是 wechat;云端(hotspot)实例走到这里就只报"跑在远程",同样不发请求。
     #: 调用方没传 settings 时用全局单例兜底(CLI 与页面走的都是真实配置)。
     _st = settings
     if _st is None:
@@ -776,8 +776,8 @@ def _xhs_protocol_row(db, settings=None) -> dict:
 
         if not kind_allowed("resource_presence", _st):
             return {"name": _XHS_PROTO_LABEL, "level": YELLOW,
-                    "detail": "协议路**跑在远程 hotspot 侧**(本实例不探活、不发请求) —— "
-                              "要查它得登录远程;本机这行不探是**正常**,别读成凭据坏了"}
+                    "detail": "协议路**跑在另一侧(本机 wechat)**(本实例不探活、不发请求) —— "
+                              "要查它得登录本机;这行不探是**正常**,别读成凭据坏了"}
     if not _xhs_enabled(_st):
         return {"name": _XHS_PROTO_LABEL, "level": YELLOW,
                 "detail": "小红书已在 `PRESENCE_PLATFORMS` 里**关掉** ⇒ **本行不探活**"

@@ -19,15 +19,18 @@ from config.settings import Settings
 
 #: 板块 → 归属侧。`wechat` 侧 = 公众号 + 闲鱼 + 网盘资源链(`pan` 只出现在健康页,
 #: 没有独立的调度板块,但它对应的 `xunlei_*` / `pan_discovery` 作业确实在 wechat 侧跑)。
-#: ★★ 2026-12-08:抖音/小红书**协议路上云**后,这两个板块归 `hotspot`。
-#:   抖音早就在远程(`douhot`);小红书此前因「必须登录+出口绑 IP」留在本机,
-#:   当天实测「云端跑代码 + 出口经反向隧道回本机家宽」单发 13 条通过 ⇒ 可以上云。
-#:   ⚠️ `xiaohongshu` 一旦登记,`section_allowed` 就会真拦 —— 本机(wechat 角色)
-#:   将不再采它(这正是迁移的目的:同一个号不做两套脚本请求)。
+#: ★★ 2026-12-08:抖音/小红书**协议路曾上云**(这两个板块当时归 `hotspot`)。
+#: ★★ 2026-12-11 **回迁本机**(用户口径「先回到本地保证项目稳定」):云端跑小红书协议
+#:   反复撞 `HTTP 461`(设备级风控 —— 一手对照里**真浏览器自己发搜索同样被拦**),
+#:   每 4 小时打一轮只是继续给它记账、烧会话;而抖音 CDP 搜索页在云端本来就没有浏览器。
+#:   ⇒ 小红书板块回到 `wechat`(本机),同一侧的抖音线索/大瓜/需求扫描/热度采集
+#:   一并回迁(见下方 `KIND_SECTION`)。
+#:   ⚠️ **云端实例跑的是它自己那次部署的代码**:只改这里不改部署,云端按旧判据仍会跑。
+#:   要真正停掉云端的这两条链,须经用户同意后更新云端部署。
 SECTION_ROLE = {
     "wechat": "wechat", "xianyu": "wechat", "pan": "wechat",
     "weibo": "hotspot", "douhot": "hotspot", "baidu": "hotspot",
-    "xiaohongshu": "hotspot",
+    "xiaohongshu": "wechat",
     #: ★★ 2026-12-11:快手**留本机**。它只有 MediaCrawler 一条取数路(必须真浏览器 +
     #:   快手登录态),云端 Linux 容器纯 requests 拿不到:实测无签名 GraphQL 直连回
     #:   `result:2`,其余端点 SSL 握手超时,签名要 `page.evaluate` 调页面 `$encode`。
@@ -48,15 +51,19 @@ KIND_SECTION = {
     "weibo": "weibo", "douhot": "douhot", "baidu": "baidu",
     "xianyu": "xianyu", "xianyu_deep": "xianyu",
     "wechat": "wechat", "wechat_listen": "wechat", "wechat_sync": "wechat",
-    #: ★★ 2026-12-08 起抖音线索/大瓜/对标号需求扫描/资源存在性**都归 hotspot**:
-    #:   线索链的取数面(纯协议)已实测可在云端跑通(单发 13 条),CDP/MediaCrawler
-    #:   兜底在 Linux 上会**如实跳过**而不是静默兜圈;热榜表(微博/百度热搜)也在远程。
-    "douyin_leads": "hotspot",
-    "douyin_leads_dagua": "hotspot",
-    #: 需求名监控(抖音协议 + 小红书)主线可上云;小红书段随协议路上云。
-    "demand_watch": "hotspot", "demand_digest": "hotspot",
-    "dagua_hot": "hotspot",
-    "resource_presence": "hotspot", "resource_presence_bili": "hotspot",
+    #: ★★ 2026-12-08 起抖音线索/大瓜/对标号需求扫描/资源存在性**曾归 hotspot**(上云)。
+    #: ★★ 2026-12-11 **回迁 wechat**:云端小红书协议路反复 461、抖音 CDP 在云端无浏览器,
+    #:   这两条链放回本机(判据一手实测:本机抖音协议单发 14 条、CDP 档案仍能读主页;
+    #:   小红书本机有真人登录的 9223 页面)。⚠️ 与 `xiaohongshu` 板块同侧 —— 一致。
+    "douyin_leads": "wechat",
+    "douyin_leads_dagua": "wechat",
+    #: 需求名监控(抖音协议 + 小红书)主线回本机;小红书段随板块归 wechat。
+    "demand_watch": "wechat", "demand_digest": "wechat",
+    "dagua_hot": "wechat",
+    #: ★★ 2026-12-11 回迁后 `resource_presence`(小红书/贴吧/微博/B站)归 wechat:
+    #:   云端跑它时会顺带探小红书协议(正是那块反复 461 的面),且云端无快手取数路。
+    #:   本机有这个能力(有 Edge、档案、真实登录态),且这条链的卡片本来就推本机侧。
+    "resource_presence": "wechat", "resource_presence_bili": "wechat",
     #: ★★ 2026-12-11:快手的名字型热度**留本机**(见 `SECTION_ROLE["kuaishou"]`)。
     #: 单独一个 kind,因为 `resource_presence` 那两个 kind 已整体归 hotspot;
     #: 云端跑 `presence_tick`(小红书/贴吧纯协议 + 微博/B站 API),本机跑 `presence_ks_tick`

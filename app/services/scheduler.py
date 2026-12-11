@@ -631,17 +631,17 @@ def build_jobs(scheduler: BackgroundScheduler) -> None:
         # 抖音推广线索(2026-10-02):标题带《…》前缀的推广视频 → 解析口令 → **自动转存入库**
         # → 推卡片(标题+视频链接+我方分享链)。搜索词来自**群组新资源 + 公众号已验证资源**;
         # **每天** 11:00 一轮。
-        # ★★★ 2026-12-08 **上云**:`douyin_leads` / `douyin_leads_dagua` / `demand_watch` /
+        # ★★★ 2026-12-08 **曾上云**:`douyin_leads` / `douyin_leads_dagua` / `demand_watch` /
         #     `demand_digest` / `dagua_hot` / `resource_presence(_bili)` 由 wechat 改 hotspot。
-        #     判据是**一手实测**:抖音协议单发在云端机房直连跑通(13 条);小红书协议单发
-        #     在云端跑通(13 条),出口经反向隧道回本机家宽(与 xhs_1 存档的 `112.230.175.153`
-        #     一致)⇒ 同源会话不被换出口烧死。配套改动见 `role_scope.KIND_SECTION`
-        #     与 `douyin_leads._collect` / `resource_presence._crawl_platform` 的
-        #     「无浏览器平台如实跳过」分支。`douyin_peer`(读主页,要 CDP)、
-        #     `quark_link_pull`(读远程写本机)仍留 wechat。
+        # ★★★ 2026-12-11 **回迁本机**(用户口径「先回到本地保证项目稳定」):云端小红书
+        #     协议路反复撞 `HTTP 461`(设备级风控,一手对照里**真浏览器自己发搜索同样被拦**),
+        #     每 4 小时一轮只是继续给它记账、烧会话;抖音 CDP 搜索页在云端本来就没有浏览器。
+        #     ⇒ 这六条回到 `wechat`,与 `xiaohongshu` 板块同侧(判据在 `role_scope`)。
+        #     ⚠️ 云端实例跑的是**它自己那次部署的代码** —— 只改本机仓库不会让云端停跑;
+        #     要真正停掉云端的这两条链,须经用户同意后更新云端部署。
         #: ★ 兜底选路改由**平台能力**决定(见 `douyin_leads._collect`),这里别写死。
         (douyin_leads_tick, _get_settings().douyin_leads_cron,
-         {"minute": 0, "hour": 11}, "douyin_leads", "hotspot"),
+         {"minute": 0, "hour": 11}, "douyin_leads", "wechat"),
         # ★★ **「大瓜」专轮**(2026-11-18):不等 6 类轮换轮到,按自己的节奏搜大瓜。
         # 为什么:6 类 × `10 */4` ⇒ 每类每天只轮到 **1** 次,而吃瓜事件是**小时级**的 ——
         # `麦穗与羊` 凌晨 01:10 起量、我们 12:12 才搜(晚 11h);`大美与高迪` 公众号
@@ -657,14 +657,14 @@ def build_jobs(scheduler: BackgroundScheduler) -> None:
         # ⚠️ 关掉它的方式是 `douyin_leads_dagua_cron=""`,由 `douyin_leads_dagua_tick`
         #    内部拦(`_cron_trigger` 对空串会回退到 default,注册侧拦不住)。
         (douyin_leads_dagua_tick, _get_settings().douyin_leads_dagua_cron,
-         {"minute": 24, "hour": "9"}, "douyin_leads_dagua", "hotspot"),
+         {"minute": 24, "hour": "9"}, "douyin_leads_dagua", "wechat"),
         # ★ **微博/百度热搜 → 大瓜词**(2026-11-28,用户口径「微博热搜和百度热搜也加进去,
         # 之前的羊麦穗这里面都有过排名」)。两个接口**匿名公开**(实测 51/30 条),
         # 每 30 分钟采一次入库;**只入库、不推送** —— 供大瓜专轮取「近 24h 上过榜」的词。
         # ⚠️ 与 `collect_tick` 里那两个板块(`run_weibo`/`run_baidu`)**不是一回事**:
         # 那两条带判涨/告警/实时推送,`user_schedules` 里是关的;这里不碰它们。
         (dagua_hot_tick, _get_settings().dagua_hot_cron,
-         {"minute": "19,59", "hour": "*"}, "dagua_hot", "hotspot"),
+         {"minute": "19,59", "hour": "*"}, "dagua_hot", "wechat"),
         # ★ **抖音对标号监控**(2026-10-29,用户口径「有很多小游戏的对标账号,他们发了你就能看到」):
         # 按 **sec_uid** 打开主页看新作品 —— 只推"没见过"的 vid(首次扫描只建基线)。
         # ⚠️★ 2026-12-08 起**不再与 `douyin_leads` 同侧**:线索链上云(协议路),
@@ -676,11 +676,11 @@ def build_jobs(scheduler: BackgroundScheduler) -> None:
         # 搜种子词 → 挑高评论视频 → 拉评论 → 抽名字 → 入库并推卡(**只存名字,不落网盘**)。
         # ⚠️ 与 `douyin_leads` 共用登录态与额度,所以默认 `:50 */4` 与它(`:10 */4`)错开。
         (demand_watch_tick, _get_settings().demand_watch_cron, {"minute": 50, "hour": "*/4"},
-         "demand_watch", "hotspot"),
+         "demand_watch", "wechat"),
         # ★ **求1型数据汇总**(2026-10-30,用户「先收集数据发到管理群,再根据数据改策略」):
         # 每天一次,把近 24 小时的**分母**(扫描条数/命中条数/平均密度)发管理群。
         (demand_digest_tick, _get_settings().demand_digest_cron,
-         {"minute": 20, "hour": 21}, "demand_digest", "hotspot"),
+         {"minute": 20, "hour": 21}, "demand_digest", "wechat"),
         # ★ **AI 分数线自动校准**(2026-10-29):用「AI 分数 ↔ 真实搬成」的配对挑阈值。
         # 每周一次就够(滚动 21 天、一次最多动 1 分);样本不足时只记「跳过」。
         (ai_calibrate_tick, _get_settings().ai_calibration_cron,
@@ -690,19 +690,24 @@ def build_jobs(scheduler: BackgroundScheduler) -> None:
         (pan_discovery_tick, _get_settings().pan_discovery_cron, {"minute": 30, "hour": 11}, "pan_discovery", "wechat"),
         # 跨平台资源热度(2026-10-02):抓**资源名** → 回**资源库**匹配链 —— 用于"平台上没有链"
         # 的那些平台(小红书/快手/贴吧)。
-        # ★ 2026-12-08 起归 hotspot:小红书上云后走**纯协议**(不开浏览器,出口经隧道),
-        #   快手/贴吧在云端无可用的浏览器兜底 ⇒ 会在运行记录里**如实标失败**而不是静默跳过。
-        (presence_tick, _get_settings().presence_cron, {"minute": 0, "hour": 9}, "resource_presence", "hotspot"),
+        # ★ 2026-12-08 起曾归 hotspot(小红书上云后走纯协议);★ 2026-12-11 **回迁 wechat**:
+        #   云端跑它时会顺带探小红书协议(正是那块反复 461 的面),且云端无快手取数路;
+        #   本机有 Edge/档案/真实登录态,且卡片本来就推本机侧。
+        (presence_tick, _get_settings().presence_cron, {"minute": 0, "hour": 9}, "resource_presence", "wechat"),
         # **B站快作业**(2026-10-07):它走公开 API、不开浏览器、无风控,所以能每 2 小时;
-        # 小红书/快手/贴吧仍按 `presence_cron` 每天两轮。
+        # 小红书/快手/贴吧仍按 `presence_cron` 每天两轮。★ 2026-12-11 随主作业回 wechat。
         (presence_bili_tick, _get_settings().presence_bili_cron, {"minute": 0, "hour": "*/2"},
-         "resource_presence_bili", "hotspot"),
+         "resource_presence_bili", "wechat"),
         # ★★ **快手·名字型热度回本机**(2026-12-11,用户拍板「云端不行就放回本机」)。
         # 实测云端拿不到快手:无签名 GraphQL `result:2`、其余端点 SSL 握手超时、
         # 正式路的签名要 `page.evaluate` 调页面 `$encode` ⇒ **必须真浏览器 + 登录态**。
-        # 同侧的小红书/贴吧有纯协议路(已上云),只有快手要单独在本机(`wechat`)跑。
+        # ⚠️ 2026-12-11 晚些时候 `presence_tick` 也回了 wechat ⇒ 两条同侧;
+        #    但 `presence_tick` 在**有浏览器**时不剔 kuaishou ⇒ 本作业与它会各开一次浏览器。
+        #    `presence_ks_tick` 只在「本机角色 + `browser_platforms_of` 含 kuaishou」时跑;
+        #    本机确实两条都会跑 —— **这是预期的重复覆盖**(一天 6 轮×两个作业,风险可接受),
+        #    若要省浏览器,后续可让 `presence_tick` 在 wechat 侧也剔 kuaishou(改动前先量)。
         # ⚠️ 运行记录写 `resource_presence_ks`(归 wechat),**不是** `resource_presence`
-        #    (那个归 hotspot)—— 否则本机这条会被告警/重试当成"不属于本实例"。
+        #    (那个现在也归 wechat,但两条 kind 仍是分开的 —— 重试/告警各自按 kind 捞)。
         # ⚠️ 时刻 :35 与 `presence_cron`(:10)错开 25 分钟,同节奏每天 6 轮;
         #    `test_job_stagger` 守着不与其它定点作业撞分钟。
         (presence_ks_tick, _get_settings().presence_ks_cron,

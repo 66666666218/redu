@@ -165,18 +165,21 @@ def test_归属侧上下文的链_跑在本实例时按本地判(session) -> Non
                           detail="线索=13 转存=9", started_at=datetime.now()))
     session.commit()
 
-    #: wechat 侧(非归属侧):只报"跑在远程",绝不按本机的化石/记录判红
-    row_b = next(r for r in ch.check_chains(session) if r["name"] == "抖音·口令线索")
-    assert row_b["level"] == ch.YELLOW and "远程" in row_b["detail"], row_b
-
-    #: hotspot 侧(归属侧):有记录 ⇒ 按本地判据 ⇒ 绿
+    #: ★ 2026-12-11 回迁:归属侧改为 `wechat` —— 本机有记录 ⇒ 按本地判据 ⇒ 绿
     import types
 
-    st = types.SimpleNamespace(scheduler_role="hotspot")
+    st = types.SimpleNamespace(scheduler_role="wechat")
     row_a = next(r for r in ch.check_chains(session, settings=st)
                  if r["name"] == "抖音·口令线索")
     assert row_a["level"] == ch.GREEN, f"归属侧应按本地记录判:{row_a}"
     assert "线索=13" in row_a["detail"]
+
+    #: hotspot 侧(非归属侧):只报"跑在远程",绝不按本机的化石/记录判红
+    row_b = next(r for r in ch.check_chains(session,
+                                           settings=types.SimpleNamespace(
+                                               scheduler_role="hotspot"))
+                 if r["name"] == "抖音·口令线索")
+    assert row_b["level"] == ch.YELLOW and "远程" in row_b["detail"], row_b
 
 
 def test_远程侧那条链_本机留着化石记录也不许按本地标准判(session) -> None:
@@ -330,8 +333,8 @@ def _add_run(db, kind, detail, status="success", minutes_ago=1):
 
 def _row(db, name, role="wechat"):
     """取某条链的判定行。`role` 决定**在哪一侧判** —— 与 `check_chains` 同一口径
-    (2026-12-08:`resource_presence` 已上云,`wechat` 侧只看"跑在远程"说明,
-    要验它的红黄判据就得站在 `hotspot` 侧)。"""
+    (★ 2026-12-11:`resource_presence` 已**回迁本机**(`resource_presence` kind 归 `wechat`),
+    所以默认的 `wechat` 侧就是归属侧,直接按本机记录判;`hotspot` 侧只看"跑在另一侧"说明)。"""
     import types
 
     from app.services.chain_health import check_chains
@@ -349,7 +352,7 @@ class TestPartialFailureIsNotDrowned:
         db = _chain_session()
         try:
             _add_run(db, "resource_presence", "平台2 命中12 失败:xiaohongshu")
-            r = _row(db, "小红书/贴吧·名字型热度", role="hotspot")
+            r = _row(db, "小红书/贴吧·名字型热度", role="wechat")
             assert r["level"] in (RED, YELLOW), f"点名了失败还判 {r['level']}:{r['detail']}"
         finally:
             db.close()
@@ -359,8 +362,8 @@ class TestPartialFailureIsNotDrowned:
         try:
             for i in range(1, 5):
                 _add_run(db, "resource_presence", "平台2 命中12 失败:xiaohongshu", minutes_ago=i)
-            #: ★ 2026-12-08 起它归 `hotspot`:判据要在**跑它的那一侧**验
-            assert _row(db, "小红书/贴吧·名字型热度", role="hotspot")["level"] == RED, \
+            #: ★ 2026-12-11 起它归 `wechat`:判据要在**跑它的那一侧**验
+            assert _row(db, "小红书/贴吧·名字型热度", role="wechat")["level"] == RED, \
                 "连挂多轮必须红"
         finally:
             db.close()

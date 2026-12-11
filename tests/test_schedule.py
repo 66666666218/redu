@@ -480,17 +480,18 @@ def test_kind_allowed_maps_run_kinds_to_owning_side() -> None:
 
     st = types.SimpleNamespace(scheduler_role="hotspot")
     for kind in ("xianyu", "xianyu_deep", "wechat_listen", "wechat_sync",
-                 #: ★ 2026-12-08:抖音线索/大瓜**已上云**(协议路单发实测 13 条);
-                 #: 仍留本机的只有 `douyin_peer`(要本机 CDP 读主页)与 `quark_link_pull`。
-                 "douyin_peer", "quark_link_pull"):
-        assert scheduler._kind_allowed(kind, st) is False, f"{kind} 归 wechat 侧"
-    for kind in ("weibo", "douhot", "baidu", "douyin_leads", "douyin_leads_dagua",
+                 #: ★ 2026-12-08:抖音线索/大瓜曾上云;★ 2026-12-11 **回迁本机** ——
+                 #: 云端小红书协议反复 461、抖音 CDP 在云端无浏览器 ⇒ 全归 wechat。
+                 "douyin_peer", "quark_link_pull", "douyin_leads", "douyin_leads_dagua",
                  "demand_watch", "demand_digest", "dagua_hot",
                  "resource_presence", "resource_presence_bili"):
+        assert scheduler._kind_allowed(kind, st) is False, f"{kind} 归 wechat 侧"
+    for kind in ("weibo", "douhot", "baidu"):
         assert scheduler._kind_allowed(kind, st) is True, f"{kind} 已归 hotspot 侧"
 
     st = types.SimpleNamespace(scheduler_role="wechat")
     assert scheduler._kind_allowed("xianyu", st) is True
+    assert scheduler._kind_allowed("douyin_leads", st) is True
     assert scheduler._kind_allowed("weibo", st) is False
 
     # 未登记的 kind 不拦(向后兼容);all/both 全放行
