@@ -83,6 +83,33 @@
 
 页面加载后自动请求 `/api/trending`、`/api/dashboard` 并渲染。
 
+### 1.2 本实例板块归属
+
+- **接口名称**: 本实例的板块归属(前端据此标出"哪些板块不归这台机器采")
+- **请求方式**: GET
+- **URL 路径**: `/api/instance`
+- **请求参数**: 无(JWT Bearer)
+
+**响应示例 (200)**
+```json
+{
+  "scheduler_role": "wechat",
+  "sections": {
+    "weibo": {"owner": "hotspot", "owned": false},
+    "xianyu": {"owner": "wechat", "owned": true},
+    "xiaohongshu": {"owner": "hotspot", "owned": false},
+    "kuaishou": {"owner": "wechat", "owned": true}
+  }
+}
+```
+
+> `sections` 的键直接来自 `role_scope.SECTION_ROLE`(与调度器护栏**同源**),`owned` =
+> `section_allowed(sec, settings)`。★★ **2026-12-11 新增 `kuaishou`**(`owner=wechat`)——
+> 快手只有 MediaCrawler 一条取数路,云端拿不到(实测无签名 GraphQL `result:2`、
+> 其余端点 SSL 握手超时、签名要页面 `$encode`),按用户拍板回本机;相应的作业
+> `resource_presence_ks` 也归 `wechat`(`KIND_SECTION`)。前端无需改动,但若做板块图标
+> 请按本表键集合渲染,别写死旧的 6 个。
+
 ---
 
 ## 2. 最近上涨趋势

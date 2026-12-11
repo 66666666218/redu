@@ -34,7 +34,11 @@ _SECTIONS = ("weibo", "xianyu", "douhot", "baidu", "wechat", "pan")
 # —— 合并时把 `pan` 并进了公共表(它是真实存在的板块,只是没有独立调度)。
 _KINDS = {"wechat": ("wechat_listen", "wechat_sync", "wechat"),
           "pan": ("xunlei_group", "xunlei_sync", "douyin_leads",
-                  "pan_discovery", "resource_presence")}
+                  "pan_discovery", "resource_presence",
+                  #: ★★ 2026-12-11:快手回本机后写的是**专属 kind**(`resource_presence_ks`)。
+                  #: `pan` 那一行判"资源链有没有在动"要看它 —— 本机库里
+                  #: `resource_presence` 的本地记录自 12-08 上云后**不再更新**(化石)。
+                  "resource_presence_ks")}
 
 
 def _kinds(section: str) -> tuple[str, ...]:

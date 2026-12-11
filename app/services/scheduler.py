@@ -546,7 +546,8 @@ def build_jobs(scheduler: BackgroundScheduler) -> None:
     #: 出口 IP 变化自检(2026-10-20,用户出差/换网络):每 15 分钟记录公网 IP,
     #: 变化时推管理群并附近 2h 各链失败摘要。role=both:两台实例各查自己的出口。
     from app.services.network_guard import network_guard_tick
-    from app.services.resource_presence import presence_bili_tick, presence_tick
+    from app.services.resource_presence import (presence_bili_tick, presence_ks_tick,
+                                                presence_tick)
     from app.services.resource_library import cross_resonance_tick
     from app.services.chain_ordering import chain_ordering_tick
     from app.services.xunlei_cleanup import cleanup_tick as xunlei_cleanup_tick
@@ -696,6 +697,16 @@ def build_jobs(scheduler: BackgroundScheduler) -> None:
         # 小红书/快手/贴吧仍按 `presence_cron` 每天两轮。
         (presence_bili_tick, _get_settings().presence_bili_cron, {"minute": 0, "hour": "*/2"},
          "resource_presence_bili", "hotspot"),
+        # ★★ **快手·名字型热度回本机**(2026-12-11,用户拍板「云端不行就放回本机」)。
+        # 实测云端拿不到快手:无签名 GraphQL `result:2`、其余端点 SSL 握手超时、
+        # 正式路的签名要 `page.evaluate` 调页面 `$encode` ⇒ **必须真浏览器 + 登录态**。
+        # 同侧的小红书/贴吧有纯协议路(已上云),只有快手要单独在本机(`wechat`)跑。
+        # ⚠️ 运行记录写 `resource_presence_ks`(归 wechat),**不是** `resource_presence`
+        #    (那个归 hotspot)—— 否则本机这条会被告警/重试当成"不属于本实例"。
+        # ⚠️ 时刻 :35 与 `presence_cron`(:10)错开 25 分钟,同节奏每天 6 轮;
+        #    `test_job_stagger` 守着不与其它定点作业撞分钟。
+        (presence_ks_tick, _get_settings().presence_ks_cron,
+         {"minute": 35, "hour": "1,5,9,13,17,21"}, "resource_presence_ks", "wechat"),
         # **跨平台共振榜**(2026-10-07,用户口径「每天推一次」):同一份**资源**在几个**平台**
         # 被几个号在推 —— 身份用核心资源名(盘链跨不了平台:每个推广号自己建链)。
         # 推「多平台监控」群(未配回落主群)。放 10:30:09:00 的跨平台采集刚跑完,

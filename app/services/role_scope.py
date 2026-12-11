@@ -28,6 +28,12 @@ SECTION_ROLE = {
     "wechat": "wechat", "xianyu": "wechat", "pan": "wechat",
     "weibo": "hotspot", "douhot": "hotspot", "baidu": "hotspot",
     "xiaohongshu": "hotspot",
+    #: ★★ 2026-12-11:快手**留本机**。它只有 MediaCrawler 一条取数路(必须真浏览器 +
+    #:   快手登录态),云端 Linux 容器纯 requests 拿不到:实测无签名 GraphQL 直连回
+    #:   `result:2`,其余端点 SSL 握手超时,签名要 `page.evaluate` 调页面 `$encode`。
+    #:   ⇒ 与 `xiaohongshu`(纯协议可上云)**相反**,这里登记后 `section_allowed("kuaishou")`
+    #:   只放本机;云端由 `resource_presence` 的 `BROWSER_ONLY_PLATFORMS` 剔除 + 如实说明。
+    "kuaishou": "wechat",
     #: ⚠️ **不是可调度板块**,只为 `KIND_SECTION` 提供一个"整个热点侧"的归属 key ——
     #: `douyin_leads` 这类跨板块作业(协议路同时服务抖音/小红书/热榜)没有单一真实板块可挂,
     #: 而 `douyin_peer` 虽属抖音业务却**留本机**(见下方 KIND_SECTION)。
@@ -51,6 +57,12 @@ KIND_SECTION = {
     "demand_watch": "hotspot", "demand_digest": "hotspot",
     "dagua_hot": "hotspot",
     "resource_presence": "hotspot", "resource_presence_bili": "hotspot",
+    #: ★★ 2026-12-11:快手的名字型热度**留本机**(见 `SECTION_ROLE["kuaishou"]`)。
+    #: 单独一个 kind,因为 `resource_presence` 那两个 kind 已整体归 hotspot;
+    #: 云端跑 `presence_tick`(小红书/贴吧纯协议 + 微博/B站 API),本机跑 `presence_ks_tick`
+    #: 只带 kuaishou。⚠️ 别再按 `browser_capable()` 在运行时分派 kind —— 归属判断必须能
+    #: 问到 `runs.kind` 上(重试/手动采集/失败告警拿到的都是 kind,见 `kind_allowed`)。
+    "resource_presence_ks": "kuaishou",
     #: ⚠️ 这两条**仍留本机**:`douyin_peer` 显式要本机 CDP 浏览器(读主页作品);
     #: `quark_link_pull` 读远程库写本机库,抖音卡在本机渲染前要靠它把链拉回来。
     "douyin_peer": "wechat",

@@ -704,6 +704,60 @@ class TestPlatformSplit:
         assert "xiaohongshu" not in seen["p"] and "kuaishou" not in seen["p"]
 
 
+class TestKuaishouBackOnLocal:
+    """★★ **快手回本机**(2026-12-11,用户拍板「云端不行就放回本机」)。
+
+    实测云端拿不到快手(无签名 GraphQL `result:2`、其余端点 SSL 握手超时、正式路
+    签名要 `page.evaluate` 调页面 `$encode`)⇒ 只有它单独在本机(`wechat` 侧)跑。
+    同侧的小红书/贴吧有纯协议路(已上云),`presence_tick` 与 `presence_ks_tick` 的分工
+    必须**用不同的 `runs.kind` 表达**,否则本机写出来的记录归远程,重试/告警永远不捞。
+    """
+
+    def test_本机作业只带kuaishou且写专属kind(self, monkeypatch) -> None:
+        from config.settings import Settings
+        s = Settings(_env_file=None, is_dev=True, scheduler_role="wechat")
+        seen: dict = {}
+
+        def _fake(st, platforms=None, kind="resource_presence"):
+            seen.update(platforms=platforms, kind=kind)
+            return 0
+
+        monkeypatch.setattr("app.services.resource_presence.presence_tick", _fake)
+        rp.presence_ks_tick(s)
+        assert seen.get("platforms") == ["kuaishou"], seen
+        assert seen.get("kind") == "resource_presence_ks", seen
+
+    def test_单机部署不重复开浏览器(self, monkeypatch) -> None:
+        """`all`/`both` 下 `presence_tick` 本来就带 kuaishou(它按 `browser_platforms_of`
+        取平台)⇒ 这条必须直接返回 0,否则同一轮会开两次浏览器。"""
+        from config.settings import Settings
+        s = Settings(_env_file=None, is_dev=True, scheduler_role="all")
+        monkeypatch.setattr("app.services.resource_presence.presence_tick",
+                            lambda *a, **k: (_ for _ in ()).throw(AssertionError("不该跑")))
+        assert rp.presence_ks_tick(s) == 0
+
+    def test_没配快手时空转(self, monkeypatch) -> None:
+        from config.settings import Settings
+        s = Settings(_env_file=None, is_dev=True, scheduler_role="wechat",
+                     presence_platforms="xiaohongshu,tieba")
+        monkeypatch.setattr("app.services.resource_presence.presence_tick",
+                            lambda *a, **k: (_ for _ in ()).throw(AssertionError("不该跑")))
+        assert rp.presence_ks_tick(s) == 0
+
+    def test_归属表把快手与它的作业都归本机(self) -> None:
+        """`kind_allowed("resource_presence_ks")` 必须**在云端为假、本机为真** ——
+        判据只有 `role_scope` 一处(重试/手动采集/失败告警都问它)。"""
+        import types
+
+        from app.services.role_scope import kind_allowed, section_allowed
+
+        assert section_allowed("kuaishou", types.SimpleNamespace(scheduler_role="wechat"))
+        assert not section_allowed("kuaishou", types.SimpleNamespace(scheduler_role="hotspot"))
+        assert kind_allowed("resource_presence_ks", types.SimpleNamespace(scheduler_role="wechat"))
+        assert not kind_allowed("resource_presence_ks",
+                                types.SimpleNamespace(scheduler_role="hotspot"))
+
+
 # ---------------------------------------------------------------------------
 # ★ 2026-10-08:同一份资源的多个命名变体必须**合并成一行**
 # ---------------------------------------------------------------------------

@@ -1036,8 +1036,46 @@ def presence_bili_tick(settings=None) -> int:
     return presence_tick(settings, platforms=plats)
 
 
-def presence_tick(settings=None, platforms: list[str] | None = None) -> int:
-    """定时:按资源名探各平台 → 匹配库内链 → 推卡片。返回推送的资源条目数。"""
+def presence_ks_tick(settings=None) -> int:
+    """**快手专用作业**(2026-12-11,按用户拍板「云端不行就放回本机」)。
+
+    ## 为什么快手单独一条
+    快手上云与否**实测已定**:云端容器直连快手无签名 GraphQL 回 `result:2`、
+    其余端点 SSL 握手超时,而正式取数路(MediaCrawler `/rest/v/search/feed`)的签名
+    必须 `page.evaluate` 调页面 `$encode` ⇒ **必须有真浏览器 + 登录态**,云端永远做不到。
+    同侧的小红书/贴吧都有纯协议路(已上云),所以**只有快手**要单独回本机跑。
+
+    ## 与 `presence_tick` 的关系
+    同一套采集/匹配/转存/推送,只是平台清单只给 `kuaishou`、运行记录写
+    `resource_presence_ks`(归 `wechat` 侧,见 `role_scope.KIND_SECTION`)。
+    单机部署(`all`/`both`)里 `presence_tick` 的平台清单本来就含 kuaishou
+    (`browser_platforms_of` 只在**无浏览器**时剔它)⇒ 这条直接返回 0,不重复开浏览器。
+
+    ⚠️ **首次要人扫码**:登录态在 `browser_data/cdp_ks_user_data_dir`(`user_cookies`
+    里没有 kuaishou 行),失效后 `_kuaishou_row` 在链路体检里报红提示重登。
+    """
+    from config.settings import get_settings
+
+    settings = settings or get_settings()
+    role = (getattr(settings, "scheduler_role", "all") or "all").strip().lower()
+    if role in ("all", "both"):
+        #: 单机部署:`presence_tick` 已经带 kuaishou(它按 `browser_platforms_of` 取平台)
+        return 0
+    if "kuaishou" not in platforms_of(settings):
+        return 0
+    return presence_tick(settings, platforms=["kuaishou"], kind="resource_presence_ks")
+
+
+def presence_tick(settings=None, platforms: list[str] | None = None,
+                  kind: str = "resource_presence") -> int:
+    """定时:按资源名探各平台 → 匹配库内链 → 推卡片。返回推送的资源条目数。
+
+    `kind` 是写进 `runs` 的作业名。★★ 2026-12-11 引入(快手回本机):云端跑
+    `resource_presence`(归 hotspot),本机跑 `resource_presence_ks`(归 wechat)——
+    **归属判断必须能问到 kind 上**(重试/手动采集/失败告警拿到的都是 kind,见
+    `role_scope.kind_allowed`)。若热烈硬写 `resource_presence`,本机这条作业会写一个
+    **归远程的 kind**,告警/重试就会把它当成"不属于本实例"而永远不捞。
+    """
     from config.settings import get_settings
     from app.db import get_session_local
     from app.db.models import User
@@ -1090,7 +1128,7 @@ def presence_tick(settings=None, platforms: list[str] | None = None) -> int:
                     note += f" 卡片{'已推' if pushed else '未推'}"
                     if _miss:                        #: 「快手那张卡没到」不许与「全到了」同形
                         note += f"(**未到:{','.join(_miss)}**)"
-                _record_run(db, uid, "resource_presence", "success", note)
+                _record_run(db, uid, kind, "success", note)
                 # ★ 用**会量等待时长**的提交(2026-10-09):撞锁时它会报"等了多久",
                 #   那能一刀切开「持有者真抱了 30 秒」与「这是不遵守 busy_timeout 的那类锁」——
                 #   我们过去三次撞锁**从没量过这个数**,才会在"看门狗不响"上自相矛盾一整天。
@@ -1099,12 +1137,12 @@ def presence_tick(settings=None, platforms: list[str] | None = None) -> int:
                 #   的空提交(运行记录静默消失)。这个 lambda 在重试前把同一条记录
                 #   重新放回会话。
                 commit_with_lock_report(
-                    db, "跨平台热度(resource_presence)",
-                    redo=lambda: _record_run(db, uid, "resource_presence", "success", note))
+                    db, f"跨平台热度({kind})",
+                    redo=lambda: _record_run(db, uid, kind, "success", note))
             except Exception as exc:  # noqa: BLE001 - 单用户失败不影响其余
                 db.rollback()
                 logger.exception("跨平台热度失败 user=%s", uid)
-                _record_run(db, uid, "resource_presence", "failed", str(exc)[:200])
+                _record_run(db, uid, kind, "failed", str(exc)[:200])
                 db.commit()
     finally:
         db.close()

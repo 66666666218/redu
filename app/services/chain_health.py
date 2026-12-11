@@ -468,7 +468,7 @@ def check_credentials(db, settings=None) -> list[dict]:
         out.append({"name": label, "level": level, "detail": detail + note})
     out.extend(check_xhs_accounts())
     out.append(_xhs_protocol_row(db, settings))
-    out.append(_kuaishou_row(db))
+    out.append(_kuaishou_row(db, settings))
     out.append(_weread_app_row())
     return out
 
@@ -855,7 +855,7 @@ def _xhs_protocol_row(db, settings=None) -> dict:
                 "detail": f"验活没做成({kind}):{str(exc)[:100]}"}
 
 
-def _kuaishou_row(db) -> dict:
+def _kuaishou_row(db, settings=None) -> dict:
     """快手**专属体检行**(2026-10-08 补)。
 
     以前它的失败只埋在「名字型热度」那行的 `失败:kuaishou` 里 —— **一眼扫过去看不见**,
@@ -874,23 +874,36 @@ def _kuaishou_row(db) -> dict:
     from app.db.models import RunRecord
 
     name = "快手(跨平台热度)"
-    # ★★ **2026-12-08:无浏览器的实例(云端)不看"失败:kuaishou"**。
-    # 快手的**唯一取数路**是 MediaCrawler(要真浏览器),云端没有 ⇒
-    # `resource_presence` 每轮都会**如实**把它记进 `失败:`(见
-    # `resource_presence._crawl_platform` 那段"这不是『快手没人推』")。
-    # 但那是**已知的、永久的能力缺口**,不是"登录态失效要人扫码" ——
-    # 按旧判据报红 + 叫人 `cdp_ks_user_data_dir` 扫码,是**给错动作**
-    # (云端根本没有那个档案目录)。⇒ 直接按"本实例不监控快手"报一行说明。
-    from app.services.role_scope import browser_capable as _has_browser
+    # ★★ **2026-12-11:快手已按用户拍板回本机**(`role_scope.KIND_SECTION` 新增
+    # `resource_presence_ks` → `wechat`),本机(`presence_ks_tick`)按它落运行记录。
+    # 云端仍无快手覆盖,但那**不是故障** —— 云端那行只读 `resource_presence`(不含快手),
+    # 它**不会**再报"失败:kuaishou"(`browser_platforms_of` 已把它剔除)。
+    # ⇒ 判据分两侧:本机读 `resource_presence_ks`,云端读 `resource_presence` 并说明缺口。
+    # ⚠️ 别再把 `browser_capable()` 当"要不要查快手"的判据 —— 那是**平台能力**,
+    #    而"这条链归谁跑"是**归属**问题(判据在 `role_scope`,问 `kind_allowed`)。
+    from app.services.role_scope import kind_allowed as _kind_allowed
 
-    if not _has_browser():
+    _st = settings
+    if _st is None:
+        try:
+            from config.settings import get_settings as _gs
+
+            _st = _gs()
+        except Exception:  # noqa: BLE001 - 读不到配置就按"归我"处理(宁可真查,别假绿)
+            _st = None
+    if _st is not None and not _kind_allowed("resource_presence_ks", _st):
         return {"name": name, "level": GREEN,
-                "detail": "**本实例无浏览器(云端)** ⇒ 快手只有 MediaCrawler 一条取数路,"
-                          "该平台已从本实例的 `PRESENCE_PLATFORMS` 剔除,"
-                          "运行记录里的 `失败:kuaishou` 是**已知能力缺口,不是故障**;"
-                          "要监控快手只能在本机(wechat 侧)跑"}
+                "detail": "**快手·名字型热度跑在本机(wechat 侧)** —— "
+                          "本实例不探它、读不到它的运行记录,这是**预期**;"
+                          "云端 `resource_presence` **已把 kuaishou 剔除**(无浏览器取数路)"}
+    #: ★ **按侧取 kind**(2026-12-11):分体部署下本机读 `resource_presence_ks`,
+    #: 单机(`all`/`both`)读 `resource_presence`(它本来就带 kuaishou)。**不读另一个 kind**
+    #: —— 本机库里那些 12-08 之前的 `resource_presence` 是**化石**,拿它当头会报一句
+    #: "最近 3 天前 success"的**假绿**(与夸克口令那条 10-16 的教训同形)。
+    _role = str(getattr(_st, "scheduler_role", "all") or "all").strip().lower()
+    _kind = "resource_presence" if _role in ("all", "both") else "resource_presence_ks"
     try:
-        row = db.scalars(select(RunRecord).where(RunRecord.kind == "resource_presence")
+        row = db.scalars(select(RunRecord).where(RunRecord.kind == _kind)
                          .order_by(RunRecord.started_at.desc()).limit(1)).first()
     except Exception as exc:  # noqa: BLE001 - 体检自己不该因为读不到而挂
         return {"name": name, "level": YELLOW, "detail": f"读不到运行记录:{type(exc).__name__}"}

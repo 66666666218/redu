@@ -1703,6 +1703,12 @@ class Settings(BaseSettings):
     #    小红书刚因"会话被判需安全验证"整条挂过(见 `xhs_page_source`),
     #    恢复工具是 `python tools/xhs_pass_verify.py`。若它又开始频繁要验证,退回 4 轮。
     presence_cron: str = "10 1,5,9,13,17,21 * * *"
+    # **快手专用作业**(2026-12-11):它只有 MediaCrawler 一条路(必须真浏览器 + 登录态),
+    # 云端实测拿不到(无签名 GraphQL `result:2`、其余端点 SSL 握手超时、签名要页面 JS)
+    # ⇒ 按用户口径放回**本机**(`wechat` 侧)。与 `presence_cron` **同时段、错开 25 分钟**:
+    # 同节奏(每天 6 轮)但不与本机其它 MediaCrawler 作业抢浏览器/`base_config.py`。
+    # ⚠️ 单机部署(`all`/`both`)下 `presence_tick` 本来就带 kuaishou ⇒ 本作业返回 0,不重复开浏览器。
+    presence_ks_cron: str = "35 1,5,9,13,17,21 * * *"
     # **走 API 的平台(B站 + 微博)的快节奏作业**:它们都走公开接口、不开浏览器、无风控。
     # 用户口径「小红书/B站/贴吧能否跟抖音一样两小时一轮」—— 只有"不开浏览器"的承受得起。
     # ⚠️ 名字里的 `bili` 是历史:2026-10-07 微博改成纯协议后也进了这条快车道。

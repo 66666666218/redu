@@ -737,7 +737,8 @@ python scripts/wemp_cred.py --check          # 以后想确认还能不能用
 | --- | --- | --- |
 | `douyin_leads` / `douyin_leads_dagua` / `dagua_hot` | **hotspot** | `douyin_protocol_source`(带登录态 cookie,实测单发 13 条) |
 | `demand_watch` / `demand_digest` | **hotspot** | 抖音协议 + 小红书协议(`scan_xhs` 分流器) |
-| `resource_presence` / `resource_presence_bili` | **hotspot** | 小红书/贴吧/微博/B站协议;快手**无取数路**(如实进 `failed`) |
+| `resource_presence` / `resource_presence_bili` | **hotspot** | 小红书/贴吧/微博/B站协议;快手**无取数路**(见下一行) |
+| `resource_presence_ks`(★★ 2026-12-11 新增) | **仍本机(wechat)** | 快手只有 MediaCrawler 一条路(真浏览器 + 登录态)。云端实测:无签名 GraphQL 回 `result:2`、其余端点 SSL 握手超时、正式路签名要 `page.evaluate` 调页面 `$encode` ⇒ **回本机跑**。专属 kind 见 `role_scope.KIND_SECTION` |
 | `douhot_window_tick`(↓ 2026-12-08 补记) | **hotspot** | 旧代码读 `get_cookies()["douyin"]`;新代码走 `douhot_cookie()`(见下方两套鉴权一节) |
 | `douyin_peer` | 仍本机 | 必须本机 CDP 浏览器(读对标号主页作品) |
 | `quark_link_pull` | 仍本机 | 读远程库写本机库,抖音卡片在本机渲染前靠它把链拉回来 |
@@ -754,6 +755,11 @@ python scripts/wemp_cred.py --check          # 以后想确认还能不能用
    `demand_watch.scan_xhs`、`chain_health.check_dependencies/check_xhs_accounts`。
    无浏览器时:走纯协议;协议失败**必须抛带 kind 的错误**(不许 `return []` 静默成
    "没人推");快手直接抛"本实例无取数能力"。
+   ⚠️ **2026-12-11 补充**:快手的"归谁跑"是**归属**问题,不是"能不能开浏览器"的问题。
+   它已在 `role_scope` 里登记(`SECTION_ROLE["kuaishou"]="wechat"` +
+   `KIND_SECTION["resource_presence_ks"]`),本机 `presence_ks_tick` 每天 6 轮(`:35`)。
+   判归属一律问 `section_allowed`/`kind_allowed`,**别再按 `browser_capable()` 运行时分派** ——
+   重试/手动采集/失败告警拿到的是 `runs.kind`,只有能问到 kind 上才捞得到。
 
 **云端跑小红书协议的三个前提**(缺一个就 300011,别读成"账号坏了"):
 
@@ -862,8 +868,11 @@ DOUYIN_LEADS_USE_PROTOCOL=true
 ```
 
 ⚠️ `PRESENCE_PLATFORMS` 里的 `kuaishou` 在云端**会被剔除并记 warning**
-(`resource_presence.browser_platforms_of`),不留着也无妨;留着是为了**两份配置同形**
-(以后本机若重开热度采集,配置不用改)。
+(`resource_presence.browser_platforms_of`),不留着也无妨;留着是为了**两份配置同形**。
+★★ **2026-12-11 起**:快手的名字型热度**已回到本机**,由 `presence_ks_tick` 单独跑
+(`PRESENCE_KS_CRON`,默认 `35 1,5,9,13,17,21`,与 `presence_cron` 的 `:10` 错开 25 分钟)。
+云端仍按上表剔除 kuaishou;本机需要 `cdp_ks_user_data_dir` 里的**手机快手登录态**
+(首次人工扫码一次,失效时链路体检「快手(跨平台热度)」行报红)。
 
 **当前配置**(2026-10-04 **登录远程实测确认**):
 - 本机 `.env`:`SCHEDULER_ROLE=wechat` ✅
