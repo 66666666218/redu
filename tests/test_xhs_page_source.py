@@ -401,8 +401,13 @@ class TestAccountHealth:
     """
 
     def test_有待处理的号就报红并给修法(self, session, monkeypatch) -> None:
+        import types
+
         from app.services import chain_health as ch
 
+        #: ★ 2026-12-12 双链回云端 ⇒ 小红书归属 hotspot;不钉住会被"非归属侧降级"闸挡住
+        monkeypatch.setattr("config.settings.get_settings",
+                            lambda: types.SimpleNamespace(scheduler_role="hotspot"))
         monkeypatch.setattr("app.db.get_session_local", lambda: (lambda: session))
         profs = [x.Path("data/xhs_a"), x.Path("data/xhs_b")]
         monkeypatch.setattr(x, "_profiles", lambda s=None: profs)
@@ -412,8 +417,13 @@ class TestAccountHealth:
         assert "xhs_a" in items[0]["detail"] and "xhs_pass_verify" in items[0]["detail"]
 
     def test_都正常就报绿(self, session, monkeypatch) -> None:
+        import types
+
         from app.services import chain_health as ch
 
+        #: ★ 2026-12-12 同上:钉归属侧
+        monkeypatch.setattr("config.settings.get_settings",
+                            lambda: types.SimpleNamespace(scheduler_role="hotspot"))
         monkeypatch.setattr(x, "_profiles", lambda s=None: [x.Path("data/xhs_a")])
         monkeypatch.setattr(x, "need_verify_profiles", lambda: set())
         assert ch.check_xhs_accounts()[0]["level"] == ch.GREEN
@@ -423,9 +433,14 @@ class TestAccountHealth:
 
         ⚠️ **必须与"需人工"分开报**:频率风控**只需等** —— 说成"需人工"会让人去
         重登/重试,而那正是**最不该做的事**(越试越久)。"""
+        import types
+
         from app.services import chain_health as ch
         from app.services import xhs_accounts as pool
 
+        #: ★ 2026-12-12 同上:钉归属侧,否则被非归属降级闸挡住
+        monkeypatch.setattr("config.settings.get_settings",
+                            lambda: types.SimpleNamespace(scheduler_role="hotspot"))
         monkeypatch.setattr("app.db.get_session_local", lambda: (lambda: session))
         profs = [x.Path("data/xhs_a"), x.Path("data/xhs_b")]
         monkeypatch.setattr(x, "_profiles", lambda s=None: profs)
@@ -439,8 +454,13 @@ class TestAccountHealth:
         assert "xhs_b" not in items[0]["detail"], "没冷却的号不该被点名"
 
     def test_一个档位都没配要说出来(self, monkeypatch) -> None:
+        import types
+
         from app.services import chain_health as ch
 
+        #: ★ 2026-12-12 同上:钉归属侧
+        monkeypatch.setattr("config.settings.get_settings",
+                            lambda: types.SimpleNamespace(scheduler_role="hotspot"))
         monkeypatch.setattr(x, "_profiles", lambda s=None: [])
         items = ch.check_xhs_accounts()
         assert items[0]["level"] == ch.YELLOW and "XHS_BROWSER_PROFILES" in items[0]["detail"]
