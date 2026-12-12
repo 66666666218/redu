@@ -84,6 +84,16 @@ def _cookie(session=None, user_id: int = 1, settings=None) -> str:
     return ck or (getattr(settings, "weibo_cookie", "") or "").strip()
 
 
+def _proxies(settings) -> dict | None:
+    """**出口代理**(2026-12-12):配了 `weibo_proxy` 就走它,留空 = 直连。
+
+    背景:微博搜索绑出口 —— 云端机房出口用家宽铸的 cookie 被服务端当场拒
+    (重定向登录页,2026-12-12 推云实测)。云端配反向隧道口借家宽,本机留空。
+    """
+    p = (getattr(settings, "weibo_proxy", "") or "").strip()
+    return {"http": p, "https": p} if p else None
+
+
 def _text_of(mblog: dict) -> str:
     txt = _TAG_RE.sub("", str(mblog.get("text") or "")).strip()
     txt = re.sub(r"\s+", " ", txt)
@@ -102,6 +112,10 @@ def search(keywords: list[str], settings=None, session=None, user_id: int = 1,
     kws = [str(k).strip() for k in (keywords or []) if str(k).strip()]
     if not kws:
         return []
+    if settings is None:
+        from config.settings import get_settings
+
+        settings = get_settings()
     ck = _cookie(session, user_id, settings)
     if not ck:
         raise WeiboSearchError("没有微博登录态 —— 没有它会搜出空结果,所以这里直接判失败。"
@@ -110,6 +124,7 @@ def search(keywords: list[str], settings=None, session=None, user_id: int = 1,
     headers = {"User-Agent": _UA, "Referer": "https://m.weibo.cn/",
                "X-Requested-With": "XMLHttpRequest", "MWeibo-Pwa": "1",
                "Accept": "application/json, text/plain, */*", "Cookie": ck}
+    proxies = _proxies(settings)
     rows: list[dict] = []
     for i, kw in enumerate(kws):
         if i:
@@ -118,7 +133,7 @@ def search(keywords: list[str], settings=None, session=None, user_id: int = 1,
             try:
                 r = requests.get(API, params={"containerid": CONTAINER_SEARCH.format(kw=kw),
                                               "page_type": "searchall", "page": page},
-                                 headers=headers, timeout=20)
+                                 headers=headers, timeout=20, proxies=proxies)
             except Exception as exc:  # noqa: BLE001
                 raise WeiboSearchError(f"请求失败:{type(exc).__name__}: {str(exc)[:80]}",
                                        kind="network") from exc

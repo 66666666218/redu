@@ -238,3 +238,53 @@ def test_发帖时间要带出来(monkeypatch) -> None:
     rows = ws.search(["甲"], settings=_S(), session=None)
     assert rows and rows[0]["publish_at"] > 0, rows
     assert to_dt(rows[0]["publish_at"]) == to_dt("2026-10-18 10:51:12")
+
+
+class TestProxy:
+    """★★ 2026-12-12 双链回云端配套:微博搜索**绑出口** —— 云端机房出口用家宽铸的
+    cookie 被服务端当场拒(重定向登录页,`push_cookie_to_cloud` 推云实测)。
+    解法与小红书同构:云端配 `WEIBO_PROXY`(反向隧道借家宽),`weibo_search` 把代理
+    传给 requests;本机留空 = 直连(行为与旧版一致)。"""
+
+    def test_配了代理要把proxies传给requests(self, monkeypatch) -> None:
+        seen: dict = {}
+        monkeypatch.setattr(requests_mod(), "get",
+                            lambda url, **kw: seen.update(kw) or _Resp(payload=_cards("x")))
+        st = types.SimpleNamespace(weibo_cookie="SUB=abc",
+                                   weibo_proxy="http://172.22.0.1:18081")
+        ws.search(["甲"], settings=st, session=None)
+        assert seen.get("proxies") == {"http": "http://172.22.0.1:18081",
+                                       "https": "http://172.22.0.1:18081"}, seen
+
+    def test_没配代理就是直连(self, monkeypatch) -> None:
+        """⚠️ 留空 = 直连 —— 别把空串拼成一个假代理把本机路打坏。"""
+        seen: dict = {}
+        monkeypatch.setattr(requests_mod(), "get",
+                            lambda url, **kw: seen.update(kw) or _Resp(payload=_cards("x")))
+        st = types.SimpleNamespace(weibo_cookie="SUB=abc", weibo_proxy="")
+        ws.search(["甲"], settings=st, session=None)
+        assert seen.get("proxies") is None, seen
+
+    def test_代理网络层失败要归network类(self, monkeypatch) -> None:
+        """⚠️ 走代理后新增一种失败:**隧道断了**。它该归 `network`(抖动,重试即可),
+        不许读成「登录态已失效」—— 那会叫人去重登一枚其实活着的 cookie。"""
+
+        def _boom(url, **kw):
+            raise ConnectionError("Proxy CONNECT aborted")
+
+        monkeypatch.setattr(requests_mod(), "get", lambda url, **kw: _boom(url))
+        st = types.SimpleNamespace(weibo_cookie="SUB=abc",
+                                   weibo_proxy="http://172.22.0.1:18081")
+        with pytest.raises(ws.WeiboSearchError) as e:
+            ws.search(["甲"], settings=st, session=None)
+        assert e.value.kind == "network", e.value.kind
+
+
+def requests_mod():
+    """⚠️ `search()` 内部是**函数内** `import requests` ⇒ 必须打全局模块(见上条注释)。"""
+    import requests
+
+    return requests
+
+
+import types  # noqa: E402  (文件底部 import:供 TestProxy 用,顶部已有同风格先例)
