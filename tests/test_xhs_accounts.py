@@ -445,6 +445,27 @@ class TestReloginClears:
         A.note_relogin("data/solo")
         assert str(A._load_raw()[A.profile_key("data/solo")]["state"]) == A.STATE_UNKNOWN
 
+    def test_重登要能清到会话档的file形态行(self, session, monkeypatch, tmp_path) -> None:
+        """★★ 2026-12-12 云端实战缺口:`discover()` 给 `xhs_session_*.json` 登记的池 key
+        是 `file:<路径>`,`note_relogin` 却按 `profile_key()` 生成的 `profile:<路径>` 找行 ——
+        两形态只有在「**配对档案目录存在**」时才被归并,云端没有那个目录 ⇒
+        主行找不到、tag 也拿不到,**两段清理全部静默落空**(`note_relogin` "成功"返回
+        却什么都没清,云端 need_verify 挡了一整天才发现)。"""
+        _wire(monkeypatch, session)
+        (tmp_path / "data").mkdir(parents=True, exist_ok=True)
+        sf = tmp_path / "data" / "xhs_session_cloudy.json"
+        sf.write_text('{"cookies": {"web_session": "%s"}}' % self.WS_A, encoding="utf-8")
+        self._cookies(monkeypatch, {"xhs_session_cloudy.json": f"web_session={self.WS_A}"})
+        #: 模拟 discover 登记的 file: 行(被 461 打成 need_verify)
+        fk = "file:" + str(sf)
+        raw = A._load_raw()
+        raw[fk] = {"state": A.STATE_NEED_VERIFY, "cooldown_until": 0.0, "detail": "461"}
+        A._save_raw(raw)
+        #: 同步工具的调用形态:直接传 **json 会话档路径**
+        A.note_relogin(str(sf))
+        assert A._load_raw()[fk]["state"] == A.STATE_UNKNOWN, \
+            "file: 形态的行没被清 ⇒ 就是云端那次静默落空"
+
 
 class TestUsableCount:
     """★ **"可用"的分档不能是假绿灯**(2026-10-12 修,2026-10-13 改成四分类)。

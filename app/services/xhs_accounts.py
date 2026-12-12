@@ -905,22 +905,44 @@ def note_relogin(profile) -> None:
     key = profile_key(profile)
     data = _load_raw()
     refs = all_refs()                              #: discover ∪ 库里孤儿行(见下方定义)
-    tag = _tag_of_key(key, refs)
     now = time.time()
     cleared: list[tuple[str, str]] = []            #: (key, 旧状态)
 
-    row = data.get(key)
-    if row and str(row.get("state") or "") in NEEDS_HUMAN:
-        old = str(row.get("state"))
-        data[key] = {**row, "state": STATE_UNKNOWN, "cooldown_until": 0.0,
-                     "detail": f"重登成功,解除「{old}」", "last_used": now}
-        cleared.append((key, old))
+    #: ★★ 2026-12-12 兼容**会话档**形态:`discover()` 给 `xhs_session_*.json` 登记的池 key
+    #: 是 `file:<路径>`,而 `profile_key()` 生成 `profile:<路径>`。两形态只有在「**配对档案
+    #: 目录存在**」时才被归并(见上方 `_canonical_key`)—— **云端没有那个目录**(无浏览器)
+    #: ⇒ 两行各自独立,按单一 `profile:` key 找就**找不到行、tag 也拿不到**,
+    #: 主行清理与同段清理**两段全部静默落空**(云端实测:need_verify 挡了一整天,
+    #: `note_relogin` 每次都"成功"返回却什么都没清)。⇒ 候选 key 双形态都查;
+    #: tag 取第一个能对上的。
+    cands = [key]
+    _p = Path(str(profile))
+    if _p.suffix == ".json":
+        _fp = _p if _p.is_absolute() else (_root() / _p)
+        try:
+            _fp = _fp.resolve()
+        except Exception:  # noqa: BLE001 - 归不了就当原样
+            pass
+        cands.append("file:" + str(_fp))
+    tag = ""
+    for c in cands:
+        if _tag_of_key(c, refs):
+            tag = _tag_of_key(c, refs)
+            break
+
+    for k0 in cands:
+        row = data.get(k0)
+        if row and str(row.get("state") or "") in NEEDS_HUMAN:
+            old = str(row.get("state"))
+            data[k0] = {**row, "state": STATE_UNKNOWN, "cooldown_until": 0.0,
+                        "detail": f"重登成功,解除「{old}」", "last_used": now}
+            cleared.append((k0, old))
 
     #: ★ 孪生档案:同一账号段的其它行 —— 它们的旧红状态**不代表现在的账号**
     #: (重登这一下已经证明账号活着)。找不到账号段(tag 为空)就不做这一步。
     if tag:
         for k, r2 in list(data.items()):
-            if k == key:
+            if k in cands:
                 continue
             st = str(r2.get("state") or "")
             if st not in NEEDS_HUMAN:
