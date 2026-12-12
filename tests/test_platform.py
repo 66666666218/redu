@@ -1349,7 +1349,7 @@ def test_retry_failed_runs_covers_douyin_leads(session, monkeypatch: pytest.Monk
     from app.services import douyin_leads, tenant
 
     monkeypatch.setattr("config.settings.get_settings",
-                        lambda: Settings(_env_file=None, scheduler_role="wechat"))
+                        lambda: Settings(_env_file=None, scheduler_role="hotspot"))
     session.add(RunRecord(user_id=1, run_id="dy001", kind="douyin_leads", status="failed",
                           detail="douyin: douyin 退出码 1: Timeout 30000ms exceeded",
                           retry_count=0, started_at=datetime.now() - timedelta(hours=2)))
@@ -1391,7 +1391,7 @@ def test_retry_douyin_leads_重跑同一个类目(session, monkeypatch: pytest.M
     from app.services import douyin_leads, tenant
 
     monkeypatch.setattr("config.settings.get_settings",
-                        lambda: Settings(_env_file=None, scheduler_role="wechat"))
+                        lambda: Settings(_env_file=None, scheduler_role="hotspot"))
 
     session.add(RunRecord(user_id=1, run_id="dy002", kind="douyin_leads", status="failed",
                           detail="douyin 类目影视 词7(其中外部1) 线索14 新群2/群3/链8",

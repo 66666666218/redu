@@ -164,9 +164,9 @@ def test_大瓜专轮每天只跑一轮(monkeypatch) -> None:
     ⚠️ 从 `build_jobs` 的真实触发器算(不是读配置字符串)—— 那才是事实源,
     理由见模块开头那次"查配置得出无撞车、实际 4 处撞车"的教训。
 
-    ★ 2026-12-08:大瓜专轮曾**上云**;★ 2026-12-11 **回迁本机**(`KIND_SECTION["douyin_leads_dagua"]`
-      → wechat)。测试把**归属判定读的那个 `get_settings`**(`scheduler` 模块级名字)
-      钉成 wechat(与真实 `.env` 一致,只是为了不依赖运行环境)。
+    ★ 2026-12-08:大瓜专轮曾**上云**;★ 2026-12-11 回迁本机;★ 2026-12-12 **双链回云端**
+      (`KIND_SECTION["douyin_leads_dagua"]` → hotspot)。测试把**归属判定读的那个
+      `get_settings`**(`scheduler` 模块级名字)钉成 hotspot(归属侧,不依赖运行环境)。
       ⚠️ 只替 `scheduler.get_settings`(`_role_allows`/`_add_job` 用它);
       `build_jobs` 内部另有一份 `_get_settings`,那份要读**真实配置**里的各条 cron
       —— 整个 Settings 换掉会 AttributeError。
@@ -176,7 +176,7 @@ def test_大瓜专轮每天只跑一轮(monkeypatch) -> None:
     import app.services.scheduler as sched_mod
 
     monkeypatch.setattr(sched_mod, "get_settings",
-                        lambda: types.SimpleNamespace(scheduler_role="wechat"))
+                        lambda: types.SimpleNamespace(scheduler_role="hotspot"))
     sched = BackgroundScheduler(timezone="Asia/Shanghai")
     build_jobs(sched)
     job = next(j for j in sched.get_jobs() if j.id == "douyin_leads_dagua")

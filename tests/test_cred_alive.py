@@ -197,6 +197,8 @@ def test_体检必须包含抖音和微博这两行():
 
 def test_抖音失效要自动重导并复验(monkeypatch):
     """抖音是这三家里**唯一**能自动接回的(它有浏览器档案)。"""
+    from types import SimpleNamespace
+
     from app.services import cookie_store
 
     monkeypatch.setattr(cookie_store, "get_cookie", lambda *a, **k: "ck")
@@ -212,18 +214,23 @@ def test_抖音失效要自动重导并复验(monkeypatch):
 
     monkeypatch.setattr(ch, "_cred_alive", _alive)
     monkeypatch.setattr(ch, "_douyin_reheal", lambda db: "已从浏览器档案自动重导")
-    row = [r for r in ch.check_credentials(_FakeDB()) if r["name"].startswith("抖音")][0]
+    # ★ 2026-12-12 双链回云端 ⇒ 归属侧是 hotspot,要显式钉住(否则被非归属闸降级,测不到)
+    row = [r for r in ch.check_credentials(_FakeDB(), settings=SimpleNamespace(scheduler_role="hotspot"))
+           if r["name"].startswith("抖音")][0]
     assert "自动重导" in row["detail"] and "复验通过" in row["detail"]
     assert row["level"] == "🟡", "接回来了就该降级为黄(不挡路了,但值得知道)"
 
 
 def test_微博失效不许假装有自动重导(monkeypatch):
     """★ 微博的 Cookie 是**人粘的**,没有可导的来源 —— 别给它假装一条不存在的自动化。"""
+    from types import SimpleNamespace
+
     from app.services import cookie_store
 
     monkeypatch.setattr(cookie_store, "get_cookie", lambda *a, **k: "ck")
     monkeypatch.setattr(ch, "_cred_alive", lambda p, c, d: (False, "need_login"))
-    row = [r for r in ch.check_credentials(_FakeDB()) if r["name"].startswith("微博")][0]
+    row = [r for r in ch.check_credentials(_FakeDB(), settings=SimpleNamespace(scheduler_role="hotspot"))
+           if r["name"].startswith("微博")][0]
     assert row["level"] == "🔴"
     assert "人工重新复制" in row["detail"]
 
@@ -238,6 +245,8 @@ def test_体检在冷却期内绝不许自动重导(monkeypatch):
     ⚠️ 判据用**行为**(替身有没有被调用),**不是源码子串** ——
     那种守卫在判据一换的时候就假绿了(本仓刚栽过:`'"过验证" not in why' in src`)。
     """
+    from types import SimpleNamespace
+
     from app.services import cookie_store
 
     monkeypatch.setattr(cookie_store, "get_cookie", lambda *a, **k: "ck")
@@ -249,7 +258,9 @@ def test_体检在冷却期内绝不许自动重导(monkeypatch):
                         lambda session=None, user_id=1: True)
     monkeypatch.setattr(ch, "_douyin_reheal",
                         lambda db: pytest.fail("冷却期内不许自动重导(它会把闸解开)"))
-    row = [r for r in ch.check_credentials(_FakeDB()) if r["name"].startswith("抖音")][0]
+    # ★ 2026-12-12 双链回云端 ⇒ 抖音凭据的归属侧是 hotspot,显式钉住(否则被非归属闸降级)
+    row = [r for r in ch.check_credentials(_FakeDB(), settings=SimpleNamespace(scheduler_role="hotspot"))
+           if r["name"].startswith("抖音")][0]
     assert row["level"] == "🔴"
     assert "不自动重导" in row["detail"], row["detail"]
     # ⚠️ 头衔也不许写成"验活失败":冷却期里我们**一个请求都没发**
@@ -346,6 +357,8 @@ def test_导出档案里没有凭据要抛(monkeypatch):
 
 def test_体检里自动重导失败不能把体检带崩(monkeypatch):
     """★ 体检是每天唯一一次全局照面 —— 它自己崩了,当天所有信号一起消失。"""
+    from types import SimpleNamespace
+
     from app.services import cookie_store, douyin_cookie_export as dce
 
     monkeypatch.setattr(cookie_store, "get_cookie", lambda *a, **k: "ck")
@@ -355,7 +368,9 @@ def test_体检里自动重导失败不能把体检带崩(monkeypatch):
         raise RuntimeError("Edge 起不来")
 
     monkeypatch.setattr(dce, "export_from_profile", _boom)
-    row = [r for r in ch.check_credentials(_FakeDB()) if r["name"].startswith("抖音")][0]
+    # ★ 2026-12-12 双链回云端 ⇒ 抖音凭据的归属侧是 hotspot,显式钉住
+    row = [r for r in ch.check_credentials(_FakeDB(), settings=SimpleNamespace(scheduler_role="hotspot"))
+           if r["name"].startswith("抖音")][0]
     assert row["level"] == "🔴"
     assert "自动重导失败" in row["detail"] and "RuntimeError" in row["detail"]
 
@@ -382,7 +397,7 @@ def _xhs_row(monkeypatch, exc, reheal_ok=True, retry_rows=None):
     #: 守卫本身的用例见 `test_小红书协议路归属他侧时_一个请求都不发`。
     from types import SimpleNamespace
 
-    _role = SimpleNamespace(scheduler_role="wechat")
+    _role = SimpleNamespace(scheduler_role="hotspot")
     monkeypatch.setattr(ch, "_xhs_enabled", lambda *a, **k: True)
 
     def _search(*a, **k):
@@ -462,7 +477,7 @@ def test_小红书_协议被限但采集在跑_不许报红(monkeypatch):
     monkeypatch.setattr(ch, "_xhs_reheal",
                         lambda db: pytest.fail("产出还在时更不该去重导凭据"))
 
-    row = ch._xhs_protocol_row(_Db(8), SimpleNamespace(scheduler_role="wechat"))
+    row = ch._xhs_protocol_row(_Db(8), SimpleNamespace(scheduler_role="hotspot"))
     assert row["level"] == "🟡", f"产出还在就不许报红:{row}"
     assert "产出没停" in row["detail"], row["detail"]
     assert "别去重导" in row["detail"], row["detail"]
@@ -490,7 +505,7 @@ def test_小红书_协议被限且CDP不可达但有产出_也按黄报(monkeypa
     monkeypatch.setattr(xp, "search", lambda *a, **k: (_ for _ in ()).throw(
         _R("-104 账号被限制", kind="restricted")))
     monkeypatch.setattr(_cdp, "available", lambda *a, **k: (False, "CDP 不可达"))
-    row = ch._xhs_protocol_row(_Db(3), SimpleNamespace(scheduler_role="wechat"))
+    row = ch._xhs_protocol_row(_Db(3), SimpleNamespace(scheduler_role="hotspot"))
     assert row["level"] == "🟡" and "已推 3 条" in row["detail"], row
 
 
@@ -703,7 +718,7 @@ def test_小红书平台关掉时_体检不许去探活(monkeypatch):
 
     from types import SimpleNamespace
 
-    row = ch._xhs_protocol_row(object(), SimpleNamespace(scheduler_role="wechat"))
+    row = ch._xhs_protocol_row(object(), SimpleNamespace(scheduler_role="hotspot"))
     assert hit == [], f"平台关着还去打它 = 自己给自己添证据(打了 {hit})"
     assert row["level"] == "🟡"
     #: ⚠️ 要**说明白**,不能静默跳过 —— 静默会让人以为"体检漏了"或"这条链好好的"
@@ -721,7 +736,7 @@ def test_小红书平台开着时_照常探活(monkeypatch):
     monkeypatch.setattr(xp, "search", lambda *a, **k: hit.append("probe") or [{"url": "u"}])
     monkeypatch.setattr(ch, "_xhs_enabled", lambda *a, **k: True)
 
-    row = ch._xhs_protocol_row(object(), SimpleNamespace(scheduler_role="wechat"))
+    row = ch._xhs_protocol_row(object(), SimpleNamespace(scheduler_role="hotspot"))
     assert hit == ["probe"], "开着就该探活"
     assert row["level"] == "🟢" and "验活" in row["detail"]
 
@@ -744,7 +759,7 @@ def test_小红书协议路归属他侧时_一个请求都不发(monkeypatch):
     monkeypatch.setattr(ch, "_xhs_reheal", lambda db: hit.append("reheal") or "已重导")
     monkeypatch.setattr(ch, "_xhs_enabled", lambda *a, **k: True)  # 平台是开着的
 
-    row = ch._xhs_protocol_row(object(), SimpleNamespace(scheduler_role="hotspot"))
+    row = ch._xhs_protocol_row(object(), SimpleNamespace(scheduler_role="wechat"))
     assert hit == [], f"他侧实例不许替本机探活(打了 {hit})"
     assert row["level"] == "🟡"
     assert "不发请求" in row["detail"]
@@ -767,21 +782,30 @@ def test_非归属侧凭据行不探活不报红(monkeypatch):
     from app.services import cookie_store
 
     monkeypatch.setattr(cs, "get_settings",
-                        lambda: types.SimpleNamespace(scheduler_role="hotspot"))
+                        lambda: types.SimpleNamespace(scheduler_role="wechat"))
     probes: list = []
     monkeypatch.setattr(cookie_store, "get_cookie", lambda *a, **k: "ck")
 
     def _boom(plat, ck, db):
+        #: ★ 2026-12-12 反转后的边界:知乎凭据的消费者 `pan_discovery` 仍在本机(wechat)
+        #: ⇒ 本机是知乎凭据的**归属侧**,这一行照常探活,不许拦。
+        if plat == "zhihu":
+            return True, "归属侧照常探"
         probes.append(plat)
         raise AssertionError("非归属侧不许发探针")
 
     monkeypatch.setattr(ch, "_cred_alive", _boom)
     rows = ch.check_credentials(_FakeDB())
-    for label in ("抖音", "微博", "B站", "知乎"):
+    for label in ("抖音", "微博", "B站"):
         row = [r for r in rows if r["name"].startswith(label)][0]
         assert row["level"] == "🟢", f"{label} 行该降级为绿:{row}"
-        assert "跑在**本机(wechat 侧)**" in row["detail"], row
+        assert "跑在**远程(hotspot 侧)**" in row["detail"], row
     assert probes == [], f"非归属侧不许发任何验活探针(打了 {probes})"
+    #: ★ 2026-12-12 反转后的边界:知乎凭据的消费者 `pan_discovery` **仍在本机**(wechat)
+    #: ⇒ 本机是知乎凭据的归属侧,这一行**照常探活**(闸不许误伤归属侧)。
+    monkeypatch.setattr(ch, "_cred_alive", lambda p, c, d: (True, "搜到 3 条"))
+    zrow = [r for r in ch.check_credentials(_FakeDB()) if r["name"].startswith("知乎")][0]
+    assert zrow["level"] == "🟢" and "验活 ✓" in zrow["detail"], zrow
 
 
 def test_归属侧凭据行照常验活(monkeypatch):
@@ -794,7 +818,7 @@ def test_归属侧凭据行照常验活(monkeypatch):
     from app.services import cookie_store
 
     monkeypatch.setattr(cs, "get_settings",
-                        lambda: types.SimpleNamespace(scheduler_role="wechat"))
+                        lambda: types.SimpleNamespace(scheduler_role="hotspot"))
     monkeypatch.setattr(cookie_store, "get_cookie", lambda *a, **k: "ck")
     probed: list = []
     monkeypatch.setattr(ch, "_cred_alive",
@@ -815,7 +839,7 @@ def test_非归属侧小红书池行降级(monkeypatch):
     from app.services import chain_health as ch
 
     monkeypatch.setattr(cs, "get_settings",
-                        lambda: types.SimpleNamespace(scheduler_role="hotspot"))
+                        lambda: types.SimpleNamespace(scheduler_role="wechat"))
     row = ch.check_xhs_accounts()[0]
     assert row["level"] == "🟢", row
-    assert "跑在**本机(wechat 侧)**" in row["detail"], row
+    assert "跑在**远程(hotspot 侧)**" in row["detail"], row

@@ -313,6 +313,25 @@ def _pan_alive(plat: str, cookie: str) -> tuple[bool | None, str]:
     return None, "这个盘没有实现验活"
 
 
+def _owner_side_note(consumer_kind: str) -> str:
+    """按消费者链的**归属侧**生成「跑在哪、这行为什么不探」的说明。
+
+    ★★ 2026-12-12 动态化:12-11 那版文案写死「跑在**本机(wechat 侧)**」—— 只考虑了
+    云端读报告的场景;双链回云端后**本机**也会是非归属侧,写死必然说反。
+    归属只问 `role_scope` 那一份(KIND_SECTION→SECTION_ROLE),别在这里抄第二份。
+    """
+    from app.services.role_scope import KIND_SECTION, SECTION_ROLE
+
+    section = KIND_SECTION.get(consumer_kind)
+    owner = SECTION_ROLE.get(section) if section else None
+    if owner == "hotspot":
+        return ("跑在**远程(hotspot 侧)** —— 本实例不探活、不发请求;"
+                "要查它得登录远程。这行不探是**正常**,别读成凭坏了;"
+                "链路产出看「产出」层对应行")
+    return ("跑在**本机(wechat 侧)** —— 本实例不探活、不发请求。"
+            "这行不探是**正常**,别读成凭据坏了;链路产出看「产出」层对应行")
+
+
 def check_credentials(db, settings=None) -> list[dict]:
     """② 凭证层:各平台 Cookie 在不在、最后一次更新是什么时候。
 
@@ -376,12 +395,13 @@ def check_credentials(db, settings=None) -> list[dict]:
         if consumer_kind:
             from app.services.role_scope import kind_allowed
 
-            if not kind_allowed(consumer_kind, get_settings()):
+            #: ★ 2026-12-12 优先用**调用方传入的 settings**(CLI/测试要能钉角色看某一侧的
+            #:    行为;此前这里写死 get_settings() ⇒ 传入参数被无视,测试只能靠 monkeypatch)。
+            _st = settings if settings is not None else get_settings()
+            if not kind_allowed(consumer_kind, _st):
                 out.append({"name": label, "level": GREEN,
                             "detail": (f"凭据由「{consumer_kind}」那条链消费,该链"
-                                       "跑在**本机(wechat 侧)** —— 本实例不探活、"
-                                       "不发请求。这行不探是**正常**,别读成凭据坏了;"
-                                       "链路产出看「产出」层对应行")})
+                                       + _owner_side_note(consumer_kind))})
                 continue
         if at is None:
             # 夸克/百度缺失时转存会降级,不一定是红
@@ -615,8 +635,13 @@ def check_xhs_accounts() -> list[dict]:
         _cur = (getattr(_st, "scheduler_role", "all") or "all").strip().lower()
         _owner = SECTION_ROLE.get("xiaohongshu")
         if _owner and _cur not in ("all", "both") and _cur != _owner:
+            #: ★ 2026-12-12 文案动态化(归属反转后本机也会是非归属侧,写死「本机」会说反)
+            if _owner == "hotspot":
+                _where, _go = "远程(hotspot 侧)", "要查它得登录远程"
+            else:
+                _where, _go = f"本机({_owner} 侧)", "要查它得看本机"
             return [{"name": "小红书账号", "level": GREEN,
-                     "detail": (f"小红书链跑在**本机({_owner} 侧)** —— 本实例不开浏览器、"
+                     "detail": (f"小红书链跑在**{_where}**({_go}) —— 本实例不开浏览器、"
                                 "不探账号池,池里的旧记号不挡任何会跑的链。"
                                 "这行不探是**正常**,别读成号坏了")}]
         # ★★ **2026-12-08:云端判据换成「账号池里有没有能取的凭据」**。
@@ -818,9 +843,15 @@ def _xhs_protocol_row(db, settings=None) -> dict:
         from app.services.role_scope import kind_allowed
 
         if not kind_allowed("resource_presence", _st):
+            #: ★ 2026-12-12 文案动态化:归属反转后本机也会是非归属侧,写死「本机 wechat」会说反。
+            from app.services.role_scope import KIND_SECTION, SECTION_ROLE
+
+            _owner = SECTION_ROLE.get(KIND_SECTION.get("resource_presence"))
+            _peer = ("远程(hotspot 侧),要查它得登录远程"
+                     if _owner == "hotspot" else "本机(wechat 侧),要查它得登录本机")
             return {"name": _XHS_PROTO_LABEL, "level": YELLOW,
-                    "detail": "协议路**跑在另一侧(本机 wechat)**(本实例不探活、不发请求) —— "
-                              "要查它得登录本机;这行不探是**正常**,别读成凭据坏了"}
+                    "detail": f"协议路**跑在另一侧({_peer})**(本实例不探活、不发请求) —— "
+                              "这行不探是**正常**,别读成凭据坏了"}
     if not _xhs_enabled(_st):
         return {"name": _XHS_PROTO_LABEL, "level": YELLOW,
                 "detail": "小红书已在 `PRESENCE_PLATFORMS` 里**关掉** ⇒ **本行不探活**"
