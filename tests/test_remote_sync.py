@@ -437,3 +437,21 @@ class TestRunRecordShowsBiliCount:
             remote_ssh_host = ""
             remote_sync_days = 30
         assert rs.remote_sync_tick(settings=_S()) == 1 + 2 + 3 + 4 + 5
+
+
+def test_sync_updates_late_article_metrics(local, remote_url) -> None:
+    art = _seed_local(local)
+    assert rs.sync_once(local, remote_url)["articles"] == 1
+    art.read_num, art.my_pan_urls = 600, "https://pan.quark.cn/s/new"
+    art.traffic_at = datetime.now()
+    local.commit()
+    assert rs.sync_once(local, remote_url)["articles_updated"] == 1
+    assert rs.sync_once(local, remote_url)["articles_updated"] == 0
+    art.read_num, art.my_pan_urls = 0, ""
+    local.commit()
+    assert rs.sync_once(local, remote_url)["articles_updated"] == 0
+    eng = create_engine(remote_url)
+    with eng.connect() as conn:
+        assert conn.execute(text("SELECT read_num, my_pan_urls FROM wechat_articles WHERE url=:u"),
+                            {"u": art.url}).one() == (600, "https://pan.quark.cn/s/new")
+    eng.dispose()

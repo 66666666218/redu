@@ -23,6 +23,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import create_engine, select, text
+from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 
 from app.db.models import WechatArticle, WechatBenchmark
@@ -206,7 +207,7 @@ def _rows(session: Session, model, since: datetime, limit: int) -> list[Any]:
     from sqlalchemy import select
 
     return session.scalars(
-        select(model).where(model.created_at >= since)
+        select(model).where(model.user_id == 1, model.created_at >= since)
         .order_by(model.created_at.desc()).limit(limit)).all()
 
 
@@ -226,6 +227,59 @@ def _push(table: str, cols: tuple[str, ...], values: list[dict], conn) -> int:
     val_sql = ", ".join(f":{c}" for c in cols)
     conn.execute(text(f"INSERT INTO `{table}` ({col_sql}) VALUES ({val_sql})"), values)
     return len(values)
+
+
+_ARTICLE_REFRESH = ("pan_types", "pan_urls", "my_pan_urls", "read_num", "traffic_at",
+                    "sample_count", "first_read_num", "zan_num", "looking_num", "share_num",
+                    "collect_num", "comment_count")
+
+
+def _article_changes(article: WechatArticle, previous: dict) -> dict:
+    """空值不清空远端。统计按采样时间更新，无新时间时只接受增长。"""
+    changes = {}
+    for field in _ARTICLE_REFRESH[:3]:
+        value = getattr(article, field)
+        if value and value.strip() and value != previous[field]:
+            changes[field] = value
+    prior = previous["traffic_at"]
+    sampled = article.traffic_at
+    if prior and (not sampled or sampled < prior):
+        return changes
+    if sampled and sampled != prior:
+        changes["traffic_at"] = sampled
+    for field in _ARTICLE_REFRESH[3:]:
+        if field == "traffic_at":
+            continue
+        value = getattr(article, field) or 0
+        old = previous[field] or 0
+        if value > old or (value > 0 and value != old and "traffic_at" in changes):
+            changes[field] = value
+    return changes
+
+
+def _refresh_articles(conn: Connection, articles: list[WechatArticle]) -> tuple[set[str], int]:
+    """按远端 ID 批量补齐本机负责的字段，保留云端的推送状态、主键和外键。"""
+    from sqlalchemy import bindparam
+
+    table = WechatArticle.__table__
+    by_url = {a.url: a for a in reversed(articles) if a.url}
+    urls = list(by_url)
+    existing: set[str] = set()
+    batches: dict[tuple[str, ...], list[dict]] = {}
+    for i in range(0, len(urls), 200):
+        stmt = select(table.c.id, table.c.url, *(table.c[k] for k in _ARTICLE_REFRESH)).where(
+            table.c.user_id == 1, table.c.url.in_(urls[i:i + 200]))
+        for old in conn.execute(stmt).mappings():
+            if old["url"] not in by_url:
+                continue
+            existing.add(old["url"])
+            changes = _article_changes(by_url[old["url"]], dict(old))
+            if changes:
+                batches.setdefault(tuple(changes), []).append({"rid": old["id"], **changes})
+    for keys, rows in batches.items():
+        stmt = table.update().where(table.c.user_id == 1, table.c.id == bindparam("rid"))
+        conn.execute(stmt.values({k: bindparam(k) for k in keys}), rows)
+    return existing, sum(len(rows) for rows in batches.values())
 
 
 def sync_once(local: Session, remote_url: str, days: int = DEFAULT_DAYS,
@@ -277,14 +331,8 @@ def sync_once(local: Session, remote_url: str, days: int = DEFAULT_DAYS,
             # ---------- ② 文章:按 (user_id, url) 去重,不带 id ----------
             local_arts = _rows(local, WechatArticle, since, limit)
             urls = [a.url for a in local_arts if a.url]
-            remote_urls: set[str] = set()
-            for i in range(0, len(urls), 200):
-                chunk = urls[i:i + 200]
-                ph = ", ".join(f":u{j}" for j in range(len(chunk)))
-                params = {f"u{j}": v for j, v in enumerate(chunk)}
-                remote_urls |= {str(u) for (u,) in conn.execute(text(
-                    f"SELECT url FROM wechat_articles WHERE user_id = 1 AND url IN ({ph})"),
-                    params)}
+            remote_urls, sent["articles_updated"] = _refresh_articles(conn, local_arts)
+            sent["articles_skipped"] = len(remote_urls) - sent["articles_updated"]
             new_a, amap = [], {}
             for a in local_arts:
                 if not a.url or a.url in remote_urls:
@@ -293,6 +341,7 @@ def sync_once(local: Session, remote_url: str, days: int = DEFAULT_DAYS,
                 row["benchmark_id"] = (bmap.get(a.benchmark_id)
                                        if row.get("benchmark_id") else None)
                 new_a.append(row)
+                remote_urls.add(a.url)
             sent["articles"] = _push("wechat_articles", _ARTICLE_COLS, new_a, conn)
 
             # ---------- ③ 盘链:必须用**远程的** article_id(FK)----------
@@ -306,7 +355,7 @@ def sync_once(local: Session, remote_url: str, days: int = DEFAULT_DAYS,
                     amap[str(u)] = int(rid)
             link_objs = local.execute(
                 text("SELECT article_id, pan_url, created_at FROM wechat_pan_links "
-                     "WHERE created_at >= :s ORDER BY created_at DESC LIMIT :n"),
+                     "WHERE user_id = 1 AND created_at >= :s ORDER BY created_at DESC LIMIT :n"),
                 {"s": since, "n": limit}).all()
             # 一次取回这些文章的 url(别在循环里逐条 `local.get`,那是 N 次查询)
             aids = sorted({int(r[0]) for r in link_objs})
@@ -476,13 +525,14 @@ def remote_sync_tick(settings=None) -> int:
             return 0
         from app.services.tenant_base import _record_run
         total = int(out.get("benchmarks", 0) + out.get("articles", 0)
-                    + out.get("links", 0) + out.get("discovered", 0)
+                    + out.get("articles_updated", 0) + out.get("links", 0) + out.get("discovered", 0)
                     + out.get("bili_hot", 0) + out.get("leads", 0))   # B站标题/抖音线索也算行数
         # ⚠️ **`标题N` 必须列出来**(2026-10-06 补):原来 detail 只有"对标号/文章/盘链/发现链",
         # **B站标题推了多少完全看不见** —— 只能靠水位线和远端计数**间接**判断,
         # 而"间接判断"正是本仓反复吃亏的地方。推了 0 条也要显示,好区分"没新数据"与"推失败"。
         _record_run(db, 1, "remote_sync", "success",
                     f"对标号{out['benchmarks']} 文章{out['articles']} "
+                    f"更新{out.get('articles_updated', 0)} 跳过{out.get('articles_skipped', 0)} "
                     f"盘链{out['links']} 发现链{out['discovered']} "
                     f"标题{out.get('bili_hot', 0)} 抖音线索{out.get('leads', 0)}")
         db.commit()

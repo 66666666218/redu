@@ -245,3 +245,13 @@ class TestAssignGuard:
         assert out.get("skipped") == "not_hotspot_role", "必须说清为什么没跑,不能静默返回 0"
         ev = session.scalar(select(HotspotEvent))
         assert ev.status == "active" and ev.ended_at is None
+
+
+def test_refresh_event_and_member_without_regression(session) -> None:
+    old = (_ev(mins_ago=30, last_growth=0.1), _mb(mins_ago=30))
+    new = (_ev(mins_ago=1, last_growth=0.6, reappear_count=1), _mb(mins_ago=1, value=1600))
+    for ev, member in (old, new, old, new):
+        rp.pull_events(session, None, rows=([ev], [member]))
+    evt = session.scalars(select(HotspotEvent)).one()
+    assert (evt.last_growth, evt.reappear_count) == (0.6, 1)
+    assert session.scalars(select(EventMembership)).one().latest_value == 1600

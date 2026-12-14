@@ -94,6 +94,8 @@ def _fold_events(ev_dicts: list[dict]) -> list[dict]:
                                      or src["last_seen"] > cur["last_seen"]):
             cur["last_seen"], cur["status"] = src["last_seen"], src.get("status") or cur.get("status")
             cur["ended_at"] = src.get("ended_at")
+            cur["last_growth"] = src.get("last_growth")
+        cur["reappear_count"] = max(int(cur.get("reappear_count") or 0), int(src.get("reappear_count") or 0))
         if src.get("first_seen") and (cur.get("first_seen") is None
                                       or src["first_seen"] < cur["first_seen"]):
             cur["first_seen"] = src["first_seen"]
@@ -192,6 +194,11 @@ def pull_events(session: Session, settings, days: int = 7,
             #: `sample_count` 相加会在每轮拉取时翻倍(它记的是**快照条数**,不是拉取次数);
             #: 而"远程比本地旧"时覆盖会把本地更新的事实冲掉(本机手动归属过就会有)。
             changed = False
+            current = src["last_seen"] and (ev.last_seen is None or src["last_seen"] >= ev.last_seen)
+            if current and "last_growth" in src and ev.last_growth != src["last_growth"]:
+                ev.last_growth, changed = src["last_growth"], True
+            if int(src.get("reappear_count") or 0) > (ev.reappear_count or 0):
+                ev.reappear_count, changed = int(src["reappear_count"]), True
             if src["last_seen"] and (ev.last_seen is None or src["last_seen"] > ev.last_seen):
                 ev.last_seen, changed = src["last_seen"], True
             if src["first_seen"] and (ev.first_seen is None or src["first_seen"] < ev.first_seen):
@@ -211,7 +218,7 @@ def pull_events(session: Session, settings, days: int = 7,
                 changed = True
             #: 生命周期**以远程为准**:归并只跑在远程,本地没有判断依据;
             #: 本机被手动归属误置成 ended 的,下一轮会被远程的真实状态纠正回来。
-            if src.get("status") and ev.status != src["status"]:
+            if current and src.get("status") and (ev.status != src["status"] or ev.ended_at != src.get("ended_at")):
                 ev.status, changed = str(src["status"]), True
                 ev.ended_at = src.get("ended_at")
             if changed:
@@ -220,25 +227,42 @@ def pull_events(session: Session, settings, days: int = 7,
             id_map[int(rid)] = ev.id     #: 被折掉的远程 id 也要能指到同一条本地行
     session.flush()
 
-    have_m = {(m.user_id, m.board, m.norm_title) for m in session.scalars(
-        select(EventMembership).where(EventMembership.user_id == REMOTE_USER_ID)).all()}
-    members = 0
-    for src in mb_dicts:
-        key = (REMOTE_USER_ID, str(src.get("board") or ""), str(src.get("norm_title") or "")[:255])
-        local_eid = id_map.get(int(src.get("remote_event_id") or 0))
-        if not key[1] or not key[2] or local_eid is None:
-            continue
-        if key in have_m:
-            continue
-        session.add(EventMembership(user_id=REMOTE_USER_ID, board=key[1], norm_title=key[2],
-                                    event_id=local_eid,
-                                    latest_value=float(src.get("latest_value") or 0),
-                                    last_seen=src.get("last_seen") or datetime.now()))
-        have_m.add(key)
-        members += 1
+    members, refreshed = _merge_members(session, id_map, mb_dicts)
     session.commit()
     return {"events": len(ev_dicts), "created": created, "updated": updated,
-            "members": members}
+            "members": members, "members_updated": refreshed}
+
+
+def _merge_members(session: Session, id_map: dict[int, int], rows: list[dict]) -> tuple[int, int]:
+    existing: dict[tuple[int, str, str], EventMembership] = {}
+    ids = sorted(set(id_map.values()))
+    for offset in range(0, len(ids), 500):
+        stmt = select(EventMembership).where(EventMembership.user_id == REMOTE_USER_ID,
+            EventMembership.event_id.in_(ids[offset:offset + 500])).order_by(
+            EventMembership.last_seen, EventMembership.id)
+        for m in session.scalars(stmt):
+            existing[(m.event_id, m.board, m.norm_title)] = m
+    created = updated = 0
+    for src in rows:
+        eid = id_map.get(int(src.get("remote_event_id") or 0))
+        board = str(src.get("board") or "")
+        title = str(src.get("norm_title") or "")[:255]
+        if not eid or not board or not title or not src.get("last_seen"):
+            continue
+        key = (eid, board, title)
+        member = existing.get(key)
+        if member is None:
+            member = EventMembership(user_id=REMOTE_USER_ID, event_id=eid, board=board, norm_title=title)
+            existing[key] = member
+            session.add(member)
+            created += 1
+        elif src["last_seen"] <= member.last_seen:
+            continue
+        else:
+            updated += 1
+        member.last_seen = src["last_seen"]
+        member.latest_value = float(src.get("latest_value") or 0)
+    return created, updated
 
 
 # ---------------------------------------------------------------- 多平台热榜
@@ -320,12 +344,12 @@ def remote_pull_tick(settings=None) -> int:
         ev = pull_events(db, settings,
                          days=int(getattr(settings, "remote_pull_event_days", 7) or 7))
         hot = pull_hot_sources(db, settings)
-        total = int(ev["created"] + ev["members"] + hot["inserted"])
+        total = int(ev["created"] + ev["updated"] + ev["members"] + ev.get("members_updated", 0) + hot["inserted"])
         #: ⚠️ **四个数都要写出来**(不是只写合计):「事件 0」与「成员 0」意味着**不同的断点** ——
         #: 事件 0 是远程没归并或窗口没数据,成员 0 是 id 映射断了。合并成一个数字就分不清。
         #: 而 `热榜` 后面跟的是"这次看到多少个源",**源数掉下来**先于"行数为 0"暴露上游变少。
         _record_run(db, REMOTE_USER_ID, "remote_pull", "success",
-                    f"事件新增{ev['created']}/更新{ev['updated']} 成员新增{ev['members']} "
+                    f"事件新增{ev['created']}/更新{ev['updated']} 成员新增{ev['members']}/更新{ev.get('members_updated', 0)} "
                     f"热榜{hot['inserted']}行({hot['sources']}源)")
         db.commit()
         return total

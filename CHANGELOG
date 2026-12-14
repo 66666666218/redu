@@ -1,3 +1,4 @@
+- [2026-12-14 18:38] FIX: 同步窗口内文章补采读数与盘链，刷新事件增长率、复燃和成员快照 (Files: app/services/remote_sync.py, app/services/remote_pull.py, tests/test_remote_sync.py, tests/test_remote_pull.py, doc/architecture.md, CHANGELOG)
 - [2026-12-14 18:35] FIX: 批量索引事件成员，修正关闭自动刷新时的增长率、重复样本和跨平台首见时间 (Files: app/services/events.py, app/db/models.py, tests/test_events.py, doc/architecture.md, CHANGELOG)
 - [2026-12-14 18:30] FIX: 回测等待推送后样本，按累计批次调权并原子保存归因和进度 (Files: app/services/agent_learning.py, tests/test_agent_learning_settlement_label.py, doc/architecture.md, CHANGELOG)
 - [2026-12-14 18:28] FIX: 固定建议归因原文，按后续引用同一资源的其他作者去重结算，排除多链误归因 (Files: app/services/hotspot_agent.py, app/db/models.py, tests/test_hotspot_agent.py, doc/API.md, CHANGELOG)
