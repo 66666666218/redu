@@ -348,6 +348,34 @@ def test_session_expired_on_search_still_means_slider() -> None:
     assert "滑块" in str(ei.value), f"应归滑块:{ei.value}"
 
 
+def test_session_expired_with_login_dialog_means_cookie_expired() -> None:
+    """★★ **页面挂着 passport 登录框时,`SESSION_EXPIRED` 就是真过期**(2026-12-14)。
+
+    一手截图取证:搜索回 `FAIL_SYS_SESSION_EXPIRED`,页面上挂着
+    `alibaba-login-box` iframe(`passport.goofish.com/mini_login.htm`,
+    短信登录 + 扫码二维码)—— 闲鱼弹的是**登录框不是滑块**。
+    旧判据把它归滑块 ⇒ 自动过验证找不到滑块框(`no_challenge_frame`)
+    ⇒ 30 分钟冷却空转,12-13 起连续 3 天采集 1182→20→0。
+    ⇒ 登录框在场 ⇒ `XianyuCookieExpired`(要人扫码),**绝不进滑块循环**。
+    ⚠️ 与上一条不矛盾:登录框**不在场**的 `SESSION_EXPIRED` 照旧归滑块(11-18 的教训)。
+    """
+    expired = json.dumps({"ret": ["FAIL_SYS_SESSION_EXPIRED::Session过期"], "data": {}})
+    c = xb.XianyuBrowserClient()
+    pg = _PageDrivenPage([], direct_payload="不该走到这里", responses=[(
+        "https://h5api.m.goofish.com/h5/mtop.taobao.idlemtopsearch.pc.search/1.0/", expired)])
+
+    class _F:
+        name = "alibaba-login-box"
+        url = ("https://passport.goofish.com/mini_login.htm?lang=zh_cn&appName=xianyu"
+               "&appEntrance=web&styleType=vertical")
+
+    pg.frames = [_F()]
+    c._pg = pg
+    with pytest.raises(xb.XianyuCookieExpired) as ei:
+        c.search("网盘资源")
+    assert "xianyu_login" in str(ei.value), f"修法指引要指向登录脚本:{ei.value}"
+
+
 def test_shade_and_activate_subpaths_are_not_mistaken_for_search() -> None:
     """同一条 URL 前缀下还有 `…pc.search.shade` / `…item.search.activate`(激活页),
     **它们不是搜索结果**;`api` 字段存在时用来交叉校验,把这两个排除掉。

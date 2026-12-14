@@ -68,7 +68,8 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from app.services.xianyu import API, XianyuError, XianyuVerify, _extract_items
+from app.services.xianyu import (API, XianyuCookieExpired, XianyuError, XianyuVerify,
+                                 _extract_items)
 
 DETAIL_API = "mtop.taobao.idle.pc.detail"      # 商品详情(与 XianyuClient.detail 同一个接口)
 from app.utils import get_logger
@@ -301,6 +302,25 @@ class XianyuBrowserClient:
         raise XianyuError(f"闲鱼页面内调用重试 3 次仍失败({api}):{str(last)[:140]}")
 
     # ---------------------------------------------------------------- 采集
+    @staticmethod
+    def _has_login_dialog(pg) -> bool:
+        """页面上有没有挂着 **passport 登录框** iframe(2026-12-14)。
+
+        判据:任一 frame 的 **name 是 `alibaba-login-box`** 或 URL 带
+        `passport.goofish.com`。登录着的页面不会有这个框 ⇒ 它在场就是过期实锤。
+        取不到 frame 树(页面正在跳转等)⇒ 回 `False`(按"没有登录框"走滑块路,保守方向
+        —— 误判成滑块的代价是多试一次自动过验证,误判成过期则叫人白扫码一次)。
+        """
+        try:
+            for f in pg.frames:
+                name = str(getattr(f, "name", "") or "")
+                url = str(getattr(f, "url", "") or "")
+                if "alibaba-login-box" in name or "passport.goofish.com" in url:
+                    return True
+        except Exception:  # noqa: BLE001 - 判不出来按"没有登录框"处理
+            return False
+        return False
+
     def _search_by_page(self, keyword: str) -> list[dict]:
         """**让页面自己去搜**,把它的搜索响应截下来(首选路)。
 
@@ -397,6 +417,18 @@ class XianyuBrowserClient:
                 #: 我据此判过"登录态失效、拖滑块没用",让用户白等一轮 —— **错的是那个判据**。
                 #: 所以这里 `SESSION_EXPIRED` **照旧归 `XianyuVerify`**(去拖滑块),
                 #: 只有**整页连用户名都没有**时才可能是真过期,那归 `xianyu_login.py` 判。
+                #:
+                #: ★★ **2026-12-14 补第二判据(一手截图取证)**:页面挂着 **passport 登录框**
+                #: (`alibaba-login-box` iframe → `passport.goofish.com/mini_login.htm`,
+                #: 带短信+扫码二维码)时,`SESSION_EXPIRED` 就是**真的登录态过期** ——
+                #: 闲鱼弹的是登录框不是滑块 ⇒ 走滑块路必然 `no_challenge_frame`,
+                #: 然后 30 分钟冷却空转(12-13 起 3 天、采集 1182→0 的真因)。
+                #: **登录框在场 = 过期实锤**(登录着不会弹登录框);不在场才轮到滑块路。
+                if self._has_login_dialog(pg):
+                    raise XianyuCookieExpired(
+                        f"闲鱼登录态已失效(搜索回 {risk[0]},页面挂着 passport 登录框)—— "
+                        f"这不是滑块,拖滑块解决不了;跑 `python scripts/xianyu_login.py` "
+                        f"在采集档案里重新扫码登录")
                 raise XianyuVerify(f"闲鱼人机验证(滑块),页面自己的搜索也被挡:{risk[0]}")
             return items
         finally:
@@ -456,6 +488,11 @@ class XianyuBrowserClient:
                 raise
             logger.info("闲鱼自动过验证成功,重跑本轮搜索:%s", keyword)
             items = self._search_by_page(keyword)
+        except XianyuCookieExpired:
+            #: ★ 登录态过期**不许落直连兜底**(2026-12-14):直连路用的也是同一个
+            #: 登录态,一样回 SESSION_EXPIRED —— 落下去只会把"要人扫码"读成
+            #: "浏览器路径返回非 JSON"(测过一次,当场抓住)。
+            raise
         except Exception as exc:  # noqa: BLE001 - 页面路失败不该直接判死刑,还有直连兜底
             logger.debug("闲鱼页面驱动搜索失败(%s):%s", keyword, str(exc)[:120])
         if not items:

@@ -468,9 +468,10 @@ def run_xianyu(session: Session, user_id: int, settings: Settings | None = None)
         elif "XianyuCookieExpired" in name:
             alert_service.notify_incident(
                 db=session, user_id=user_id, kind="xianyu",
-                title="🟠 闲鱼 Cookie 已失效(登录态过期)",
-                detail="令牌自动续期已无法恢复登录态:浏览器登录 www.goofish.com 后 F12 复制 Cookie,"
-                       "粘贴到「Cookie 管理」页的 goofish 平台即可恢复",
+                title="🟠 闲鱼登录态已过期(需要重新扫码)",
+                detail="采集默认走浏览器档案,登录态在档案里:跑 `python scripts/xianyu_login.py` "
+                       "在弹出的浏览器里扫码登录闲鱼(登录态落档案即生效,无需复制 Cookie);"
+                       "协议路那份 jar 会在下一轮采集成功后自动回写",
                 settings=settings)
         raise
     finally:
