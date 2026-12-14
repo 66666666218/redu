@@ -302,3 +302,18 @@ def test_should_have_fired_handles_aware_vs_naive() -> None:
                                  datetime(2026, 10, 4, 10, 50)) is False   # 11:00 还没到
     assert jl.should_have_fired(tr, datetime(2026, 10, 4, 3, 10),
                                  datetime(2026, 10, 4, 11, 30)) is True    # 早过了
+
+
+@pytest.mark.parametrize("result", [{"ran": [], "failed": ["daily"]}, {"status": "partial"},
+                                    {"status": "failed", "reason": "数据库不可用"}])
+def test_business_failure_keeps_last_success(patch_db, engine, result: dict) -> None:
+    sch._safe(lambda: result, "push_timeline")()
+    row = _beat_of(engine, "push_timeline")
+    assert row.run_count == row.error_count == 1
+    assert row.last_ok_at is None and row.last_error
+    sch._safe(lambda: {"ran": [], "failed": []}, "push_timeline")()
+    assert _beat_of(engine, "push_timeline").last_ok_at is None
+    sch._safe(lambda: {"ran": ["daily"], "failed": []}, "push_timeline")()
+    row = _beat_of(engine, "push_timeline")
+    assert row.run_count == 3 and row.error_count == 1
+    assert row.last_ok_at is not None and not row.last_error

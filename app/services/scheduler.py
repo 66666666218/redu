@@ -18,6 +18,7 @@ from apscheduler.triggers.cron import CronTrigger
 
 from config.settings import Settings, get_settings
 from app.services import schedule_service
+from app.services.job_result import JobResult
 from app.services.role_scope import (KIND_SECTION, SECTION_ROLE, kind_allowed,
                                      section_allowed)
 from app.utils import get_logger
@@ -124,7 +125,7 @@ def collect_tick(settings: Settings | None = None, now: datetime | None = None) 
     return {"due": ok + failed, "ok": ok, "failed": failed, "skipped": skipped}
 
 
-def _beat(job_id: str, ok: bool, err: str = "", duration_ms: int | None = None) -> None:
+def _beat(job_id: str, ok: bool | None, err: str = "", duration_ms: int | None = None) -> None:
     """写一条**作业心跳** —— 让"这个作业到底跑没跑"有据可查(见 `JobHeartbeat`)。
 
     ⚠️ **心跳失败绝不能影响作业本身**:它只是"顺手记一笔",DB 被锁/表缺失都得咽下去。
@@ -159,7 +160,7 @@ def _beat(job_id: str, ok: bool, err: str = "", duration_ms: int | None = None) 
                 # ⚠️ `error_count` **保留累计**(它是"历史失败次数",语义不同,别一起清)——
                 # 判"现在坏没坏"看 `last_ok_at`,判"历史上出过几次"看 `error_count`。
                 row.last_error = ""
-            else:
+            elif ok is False:
                 row.error_count = (row.error_count or 0) + 1
                 row.last_error = (err or "")[:255]
             db.commit()
@@ -171,18 +172,16 @@ def _safe(func, job_id: str = ""):  # type: ignore[no-untyped-def]
     """包裹调度作业:异常只记日志,不杀死调度器;**并落一条心跳**。"""
 
     def wrapper() -> None:
-        ok, err = True, ""
         # ⚠️ `monotonic` 而不是 `now()`:系统时钟被校准时,`now()` 会把时长算成负数
         # (本机今天出现过时钟跳变 —— 多个作业在同一分钟里"提前"触发)。
         t0 = time.monotonic()
         try:
-            func()
+            outcome = JobResult.from_return(func())
         except Exception as exc:  # noqa: BLE001
-            ok = False
-            err = f"{type(exc).__name__}: {exc}"
+            outcome = JobResult(False, f"{type(exc).__name__}: {exc}")
             logger.exception("调度作业执行失败:%s", getattr(func, "__name__", func))
         if job_id:
-            _beat(job_id, ok, err,
+            _beat(job_id, outcome.ok, outcome.error,
                   duration_ms=int((time.monotonic() - t0) * 1000))
 
     wrapper.__name__ = getattr(func, "__name__", "job")

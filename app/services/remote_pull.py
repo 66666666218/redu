@@ -45,6 +45,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.db.models import EventMembership, HotSourceItem, HotspotEvent
+from app.services.job_result import JobResult
 from app.utils import get_logger
 
 logger = get_logger(__name__)
@@ -325,7 +326,7 @@ def pull_hot_sources(session: Session, settings, rows: list[dict] | None = None)
 
 # ---------------------------------------------------------------- 调度入口
 
-def remote_pull_tick(settings=None) -> int:
+def remote_pull_tick(settings=None) -> int | JobResult:
     """定时:把远程的热榜与事件层拉回本机。返回写入行数合计(**失败不抛**)。
 
     ⚠️ 没配 `remote_ssh_host`/`remote_db_url` 时直接返回 0 且**不记运行记录** ——
@@ -361,7 +362,7 @@ def remote_pull_tick(settings=None) -> int:
             db.commit()
         except Exception:  # noqa: BLE001 - 记运行记录本身再失败就只能放弃了
             db.rollback()
-        return 0
+        return JobResult(False, "拉取失败，详见运行记录")
     finally:
         db.close()
 

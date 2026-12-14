@@ -27,6 +27,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 
 from app.db.models import WechatArticle, WechatBenchmark
+from app.services.job_result import JobResult
 from app.utils import get_logger
 
 logger = get_logger(__name__)
@@ -495,7 +496,7 @@ def sync_once(local: Session, remote_url: str, days: int = DEFAULT_DAYS,
     return {"status": "ok", **sent}
 
 
-def remote_sync_tick(settings=None) -> int:
+def remote_sync_tick(settings=None) -> int | JobResult:
     """作业入口:把本机公众号数据推给远程。返回写入行数合计。
 
     ⚠️ 没配 `remote_db_url` 直接返回 0 且**不记运行记录**(沿用兄弟作业的纪律:
@@ -522,7 +523,7 @@ def remote_sync_tick(settings=None) -> int:
             from app.services.tenant_base import _record_run
             _record_run(db, 1, "remote_sync", "failed", str(out.get("reason") or "")[:200])
             db.commit()
-            return 0
+            return JobResult(False, "文章同步失败，详见运行记录")
         from app.services.tenant_base import _record_run
         total = int(out.get("benchmarks", 0) + out.get("articles", 0)
                     + out.get("articles_updated", 0) + out.get("links", 0) + out.get("discovered", 0)
