@@ -58,6 +58,11 @@ def _isolate_credentials(monkeypatch, tmp_path) -> None:
 
 class _S:
     xhs_web_session = CK
+    #: ★ 中央节流(2026-12-14 起,默认 20s)在测试里**必须显式关掉**:
+    #: `_http_request` 真会跑(下面的桩装在更底层的 `requests.post`),
+    #: 且 `_LAST_CALL_AT` 是**跨用例的模块状态** —— 不关的话,前一条用例发过请求,
+    #: 后一条会真的睡 20 秒。
+    xhs_request_gap_s = 0
 
 
 class _Resp:
@@ -140,7 +145,6 @@ class TestCookieAndLogin:
         _FakeXhshow.calls = []
         monkeypatch.setattr(xhshow, "Xhshow", _FakeXhshow)
         monkeypatch.setattr(requests, "post", lambda *a, **k: _Resp(payload=_ok("甲")))
-        monkeypatch.setattr(xp, "_GAP", 0.0)
 
         class _NoId:
             xhs_web_session = "a1=aaa; web_session=bbb"
@@ -187,7 +191,6 @@ class TestSearchIdReuse:
         _FakeXhshow.sid_n = 0               # 逐条独立:别让上一条的计数漏进来
         monkeypatch.setattr(xhshow, "Xhshow", _FakeXhshow)
         monkeypatch.setattr(requests, "post", _post)
-        monkeypatch.setattr(xp, "_GAP", 0.0)
         return sent
 
     def test_同一关键词的两页共用一个_search_id(self, monkeypatch) -> None:
@@ -209,7 +212,6 @@ class TestErrors:
         _FakeXhshow.calls = []
         monkeypatch.setattr(xhshow, "Xhshow", _FakeXhshow)
         monkeypatch.setattr(requests, "post", lambda *a, **k: resp)
-        monkeypatch.setattr(xp, "_GAP", 0.0)
         return xp.search(["甲"], settings=_S(), session=None)
 
     def test_461静默空是设备级风控不是签名问题(self, monkeypatch) -> None:
@@ -229,6 +231,25 @@ class TestErrors:
         assert e.value.kind == "risk_control", str(e.value)
         assert e.value.needs_human, "设备级风控必须进告警 —— 否则又是一个'烧 20 轮没人管'"
         assert "461" in str(e.value)
+
+    def test_461但探活活着_按搜索墙记账不锁人工(self, monkeypatch) -> None:
+        """★★ 2026-12-14 旋转门根治的**记账半边**:461 静默空时探 `user/me` 仍 200
+        ⇒ 会话没死,只是搜索墙 ⇒ `kind="risk_control_alive"`(`from_error` 落
+        `rate_limited`,3h 冷却自动重试)。旧逻辑一律 `need_verify`(要人、无到期自愈)
+        ⇒ 云端唯一账号被一次 461 封死到人扫码,12-11 起连续 4 天 0 成功。
+        """
+        monkeypatch.setattr(xp, "_probe_session_alive", lambda *a, **k: True)
+        with pytest.raises(xp.XhsProtocolError) as e:
+            self._run(monkeypatch, _Resp(status=461))
+        assert e.value.kind == "risk_control_alive", str(e.value)
+        assert not e.value.needs_human, "会话活着就不该要人 —— 那正是旋转门"
+
+    def test_461且探活失败_仍按要人记账(self, monkeypatch) -> None:
+        """探不出结论(身份 GET 也挂)⇒ 保守按会话死记账,不许假装会自动好。"""
+        monkeypatch.setattr(xp, "_probe_session_alive", lambda *a, **k: None)
+        with pytest.raises(xp.XhsProtocolError) as e:
+            self._run(monkeypatch, _Resp(status=461))
+        assert e.value.kind == "risk_control" and e.value.needs_human
 
     def test_406_提示换XYW格式(self, monkeypatch) -> None:
         with pytest.raises(xp.XhsProtocolError) as e:
@@ -352,7 +373,6 @@ class TestSignFormat:
         _FakeXhshow.sign_args = []
         monkeypatch.setattr(xhshow, "Xhshow", _FakeXhshow)
         monkeypatch.setattr(requests, "post", lambda *a, **k: _Resp(payload=_ok("甲")))
-        monkeypatch.setattr(xp, "_GAP", 0.0)
 
         class _S:
             xhs_web_session = "a1=aaa; web_session=bbb"
@@ -361,6 +381,7 @@ class TestSignFormat:
             #: ↓ 关掉前两档,逼它走 `xhshow`(这一条要验的就是那一档)
             xhs_sign_pure = False
             xhs_sign_oracle = False
+            xhs_request_gap_s = 0
 
         assert xp.search(["甲"], settings=_S(), session=None)
         assert _FakeXhshow.sign_args, "一次都没调签名器?"

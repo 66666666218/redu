@@ -185,6 +185,17 @@ class TestFromError:
         assert A.STATE_NEED_VERIFY not in A.HARMFUL_STATES, (
             "硬试一轮不会更糟 ⇒ 不该和 restricted 一样被当'绝不能再碰'")
 
+    def test_461但会话活着_按限频记账不许锁人工(self) -> None:
+        """★★ 2026-12-14 旋转门根治:461 + 探活 200 ⇒ `risk_control_alive`
+        ⇒ **`rate_limited`**(3h 冷却,到期自动重试),**不是** `need_verify`。
+
+        旧逻辑把「会话活着、只是搜索墙」也锁进要人档 ⇒ 云端唯一账号一次 461
+        就封到人扫码,扫码续命 2 小时后又被封 —— 12-11 起 4 天 0 成功的记账半边。
+        """
+        assert A.from_error("risk_control_alive", "461 静默空,探活 200") == A.STATE_RATE_LIMITED
+        assert A.STATE_RATE_LIMITED not in A.NEEDS_HUMAN, "限频档不该要人"
+        assert A.COOLDOWN_S[A.STATE_RATE_LIMITED] >= 3600, "限频冷却要有长度"
+
 
 class _SProfile:
     """只配一枚档案 `data/prof1`(孪生实验用:它同时有档案目录与会话文件)。"""

@@ -25,7 +25,6 @@
 from __future__ import annotations
 
 import json
-import time
 
 from app.utils import get_logger
 
@@ -37,10 +36,37 @@ PLATFORM = "xiaohongshu"
 
 _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36")
-#: 逐词之间的间隔。实测连发 8 次没问题,但没必要贴着上限跑。
-_GAP = 1.2
 #: 单页条数(接口实测稳定给 20~22)
 PAGE_SIZE = 20
+#: ★★ **中央节流:所有协议请求共用的"上一发时刻"账本**(2026-12-14 收口)。
+#: 过去有两层各记各的账:`xhs_api.call` 一层(`xhs_request_gap_s`)、`search()` 的
+#: `_GAP=1.2s` 一层 —— 而 `demand_watch_xhs` 一轮 = 2 发搜索(xp 层)+ 4 发评论
+#: (xhs_api 层),两层账本互不知情 ⇒ 实际间隔 ~1.2~3 秒。12-14 生产复现:重登后
+#: 第一轮 15 秒内打完 6 发,**前 5 发全成功、第 6 发起 461** —— 与 12-01 用一枚会话
+#: 实测的「第 5 发触发」同一形状。现在**唯一**的节流点在 `_http_request`(搜索、
+#: 评论、身份探针全走它),间隔 = `xhs_request_gap_s`(默认 20s,见 settings 注释)。
+_LAST_CALL_AT: list[float] = [0.0]
+_PROBING_ALIVE = False          #: 461 探活的重入闸(见 `_probe_session_alive`)
+
+
+def polite_gap(st) -> None:
+    """按 `xhs_request_gap_s` 与上一发的时刻,把**这一发**等到安全间隔。
+
+    放在 `_http_request` 顶部 = 发送层的唯一收口点;`0 = 关掉`(压测才用)。
+    """
+    import time as _t
+
+    gap = float(getattr(st, "xhs_request_gap_s", 20.0) or 0)
+    if gap <= 0:
+        return
+    last = _LAST_CALL_AT[0]
+    now = _t.time()
+    if last:
+        wait = gap - (now - last)
+        if wait > 0:
+            _t.sleep(wait)
+        now = _t.time()
+    _LAST_CALL_AT[0] = now
 #: ★ `Cookie` 头字符数的**报警门槛**(2026-10-14)。按小红书域名正确取的凭据实测
 #: 约 **850 字符**;混进别的域名(Edge 档案里的微软/Bing 项)会到 **5700**。
 #: 取 2500 作门槛:留足余量(小红书将来多发几枚也不会误报),又能把污染抓出来。
@@ -304,6 +330,10 @@ def _http_request(method: str, url: str, body: str | None, headers: dict, st,
 
     from app.services import xhs_fingerprint as fp
 
+    #: ★ 中央节流(见模块头注):所有协议请求唯一的一道闸。放在最顶上,
+    #: curl_cffi 与 requests 两条发送路都逃不掉。
+    polite_gap(st)
+
     method = str(method or "POST").upper()
     proxies = _xhs_proxies(st)
     if impersonate is None:
@@ -409,6 +439,35 @@ def _warn_if_cookie_bloated(ck: dict) -> bool:
     return True
 
 
+def _probe_session_alive(st, session=None, user_id: int = 1) -> bool | None:
+    """461 时探一发**身份 GET**(`user/me`),把「会话死没死」量出来(2026-12-14)。
+
+    ## 为什么要这一发
+    461 静默空**不销会话**(12-10 对照:身份 GET 仍 200)—— 被拦的只是搜索/互动类。
+    过去一律记 `need_verify`(要人动手、无到期自愈)⇒ 云端唯一账号被一次 461 锁死,
+    每 4 小时的轮次全在「拒绝发请求」,直到人扫码 —— 旋转门(12-11 起 4 天 0 成功的根因)。
+
+    返回:`True` = 会话活着(搜索墙而已 ⇒ 调用方按**限频**记账,可自动重试);
+    `False`/`None` = 会话死了或探不出来 ⇒ 调用方按保守(要人)处理。
+    探活本身再撞 461 时由 `_PROBING_ALIVE` 重入闸拦住(身份路再 461 = 真死,别递归)。
+    """
+    global _PROBING_ALIVE
+    if _PROBING_ALIVE:
+        return None
+    _PROBING_ALIVE = True
+    try:
+        from app.services import xhs_api as _xa
+
+        d = _xa.call("me", settings=st, session=session, user_id=user_id)
+        return bool(d)
+    except Exception as exc:  # noqa: BLE001 - 探不出来按死处理(保守方向)
+        logger.info("461 探活:身份 GET 失败(%s: %s)⇒ 按会话死记账",
+                    type(exc).__name__, str(exc)[:80])
+        return None
+    finally:
+        _PROBING_ALIVE = False
+
+
 def _search_with(ck: dict, ssk: bytes, kws: list[str], st, pages: int,
                  session=None, user_id: int = 1, ua: str = "",
                  hints: dict | None = None) -> list[dict]:
@@ -454,9 +513,10 @@ def _search_with(ck: dict, ssk: bytes, kws: list[str], st, pages: int,
 
     x = _signer(st)      #: `search_id` 由它生成;纯 Python 路也复用它(它只生成 id,不签名)
     rows: list[dict] = []
-    for i, kw in enumerate(kws):
-        if i:
-            time.sleep(_GAP)
+    for kw in kws:
+        #: ★ 词与词之间的间隔由**中央节流**(`_http_request` 顶部的 `polite_gap`)
+        #: 统一把守 —— 过去这里 `_GAP=1.2s` 与 xhs_api 层各记各的账,
+        #: 拼起来还是短促连发(12-14 生产复现:第 6 发起 461),已收口成一层。
         # ★ **一次搜索共用一个 search_id**(控制变量实测:每次新生成会让翻页混进重复)
         sid = x.get_search_id()
         for page in range(1, max(1, pages) + 1):
@@ -552,6 +612,20 @@ def _search_with(ck: dict, ssk: bytes, kws: list[str], st, pages: int,
                         f"`python tools/xhs_pass_verify.py <档案目录>`"
                         + _fp_note(),
                         kind="restricted", needs_human=True)
+                #: ★★ 2026-12-14 记账分级:461 **不销会话**(身份 GET 仍 200)⇒ 先探一发
+                #: 身份 GET 分清「会话活/死」。活着 = 搜索墙,按**限频**记账(3h 冷却,
+                #: 自动重试,**不再锁人到人工**——过去一次 461 ⇒ need_verify ⇒ 云端唯一号
+                #: 被封到人扫码,这就是 12-11 起 4 天 0 成功的旋转门)。死了才要人。
+                _alive = _probe_session_alive(st, session=session, user_id=user_id)
+                if _alive:
+                    raise XhsProtocolError(
+                        f"**HTTP 461(静默空,会话活)** —— 搜索/互动类请求被**服务端风控**拦下,"
+                        f"但探活(`user/me`)**200 真数据 ⇒ 会话没死**,是搜索墙。"
+                        f"⇒ 按**限频**记账(3h 冷却自动重试),**不用扫码、不用重登**;"
+                        f"若连续两三轮都这样,人去浏览器过一次人机验证即可"
+                        f"(`tools/xhs_pass_verify.py <档案目录>`)。"
+                        f"响应体:{_body[:90]}。排查记录见 `doc/小红书纯协议-链路拆解.md` §19",
+                        kind="risk_control_alive", needs_human=False)
                 raise XhsProtocolError(
                     f"**HTTP 461(静默空)** —— 搜索/互动类请求被**服务端风控**拦下,"
                     f"**不是签名没算对**。2026-12-10 对照:同一枚会话的 `user/me`/`unread_count` "
@@ -559,9 +633,11 @@ def _search_with(ck: dict, ssk: bytes, kws: list[str], st, pages: int,
                     f"`website-login/captcha?verifyBiz=461`)⇒ 换签名格式(`XYS_`/`XYW_`)、补 "
                     f"`x-rap-param`、换 host(`so`)/版本(`v2`)**都不改变这个码**。"
                     f"当前格式 `{_fmt}`、x_rap={_rap};响应体:{_body[:90]}"
-                    f" —— 修法:在浏览器里**过人机验证**(`tools/xhs_pass_verify.py <档案目录>`)"
-                    f"或**换一个没被风控的号**;别再调签名。"
-                    f"排查记录见 `doc/小红书纯协议-链路拆解.md` §19",
+                    + ("" if _alive is False else
+                       ";⚠️ 探活未出结论(身份 GET 也失败/超时)⇒ 按**会话已死**记账")
+                    + (" —— 修法:在浏览器里**过人机验证**(`tools/xhs_pass_verify.py <档案目录>`)"
+                       "或**换一个没被风控的号**;别再调签名。"
+                       "排查记录见 `doc/小红书纯协议-链路拆解.md` §19"),
                     kind="risk_control", needs_human=True)
             if r.status_code == 406:
                 raise XhsProtocolError(

@@ -424,6 +424,16 @@ def _collect_verdict(db: Session, user_id: int, kind: str) -> str:
                         "动作是**人去过人机验证**(`python tools/xhs_pass_verify.py <档案目录>`)"
                         "或**换一个没被风控的号**(`python tools/xhs_browser_login.py <新档案>`)"
                         " —— **别再调签名、别重导凭据**(那几轮解决不了它)。")
+            #: ★ 2026-12-14 第二档:**会话活着**的搜索墙(探活 200 ⇒ `risk_control_alive`
+            #: ⇒ 记 `rate_limited`)—— 与"会话死"的动作**完全不同**,**不用扫码**。
+            if any((row or {}).get("state") == xa.STATE_RATE_LIMITED
+                   and "461" in str((row or {}).get("detail") or "")
+                   for row in raw.values()):
+                return ("  ✅ **判定:搜索风控墙,但会话活着**(461 时探 `user/me` 仍 200)"
+                        " —— **不用扫码、不用重登**;已按限频记账,3 小时后自动重试"
+                        "(发包间隔已加宽到 `XHS_REQUEST_GAP_S`,重登后短促连发正是触发它的形状)。"
+                        "若连续两三轮仍 461,人去浏览器过一次人机验证即可"
+                        "(`python tools/xhs_pass_verify.py <档案目录>`)。")
         except Exception:  # noqa: BLE001 - 判不出来就**不写判定**(不猜)
             logger.info("采集失败告警:读小红书账号池失败,不写判定", exc_info=True)
         return ""

@@ -433,6 +433,12 @@ def from_error(kind: str, msg: str = "") -> str:
         #: ⚠️ 过去这一支被归成 `sign` ⇒ `unknown` + **0 秒冷却** ⇒ 每 2 小时空烧一发、
         #: 连续 20 轮也没人被告警升级(告警文案还写着"签名/指纹没通过")。
         return STATE_NEED_VERIFY
+    if k == "risk_control_alive":
+        #: ★ 2026-12-14:461 时**探活 200**(身份 GET 有真数据)⇒ 会话没死,只是搜索墙
+        #: —— 按**限频**记账(3h 冷却,到期自动重试;若墙还在,重试会续冷却,有界)。
+        #: ⚠️ 不归 `need_verify`:那是"要人动手、无到期自愈"的档 —— 过去一次 461 就把
+        #: 云端唯一账号锁到人扫码,这正是「扫码续命守不住」旋转门的记账半边。
+        return STATE_RATE_LIMITED
     if k == "need_login":
         #: ⚠️ `need_login` 既可能是"游客档"也可能是"过期" —— 看文案区分:
         #: 说"已过期"是 expired,否则按 guest(要靠重登而不是刷新)

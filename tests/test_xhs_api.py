@@ -159,48 +159,68 @@ class TestEndpointTable:
 # --------------------------------------------------------------------------- 节流
 
 class TestPacing:
-    """★ 最小发包间隔 —— 2026-12-01 用一枚会话换来的闸。
+    """★ 最小发包间隔 —— 2026-12-01 用一枚会话换来的闸;2026-12-14 收口成**一层**。
 
     实测(同一份凭据、重登后立刻):`me`×2、`self_info`、`unread_count` **四发全 200
     真数据**,**第 5 发** `user_posted` 回 `461 + 300011`,而**同一时刻**浏览器里那枚
     `web_session` 被销成空 ⇒ 「刚铸的会话 + 连发脚本请求」被判成工具。
-    `search()` 一直有 `_GAP`,这个新层最初**漏了** ⇒ 多个调用点串起来就是零间隔连发。
+    ★ 2026-12-14 生产复现:扫码续命后云端第一轮 = 2 发搜索(`search()` 旧 `_GAP=1.2s`)
+    + 4 发评论(本层旧 3s)—— **两层账本互不知情**,15 秒打完 6 发,前 5 发成功第 6 发起
+    461。现在唯一闸在 `xhs_protocol_source._http_request` 顶部(`polite_gap`),
+    间隔默认 20s;本文件只测**那个**闸。
     """
 
-    def test_默认间隔是_3_秒(self) -> None:
+    def test_默认间隔是_20_秒(self) -> None:
         from config.settings import Settings
 
-        assert Settings.model_fields["xhs_request_gap_s"].default == 3.0, (
-            "默认值调小 = 放开一条用真实账号换来的护栏;要调只能改 `.env` 的"
-            " `XHS_REQUEST_GAP_S`,并且知道后果")
+        assert Settings.model_fields["xhs_request_gap_s"].default == 20.0, (
+            "默认值调小 = 放开一条用真实账号换来的护栏(3s 已被 12-14 生产复现证伪:"
+            "挡不住跨层连发);要调只能改 `.env` 的 `XHS_REQUEST_GAP_S`,并且知道后果")
 
     def test_间隔为0时真的不睡(self, monkeypatch) -> None:
         """★ 0 = 关掉。**别让"睡着"与"通过"长得一样**:用替身断言 sleep 没被调用。"""
         import time as _t
 
-        _FakePool().install(monkeypatch)
-        _capture(monkeypatch, _Resp(payload={"code": 0, "success": True, "data": {}}))
+        from app.services import xhs_protocol_source as xp
+
         slept: list[float] = []
         monkeypatch.setattr(_t, "sleep", lambda s: slept.append(s))
-        monkeypatch.setattr(xhs_api, "_LAST_CALL_AT", [0.0])
-        xhs_api.call("me", settings=_S())
+        monkeypatch.setattr(xp, "_LAST_CALL_AT", [0.0])
+
+        class _S0(_S):
+            xhs_request_gap_s = 0
+
+        xp.polite_gap(_S0())
         assert slept == [], f"gap=0 不该睡,却睡了 {slept}"
 
     def test_连续两发之间会真的等够间隔(self, monkeypatch) -> None:
-        """★ 把"上一发时刻"钉成 0.5 秒前、间隔设成 3 ⇒ 这一发必须等到 ~2.5 秒。"""
+        """★ 把"上一发时刻"钉成 0.5 秒前、间隔设成 20 ⇒ 这一发必须等到 ~19.5 秒。"""
         import time as _t
 
-        _FakePool().install(monkeypatch)
-        _capture(monkeypatch, _Resp(payload={"code": 0, "success": True, "data": {}}))
+        from app.services import xhs_protocol_source as xp
+
         slept: list[float] = []
         monkeypatch.setattr(_t, "sleep", lambda s: slept.append(s))
-        monkeypatch.setattr(xhs_api, "_LAST_CALL_AT", [_t.time() - 0.5])
+        monkeypatch.setattr(xp, "_LAST_CALL_AT", [_t.time() - 0.5])
 
-        class _S3(_S):
-            xhs_request_gap_s = 3.0
+        class _S20(_S):
+            xhs_request_gap_s = 20.0
 
-        xhs_api.call("me", settings=_S3())
-        assert slept and 2.0 <= slept[0] <= 3.0, f"实际等了 {slept}"
+        xp.polite_gap(_S20())
+        assert slept and 19.0 <= slept[0] <= 20.0, f"实际等了 {slept}"
+
+    def test_节流闸装在发送层(self) -> None:
+        """★ 守卫:闸必须在 `_http_request` 里(search/评论/探针才都逃不掉)。
+
+        源码级绊索:防止有人把闸挪回某个调用层,让另一个调用点又变成零间隔连发
+        (旧 `_GAP` 与旧 xhs_api 层就是这么各自漏掉的)。
+        """
+        import inspect
+
+        from app.services import xhs_protocol_source as xp
+
+        src = inspect.getsource(xp._http_request)
+        assert "polite_gap(st)" in src, "_http_request 里丢了中央节流闸"
 
 
 # --------------------------------------------------------------------------- 签名拼法

@@ -216,7 +216,6 @@ def test_call_从池里取出ssk并签出XYS(monkeypatch):
         return _Resp()
 
     monkeypatch.setattr(xp, "_http_request", _stub)
-    monkeypatch.setattr(xhs_api, "_LAST_CALL_AT", [0.0])
     out = xhs_api.comments("n1", settings=_S())
     assert out == {"comments": []}
 
@@ -254,7 +253,6 @@ def test_call_池里没ssk时如实退回XYW(monkeypatch):
         return _Resp()
 
     monkeypatch.setattr(xp, "_http_request", _stub)
-    monkeypatch.setattr(xhs_api, "_LAST_CALL_AT", [0.0])
     xhs_api.comments("n1", settings=_S())
     assert sent[0]["x-s"].startswith("XYW_")
 

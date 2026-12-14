@@ -52,10 +52,6 @@ logger = get_logger(__name__)
 API_BASE = "https://edith.xiaohongshu.com"
 PLATFORM = "xiaohongshu"
 
-#: 上一次 `call()` 真正发包的时刻(单元素列表当可变引用,不引全局锁 ——
-#: 这个层是**单线程串行**的,调用方要并发就自己排队)。
-_LAST_CALL_AT: list[float] = [0.0]
-
 #: ---------------------------------------------------------------------------
 #: **只读接口表** —— `名字: (方法, 路径, 说明)`
 #:
@@ -398,22 +394,11 @@ def call(name: str, *, params: dict[str, Any] | None = None,
 
         body = json.dumps(sign_payload, separators=(",", ":"), ensure_ascii=False)
 
-    #: ★★ **节流**(2026-12-01 用一枚会话换来的):实测「重登后连发 5 发协议请求」
-    #: ⇒ 第 1~4 发全 200 真数据,第 5 发 `461 + 300011`,**同一时刻浏览器里那枚会话
-    #: 被销**(`web_session` 04 → 空、页面回到「登录后查看搜索结果」)。
-    #: 而 `search()` 一直有 `_GAP`(1.2s),这个新层**漏了** ⇒ 多个调用点串起来就是
-    #: 零间隔连发。间隔可配(`xhs_request_gap_s`,0 = 关掉)。
-    _gap = float(getattr(settings, "xhs_request_gap_s", 3.0) or 0)
-    if _gap > 0:
-        import time as _t
-
-        _last = _LAST_CALL_AT[0]
-        if _last:
-            _wait = _gap - (_t.time() - _last)
-            if _wait > 0:
-                _t.sleep(_wait)
-        _LAST_CALL_AT[0] = _t.time()
-
+    #: ★★ **节流已收口**(2026-12-14):唯一一道闸在 `xhs_protocol_source._http_request`
+    #: 顶部(`polite_gap`,账本 `xp._LAST_CALL_AT`)—— 过去这里另有一层自己的账本,
+    #: 与 `search()` 的 `_GAP` **互不知情**,demand_watch 一轮 2 搜索+4 评论拼起来还是
+    #: 短促连发(12-14 生产复现:15 秒 6 发,第 6 发起 461)。间隔 = `xhs_request_gap_s`
+    #: (默认 20s;0 = 关掉,只留给压测)。
     from app.services import xhs_fingerprint
 
     tried: set[str] = set()
@@ -479,8 +464,17 @@ def call(name: str, *, params: dict[str, Any] | None = None,
         try:
             _classify(int(r.status_code), str(r.text or ""), d)
         except XhsApiError as exc:
+            #: ★ 461 静默空先**探活**再记账(2026-12-14):活着 ⇒ 升级成
+            #: `risk_control_alive`(限频档,自动重试),别把活会话锁到人工。
+            if exc.kind == "risk_control":
+                from app.services.xhs_protocol_source import _probe_session_alive
+
+                if _probe_session_alive(settings, session=session, user_id=user_id):
+                    exc = XhsApiError(
+                        f"{exc} —— **探活 200:会话活着**,是搜索墙 ⇒ 按限频记账,"
+                        f"3h 后自动重试,不用扫码", kind="risk_control_alive")
             pool.report(ref, pool.from_error(exc.kind, str(exc)), str(exc))
-            if exc.kind in ("sign", "api", "risk_control"):
+            if exc.kind in ("sign", "api", "risk_control", "risk_control_alive"):
                 #: 签名/代码 bug —— 换号无用,别烧别人的额度。
                 #: ★ `risk_control`(2026-12-10):搜索/互动类请求被**设备级**风控,
                 #: 换号躲不过(真浏览器自己发也 461)⇒ 别拿别的号去撞。
