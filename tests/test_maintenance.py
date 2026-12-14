@@ -374,3 +374,46 @@ def test_snapshot_failure_alerts_instead_of_only_logging(session, monkeypatch) -
     assert "sqlite_backup_error" in out and "disk full" in out["sqlite_backup_error"]
     assert sent, "备份失败没有触发告警 —— 又变成静默失败了"
     assert "备份失败" in sent[0][0][3]          # title 参数
+
+
+def test_cleanup_foreign_keys_and_recent_children(session) -> None:
+    from sqlalchemy import text
+
+    session.execute(text("PRAGMA foreign_keys=ON"))
+    assert session.scalar(text("PRAGMA foreign_keys")) == 1
+    session.add(models.User(id=1, username="u1", email="a@b.c", password_hash="x"))
+    session.flush()
+    old = datetime.now() - timedelta(days=190)
+    ev = models.HotspotEvent(user_id=1, norm_title="旧事", last_seen=old)
+    article = models.WechatArticle(user_id=1, title="旧文", created_at=old, pan_urls="url")
+    session.add_all([ev, article])
+    session.flush()
+    session.add_all([models.EventMembership(user_id=1, event_id=ev.id, board="weibo", norm_title="旧事"),
+                     models.WechatPanLink(user_id=1, article_id=article.id, pan_url="url"),
+                     models.WechatRewrite(user_id=1, article_id=article.id),
+                     models.WechatTrafficSample(user_id=1, article_id=article.id)])
+    session.commit()
+    counts = cleanup_old_data(_settings(database_url="mysql://unused"), db=session)
+    assert counts["hotspot_events"] == counts["wechat_articles_tiered"] == 1
+    assert session.execute(text("PRAGMA foreign_key_check")).all() == []
+    for model in [models.EventMembership, models.WechatPanLink, models.WechatTrafficSample, models.WechatRewrite]:
+        assert session.query(model).count() == 0
+
+
+def test_cleanup_failure_rolls_back_children(session, monkeypatch) -> None:
+    old = datetime.now() - timedelta(days=190)
+    session.add(models.WechatArticle(id=1, user_id=1, title="旧文", created_at=old))
+    session.add(models.WechatPanLink(user_id=1, article_id=1, pan_url="url"))
+    session.commit()
+    execute = session.execute
+
+    def fail_parent(statement, *args, **kwargs):
+        if getattr(statement, "is_delete", False) and statement.table.name == "wechat_articles":
+            raise RuntimeError("模拟父记录删除失败")
+        return execute(statement, *args, **kwargs)
+
+    monkeypatch.setattr(session, "execute", fail_parent)
+    with pytest.raises(RuntimeError, match="模拟父记录删除失败"):
+        cleanup_old_data(_settings(database_url="mysql://unused"), db=session)
+    assert session.query(models.WechatPanLink).count() == 1
+    assert session.query(models.WechatArticle).count() == 1

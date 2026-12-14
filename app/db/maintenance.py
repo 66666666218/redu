@@ -73,7 +73,6 @@ _TABLES = [
     # 以下 5 类此前不在清理清单,均"只增不删"→ 线性膨胀(2026-09-22 审计):
     (NotificationLog, "created_at", False),   # 每次事件告警一行
     (DouhotAlerted, "alerted_at", False),     # 每个飙升词一行,tenant 只更新不删
-    (HotspotEvent, "last_seen", False),       # 每 15 分钟归并只增;按最后活跃时间滚动
     (EventMembership, "last_seen", False),
     (WechatRewrite, "created_at", False),     # 每次改写插一行,单篇最多 2 万字符 Text
     # 推送台账(2026-10-16):每次推送**每条内容一行** ⇒ 只增不删必然膨胀。
@@ -156,6 +155,45 @@ def snapshot_sqlite(source_url: str, keep: int = 7, now: datetime | None = None)
     return {"path": snap, "bytes": os.path.getsize(snap)}
 
 
+def _delete_families(db: Session, parent: type, condition: object, children: tuple,
+                     counts: dict[str, int], batch_size: int = 400) -> int:
+    """限制单条 SQL 的规模。父子记录同事务删除，外键开启时也无需悬空引用。"""
+    total = 0
+    while True:
+        ids = list(db.scalars(select(parent.id).where(condition).order_by(parent.id).limit(batch_size)))
+        if not ids:
+            return total
+        for model, foreign_key, key in children:
+            deleted = db.execute(delete(model).where(foreign_key.in_(ids))).rowcount
+            if deleted:
+                counts[key] = counts.get(key, 0) + deleted
+        deleted = db.execute(delete(parent).where(parent.id.in_(ids))).rowcount
+        if deleted != len(ids):
+            raise RuntimeError(f"{parent.__tablename__} 清理期间发生并发变更")
+        total += deleted
+
+
+def _clean_articles(db: Session, counts: dict[str, int]) -> None:
+    now = datetime.now()
+    no_pan = or_(WechatArticle.pan_urls.is_(None), WechatArticle.pan_urls == "")
+    expired = or_(WechatArticle.created_at < now - timedelta(days=180),
+                  and_(no_pan, WechatArticle.created_at < now - timedelta(days=60)))
+    children = (
+        (WechatPanLink, WechatPanLink.article_id, "wechat_pan_links_orphan"),
+        (WechatRewrite, WechatRewrite.article_id, "wechat_rewrites_orphan"),
+        (WechatTrafficSample, WechatTrafficSample.article_id, "wechat_traffic_samples"),
+    )
+    count = _delete_families(db, WechatArticle, expired, children, counts)
+    if count:
+        counts["wechat_articles_tiered"] = count
+    # 兼容未开启外键的旧库中已经存在的孤儿行。
+    for model, fk, key in children:
+        orphaned = db.execute(delete(model).where(fk.not_in(select(WechatArticle.id)))
+                              .execution_options(synchronize_session=False)).rowcount
+        if orphaned:
+            counts[key] = counts.get(key, 0) + orphaned
+
+
 def cleanup_old_data(settings: Settings | None = None, db: Session | None = None) -> dict:
     """删除超过 `DATA_RETENTION_DAYS` 的旧数据,返回各表删除条数。`db` 供测试注入。"""
     settings = settings or get_settings()
@@ -169,49 +207,10 @@ def cleanup_old_data(settings: Settings | None = None, db: Session | None = None
             col_attr = getattr(model, col)
             threshold: object = cutoff.date().isoformat() if is_date else cutoff
             result[model.__tablename__] = db.execute(delete(model).where(col_attr < threshold)).rowcount
-        # 公众号文章分级清理:无盘链且超 60 天的删(选题时效已过),带盘链的保留 180 天(改写素材库)
-        try:
-            cutoff60 = datetime.now() - timedelta(days=60)
-            cutoff180 = datetime.now() - timedelta(days=180)
-            # pan_urls 早期建的表/历史行的这一列是 NULL(SQL 里 `"" = NULL` 与 `"" != NULL`
-            # 都不成立),两条谓词必须把 NULL 显式归到"无链"一侧,否则这批行**两张网都漏掉**、
-            # wechat_articles 无限增长。
-            no_pan = or_(WechatArticle.pan_urls.is_(None), WechatArticle.pan_urls == "")
-            with_pan = and_(WechatArticle.pan_urls.isnot(None), WechatArticle.pan_urls != "")
-            n60 = db.execute(delete(WechatArticle).where(
-                no_pan, WechatArticle.created_at < cutoff60)).rowcount
-            n180 = db.execute(delete(WechatArticle).where(
-                with_pan, WechatArticle.created_at < cutoff180)).rowcount
-            if n60 or n180:
-                result["wechat_articles_tiered"] = n60 + n180
-        except Exception:  # noqa: BLE001 - 分级清理失败不阻塞
-            logger.exception("公众号文章分级清理失败")
-
-        # 盘链归一化表孤儿行回收:wechat_pan_links 以 article_id 指向文章,分级清理删掉
-        # 旧文章后这些行会指向已不存在的文章,永久堆积(且共振查询命中幽灵链)。只删 article
-        # 已不存在的行——仍在保留期内的文章其链原样保留,不按 created_at 一刀切。
-        try:
-            live = select(WechatArticle.id).scalar_subquery()
-            n_orphan = db.execute(
-                delete(WechatPanLink).where(WechatPanLink.article_id.not_in(live))
-            ).rowcount
-            if n_orphan:
-                result["wechat_pan_links_orphan"] = n_orphan
-        except Exception:  # noqa: BLE001 - 孤儿回收失败不阻塞
-            logger.exception("盘链孤儿行回收失败")
-
-        # 改写稿孤儿行:上面分级清理删掉旧 WechatArticle 后,其 WechatRewrite(大 Text)
-        # 若 article 已不存在就成了指向空文章的孤儿(_TABLES 的 created_at 清理只兜住
-        # 超保留期的,近期被删文章的改写稿仍会堆积)。按 article_id 是否仍存活回收。
-        try:
-            live_articles = select(WechatArticle.id).scalar_subquery()
-            n_rw_orphan = db.execute(
-                delete(WechatRewrite).where(WechatRewrite.article_id.not_in(live_articles))
-            ).rowcount
-            if n_rw_orphan:
-                result["wechat_rewrites_orphan"] = n_rw_orphan
-        except Exception:  # noqa: BLE001 - 孤儿回收失败不阻塞
-            logger.exception("改写稿孤儿行回收失败")
+        result["hotspot_events"] = _delete_families(
+            db, HotspotEvent, HotspotEvent.last_seen < cutoff,
+            ((EventMembership, EventMembership.event_id, "event_memberships"),), result)
+        _clean_articles(db, result)
 
         # ---- 2026-10 新增的资源/线索表:按**性质分档**,不是一律用 30 天(2026-10-03 审计) ----
         # 这 7 张表此前**全都不在清理清单**(与 2026-09-22 审计补的那批同型问题复发)。
@@ -284,6 +283,10 @@ def cleanup_old_data(settings: Settings | None = None, db: Session | None = None
                 logger.exception("备份失败告警推送失败")
         result["retention_days"] = days
         return result
+    except Exception:
+        db.rollback()
+        logger.exception("数据清理失败，已回滚未提交的更改")
+        raise
     finally:
         if own_session:
             db.close()
