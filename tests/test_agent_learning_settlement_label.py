@@ -1,7 +1,7 @@
 """Agent 学习的**标签**:从"话题热不热"换成"资源真的传播开了没有"(2026-10-07)。
 
 ## 为什么改
-`HotspotSuggestion.repost_gain`(每晚 22:00 结算)= 发文后**全网新增的该文盘链数**,
+`HotspotSuggestion.repost_gain`(每晚 22:00 结算)= 后续引用同一资源的其他作者数,
 也就是"这条资源**真的被疯转了**没有" —— 比"关键词热度涨没涨"更接近拉新要的东西。
 **它一直在库里算着,却从没被回测用过**(只被结算端自己消费)。
 
@@ -253,3 +253,29 @@ def test_十个命中样本会把权重往上调(session, monkeypatch) -> None:
     assert out["backtested"] == 10 and out["hits"] == 10, out
     assert out["attributed"] == 10, out
     assert out["weights"]["velocity"] == 44, f"40 × 1.1(命中率高)应该到 44:{out['weights']}"
+
+
+def test_wait_for_post_push_sample(session, monkeypatch) -> None:
+    _push(session)
+    push = session.query(AgentPush).one()
+    pts = [(push.pushed_at - timedelta(hours=h), v) for h, v in [(2, 120), (1, 160)]]
+    _series(monkeypatch, [])
+    monkeypatch.setattr(al.repository, "weibo_heat_series", lambda *_: {NORM: pts})
+    assert al.backtest_and_learn(session, 1)["backtested"] == 0
+    pts.insert(0, (push.pushed_at + timedelta(hours=1), 400))
+    pts.append((push.pushed_at + timedelta(days=3), 20))
+    assert al.backtest_and_learn(session, 1)["hits"] == 1
+    assert al.backtest_and_learn(session, 1)["backtested"] == 0
+
+
+def test_learning_across_small_batches(session, monkeypatch) -> None:
+    _series(monkeypatch, [])
+    for batch in range(2):
+        for i in range(5):
+            _push(session, kw=f"批次{batch}样本{i}", repost=1, signals="增速+90%")
+        out = al.backtest_and_learn(session, 1)
+        assert out["weights"]["velocity"] == (40 if batch == 0 else 44)
+        assert out["attributed"] == 5
+    _push(session, kw="无信号", repost=1, signals="")
+    out = al.backtest_and_learn(session, 1)
+    assert out["attributed"] == 0 and out["weights"]["velocity"] == 44
