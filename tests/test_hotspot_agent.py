@@ -274,7 +274,7 @@ def test_mark_acted_api(session) -> None:
 
 
 def test_settle_suggestions_repost_gain(session) -> None:
-    """结算(去 dajiala 版):acted 建议按盘链归因到发文,repost_gain=发文后新增盘链记录数。"""
+    """结算(去 dajiala 版):acted 建议按盘链归因到发文,repost_gain=其他作者后续引用数。"""
     from app.db.models import WechatArticle, WechatPanLink
     from app.services.hotspot_agent import settle_suggestions
 
@@ -289,29 +289,23 @@ def test_settle_suggestions_repost_gain(session) -> None:
                                   link=link, acted=True, acted_at=now - dt.timedelta(hours=2)))
     session.commit()
 
-    # acted 之后全网出现 3 条该文盘链记录(被转载/扩散)
     for i in range(3):
-        session.add(WechatPanLink(user_id=1, article_id=71,
-                                  pan_url=f"https://pan.quark.cn/s/spread{i}",
-                                  created_at=now - dt.timedelta(hours=1)))
-    # acted 之前的 1 条不计入(基线=acted_at)
-    session.add(WechatPanLink(user_id=1, article_id=71,
-                              pan_url="https://pan.quark.cn/s/base",
-                              created_at=now - dt.timedelta(days=1)))
+        session.add(WechatPanLink(user_id=1, article_id=71, pan_url=f"other{i}", created_at=now))
     session.commit()
-
-    out = settle_suggestions(session, 1)
-    assert out["settled"] == 1
+    assert settle_suggestions(session, 1)["settled"] == 1
     row = session.scalars(select(HotspotSuggestion)).one()
-    assert row.article_id == 71 and row.repost_gain == 3 and row.settled_at is not None
+    assert row.article_id == 71 and row.repost_gain == 0 and row.settled_at is not None
 
-    # 重复结算:扩散继续增长则 gain 刷新
-    session.add(WechatPanLink(user_id=1, article_id=71,
-                              pan_url="https://pan.quark.cn/s/more",
-                              created_at=now))
+    for i, author in enumerate(["我", "甲", "甲", "乙", "丙", "丁", "戊"], 72):
+        url = link if i != 77 else link + "longer"
+        uid = 2 if i == 78 else 1
+        session.add(WechatArticle(id=i, user_id=uid, title=str(i), author=author,
+                                  url=f"https://mp.weixin.qq.com/s/{i}", pan_urls=url, created_at=now))
+        session.add(WechatPanLink(user_id=uid, article_id=i, pan_url=url, created_at=now))
     session.commit()
-    settle_suggestions(session, 1)
-    assert session.scalars(select(HotspotSuggestion)).one().repost_gain == 4
+    for _ in range(2):
+        settle_suggestions(session, 1)
+        assert row.article_id == 71 and row.repost_gain == 3
 
 
 def test_settle_prefers_article_after_baseline(session) -> None:
@@ -319,7 +313,7 @@ def test_settle_prefers_article_after_baseline(session) -> None:
 
     11 月实测:建议创建于 11-01,一条 10-29 的旧文章也含这条链 ⇒ 旧实现 `next(...)`
     取到旧文章,它的链记录全部早于 acted_at ⇒ 291 条已结算建议 `repost_gain` 全 0,
-    而同期全网新增 12,079 条链。判据:旧文章 = 0,新文章 = 1。
+    而同期全网新增 12,079 条链。新文章作为原文,不能统计为自身扩散。
     """
     from app.db.models import WechatArticle, WechatPanLink
     from app.services.hotspot_agent import settle_suggestions
@@ -350,7 +344,7 @@ def test_settle_prefers_article_after_baseline(session) -> None:
     sug = session.scalars(select(HotspotSuggestion)).one()
     assert out["settled"] == 1
     assert sug.article_id == 92, "必须选基线之后的那篇,不是最早的那篇"
-    assert sug.repost_gain == 1
+    assert sug.repost_gain == 0
 
 
 def test_settle_flags_all_zero_while_links_are_growing(session) -> None:

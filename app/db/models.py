@@ -420,7 +420,7 @@ class HotspotSuggestion(Base):
     article_id: Mapped[int | None] = mapped_column(Integer, nullable=True)  # 结算归因的发文(按盘链精确匹配)
     reads_gain: Mapped[int] = mapped_column(Integer, default=0)   # 阅读数×30%**预估拉新量**(2026-10-04 复活:
                                                                   # 微信读书列表接口带精确 readNum;需求侧预估,非实收)
-    repost_gain: Mapped[int] = mapped_column(Integer, default=0)  # 盘链扩散增量:发文后全网新增的该文盘链记录数(免费自动,2026-09-29 起=结算主信号)
+    repost_gain: Mapped[int] = mapped_column(Integer, default=0)  # 盘链扩散:其他作者后续引用同一资源的去重人数
     settled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # 最近一次结算时间
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
 

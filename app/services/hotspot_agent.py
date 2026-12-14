@@ -18,7 +18,7 @@ LLM 只负责选题发散,不参与排序——可解释、可回测、可调权
 推送带建议 [#id],运营一键标记「已发」(acted)后,该建议 + **结算信号**才构成
 "预测→下注→结算"学习样本。⚠️ **结算信号 2026-09-29 已改道**(2026-10-03 更正此处旧注释):
 原写"夸克 save_pv",但夸克官方「分享管理」不提供链接级转存数,采集链已休眠;
-现在用 **`repost_gain`**(发文后全网新增的该文盘链记录数 = 资源被疯转 = 需求被反复验证),
+现在用 **`repost_gain`**(其他作者后续引用同一资源的去重人数),
 总账对账走 `pan_recruit_weekly`(方案B 人工周录)。见 `settle_suggestions` 的 docstring。
 每天推送额度默认 top3,其余落库备选。
 
@@ -1842,8 +1842,7 @@ def _article_covers_link(art: WechatArticle, link: str) -> bool:
 
 
 def _link_aliases(db: Session, user_id: int, link: str, days: int = 180) -> set[str]:
-    """同一条资源在我们库里的**链族**:凡包含 `link` 的发文,其 `pan_urls ∪ my_pan_urls`
-    全收进来(源链与我方链在同一行上并存,那一行就是它们"是同一份资源"的证据)。
+    """同一条资源在我们库里的**链族**:只接受精确匹配且一对一的源链和我方链。
 
     只用于「算不算同一份资源」(自动归因/是否再搬),**不用于给客户出链**。
     查库失败返回空集 —— 归因退化成旧口径(精确匹配),不许让归因失败把结算整轮打挂。
@@ -1861,10 +1860,10 @@ def _link_aliases(db: Session, user_id: int, link: str, days: int = 180) -> set[
         return set()
     out: set[str] = set()
     for a in rows:
-        for x in ((a.my_pan_urls or "") + "\n" + (a.pan_urls or "")).splitlines():
-            x = x.strip()
-            if x:
-                out.add(x)
+        sources = {x.strip() for x in (a.pan_urls or "").splitlines() if x.strip()}
+        own = {x.strip() for x in (a.my_pan_urls or "").splitlines() if x.strip()}
+        if len(sources) == len(own) == 1 and link in sources | own:
+            out.update(sources | own)
     return out
 
 
@@ -1926,7 +1925,7 @@ def _auto_mark_acted(db: Session, user_id: int) -> int:
         return 0
     articles = db.scalars(select(WechatArticle).where(
         WechatArticle.user_id == user_id,
-        WechatArticle.created_at >= cutoff)).all()
+        WechatArticle.created_at >= cutoff).order_by(WechatArticle.created_at, WechatArticle.id)).all()
     marked = 0
     _alias_cache: dict[str, set[str]] = {}
     for sug in pending:
@@ -1951,6 +1950,29 @@ def _auto_mark_acted(db: Session, user_id: int) -> int:
     return marked
 
 
+def _attributed_article(candidates: list[WechatArticle], article_id: int | None,
+                        baseline: datetime) -> WechatArticle | None:
+    """首次优先选执行后的首篇,允许手工补录。后续结算保持原文不漂移。"""
+    if article_id is not None:
+        return next((a for a in candidates if a.id == article_id), None)
+    after = [a for a in candidates if a.created_at >= baseline]
+    return min(after or candidates, key=lambda a: (a.created_at, a.id))
+
+
+def _count_references(db: Session, user_id: int, original: WechatArticle,
+                      baseline: datetime, links: set[str]) -> int:
+    """按文章、作者去重。用文章时间过滤补录的旧文,同时排除同名作者。"""
+    from app.db.models import WechatPanLink
+
+    since = max(baseline, original.created_at)
+    authors = db.scalars(select(WechatArticle.author).join(
+        WechatPanLink, WechatPanLink.article_id == WechatArticle.id).where(
+        WechatArticle.user_id == user_id, WechatPanLink.user_id == user_id,
+        WechatArticle.id != original.id, WechatArticle.created_at >= since,
+        WechatPanLink.created_at >= since, WechatPanLink.pan_url.in_(links)))
+    return len({a.strip() for a in authors if a and a.strip()} - {(original.author or "").strip()})
+
+
 def settle_suggestions(db: Session, user_id: int) -> dict:
     """结算已发建议的效果(v5 结算端,2026-09-29 去 dajiala 版)。
 
@@ -1959,8 +1981,7 @@ def settle_suggestions(db: Session, user_id: int) -> dict:
       (2026-11-30:转存断档期建议是源链、发文贴的是我方链,只认字符串会把真归因判丢;
       `_link_aliases` 以"同一篇文章里两链并存"为证据)。
       ⚠️ **标题级模糊不做** —— 结算样本宁少不脏(可能挂到同名不同资源)。
-    - repost_gain = 发文后(acted_at 起)全网新增的该文盘链记录数(wechat_pan_links
-      随时间增长 = 资源被疯转 = 需求被反复验证)——**结算主信号**;
+    - repost_gain = 其他作者在原文和执行基线之后引用同一资源的人数,按作者去重。
     - **reads_gain 已复活**(2026-10-04):当初停用是因为"dajiala 放弃后无免费阅读数源",
       而现在**有了** —— 微信读书列表接口带精确 `readNum`,列表额度轮转也修好了。
       口径:走 `conversion` 单一事实源(**公众号第一原则 = 阅读数 × 30%**)。
@@ -1975,6 +1996,7 @@ def settle_suggestions(db: Session, user_id: int) -> dict:
 
     auto = _auto_mark_acted(db, user_id)
     if auto:
+        db.flush()  # 生产会话关闭 autoflush,本轮自动标记也要参与结算
         logger.info("建议执行自动归因 user=%s:新增 acted=%s(发文数据反推,无需人工标记)", user_id, auto)
 
     rows = db.scalars(select(HotspotSuggestion).where(
@@ -1997,21 +2019,12 @@ def settle_suggestions(db: Session, user_id: int) -> dict:
         if not cands:
             continue          # 还没归因到发文,等下一轮(发文后录入即自动接上)
         baseline = sug.acted_at or sug.created_at
-        #: ★ 2026-11-28 修:同一条盘链会被**旧文章**和**新文章**同时覆盖。
-        #: 11 月实测:建议创建于 11-01,而一条 10-29 的旧文章也含这条链 ⇒ 原来的
-        #: `next(...)` 取到旧文章,它的链记录全部早于基线 ⇒ 291 条已结算建议的
-        #: `repost_gain` **全是 0**,同期 `wechat_pan_links` 却新增 12,079 条。
-        #: ⇒ 先找**基线之后**的文章(那才可能是这次动作/扩散的产物);只有一篇旧文章
-        #: 覆盖时再退回去 —— 兼容"文章先发、事后补 acted"的手工场景(测试钉住了它)。
-        after = [a for a in cands
-                 if a.created_at and baseline and a.created_at >= baseline]
-        art = min(after or cands, key=lambda a: a.created_at or datetime.max)
+        art = _attributed_article(cands, sug.article_id, baseline)
+        if art is None:
+            continue  # 原文已离开观察窗口,保留已有结算,不能把转载当成新原文
         sug.article_id = art.id
-        repost = db.scalar(select(func.count(WechatPanLink.id)).where(
-            WechatPanLink.user_id == user_id,
-            WechatPanLink.article_id == art.id,
-            WechatPanLink.created_at >= baseline)) or 0
-        sug.repost_gain = int(repost)
+        repost = _count_references(db, user_id, art, baseline, aliases | {sug.link})
+        sug.repost_gain = repost
         # **reads_gain 复活**(2026-10-04):阅读数 × 30%(公众号第一原则,走 conversion)。
         # ⚠️ `read_num <= 0` 保持原值不动 —— 0 是"这一轮没采到"(列表额度轮转),
         #    不是"没人读";写成 0 会让"没采样"和"热度为零"混成一样(本仓的老毛病)。
