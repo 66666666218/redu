@@ -244,3 +244,57 @@ class TestHalfOpenProbe:
         second = wb.blocked_until(session, 1, wb.SCOPE_APP_LIST)
         second_min = (second - datetime.now()).total_seconds() / 60
         assert second_min > 55, f"第二次探测失败应退避到 60 分钟,实际 {second_min:.1f}"
+
+
+class TestEscalationAcrossCallKinds:
+    """★★ 2026-12-14:递进退避**不许被"非探测失败清零计数"绕过**。
+
+    旧逻辑:探测失败递进(30/60/…)、非探测失败"算新故障,计数清零"。
+    监听轮里两类调用**交替出现**(首号探测、窗口外/熔断中走非探测),
+    非探测失败把探测攒起来的计数清回 0 ⇒ 冷静期永远 30 分钟循环。
+    12-11→12-14 实测三天:两个号 `app_list` 每 30 分钟被重新记挡,
+    -2041 在持续骚扰下三天没恢复(成功铸出的新 token 立刻仍 -2041)。
+    ⇒ 现在只有**成功**才复位;额度失败无论哪条路都递进。
+    """
+
+    @staticmethod
+    def _boom() -> None:
+        raise RuntimeError("微信读书错误 code=-2041:列表预算耗尽")
+
+    def test_非探测额度失败也递进不清零(self, session, monkeypatch) -> None:
+        from datetime import datetime
+
+        from sqlalchemy import select
+
+        from app.db.models import SystemConfig
+
+        with pytest.raises(RuntimeError):
+            _call(session, self._boom, allow_probe=False)
+        first = wb.blocked_until(session, 1, wb.SCOPE_APP_LIST)
+        assert first is not None
+        #: 把熔断拨到"已过期",模拟冷静期自然走完(**不动**失败计数)
+        key = wb._BLOCK_KEY.format(uid=1, scope=wb.SCOPE_APP_LIST)
+        cfg = session.scalar(select(SystemConfig).where(SystemConfig.key == key))
+        cfg.value = datetime(2020, 1, 1).isoformat()
+        session.commit()
+        monkeypatch.setattr(wb, "blocked_until", lambda *a, **k: None)  # 读到"没在熔断"
+        with pytest.raises(RuntimeError):
+            _call(session, self._boom, allow_probe=False)
+        monkeypatch.undo()                      # 清掉桩才能读到刚写入的真实值
+        second = wb.blocked_until(session, 1, wb.SCOPE_APP_LIST)
+        second_min = (second - datetime.now()).total_seconds() / 60
+        assert second_min > 55, f"第二次失败应退避到 60 分钟,实际 {second_min:.1f}"
+
+    def test_成功调用把计数复位(self, session, monkeypatch) -> None:
+        from datetime import datetime
+
+        with pytest.raises(RuntimeError):
+            _call(session, self._boom, allow_probe=False)
+        monkeypatch.setattr(wb, "blocked_until", lambda *a, **k: None)
+        _call(session, lambda: ["ok"], allow_probe=False)          # 成功 ⇒ 复位
+        monkeypatch.undo()
+        with pytest.raises(RuntimeError):
+            _call(session, self._boom, allow_probe=False)
+        again = wb.blocked_until(session, 1, wb.SCOPE_APP_LIST)
+        again_min = (again - datetime.now()).total_seconds() / 60
+        assert 25 <= again_min <= 35, f"复位后首次失败应回到 30 分钟,实际 {again_min:.1f}"

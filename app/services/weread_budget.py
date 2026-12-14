@@ -245,24 +245,24 @@ def call(session: Session, user_id: int, fn: Callable[[], Any], *,
         out = fn()
     except BaseException as exc:
         if is_quota_error(exc):
-            if probing:
-                #: ★ **连续探测失败要退避**(2026-10-19):否则 10 分钟一次的探针
-                #: 每次都把熔断重置成 30 分钟 ⇒ 闸门永远不自然到期,App 路整天 `app=0`。
-                fails = _bump_probe_fail(session, user_id, scope)
-                block_min = min(
-                    max(block_min, DEFAULT_BLOCK_MIN * (2 ** min(fails - 1, 4))), 360)
-                logger.warning("微信读书额度探测连续失败 %d 次[%s] ⇒ 冷静 %d 分钟",
-                               fails, scope, block_min)
-            else:
-                #: 非探测路径撞到额度 ⇒ 这是一段新故障,计数从 0 开始。
-                _bump_probe_fail(session, user_id, scope, reset=True)
+            #: ★★ 2026-12-14:探测/非探测失败**计入同一个递进计数**(旧逻辑分两支:
+            #: 探测失败退避、非探测失败"算新故障,计数清零"—— 监听轮里两类调用**交替出现**,
+            #: 非探测失败把探测攒起来的退避清回 30 分钟 ⇒ 冷静期**永远在 30 分钟循环**,
+            #: 递进退避永远不生效。12-11→12-14 实测三天:两个号 app_list 每 30 分钟被重新
+            #: 记一次挡,额度窗口在持续骚扰下没机会恢复。现在只有**成功**才复位(见 else),
+            #: 连续额度失败按 30/60/120/240/360 分钟退避(封顶 6h,半开探测保留恢复口)。
+            fails = _bump_probe_fail(session, user_id, scope)
+            block_min = min(
+                max(block_min, DEFAULT_BLOCK_MIN * (2 ** min(fails - 1, 4))), 360)
+            logger.warning("微信读书额度连续被挡第 %d 次[%s](%s)⇒ 冷静 %d 分钟",
+                           fails, scope, str(exc)[:70], block_min)
             note_blocked(session, user_id, why=f"{what}:{exc}", minutes=block_min,
                          scope=scope)
         raise
     else:
+        #: ★ **成功 ⇒ 计数复位**(探测路顺带立刻解除熔断:挡是时限性的,不必白等满冷静期)
+        _bump_probe_fail(session, user_id, scope, reset=True)
         if probing:
-            # 探测成功 ⇒ **立刻解除熔断**:挡是时限性的,不必让所有人白等满冷静期
-            _bump_probe_fail(session, user_id, scope, reset=True)
             clear(session, user_id, scope)
             logger.info("微信读书额度熔断[%s]经半开探测**已恢复** ⇒ 解除熔断", scope)
         return out
