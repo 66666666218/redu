@@ -737,12 +737,21 @@ python scripts/wemp_cred.py --check          # 以后想确认还能不能用
 >   → 容器内 `note_relogin` 清池 → 云端单发验收);
 > · `tools/push_cookie_to_cloud.py` —— 微博等凭据推云(ssh stdin → 云端 `set_cookie` + 单发验证;
 >   两端加密 key 不一致 ⇒ 密文不可搬运,必须容器内明文写)。
+> · **`tools/xhs_session_sentinel.py`(2026-12-14,常驻哨兵)** —— schtasks
+>   `RedianXhsSessionSentinel` 每 20 分钟跑:探 9223 的 context 级 cookie(**web_session
+>   是 httpOnly,`document.cookie` 看不到**);出登录墙自动推管理群叫人扫码;**扫完码
+>   自动跑三步同步**(刷新会话档→写回本机库→`xhs_sync_cloud.py`)并回报结果。
+>   状态机落盘 `data/xhs_session_sentinel_state.json`(wall 期间不重复推)。
+>   ⚠️ 与 `tools/xhs_session_watch.py`(10-12 的零请求对照实验工具)不是一回事。
 > **如实的边界(预期管理)**:
 > · **抖音**:verify_check 周期不可根除(协议形状+机房 IP),靠验证闸自动冷却自愈,断日产出为 0;
 >   住宅隧道代理「后面买」,买好后填 `DOUYIN_SEARCH_PROXY_URL` 即用(接线已留)。
 > · **小红书**:461/滑块一来云端**无法自救**(无浏览器过不了验证)⇒ 恢复流程永远是
 >   本机 `python tools/xhs_pass_captcha.py --refresh-first`(过滑块)→ 写回凭据
 >   (`data/_xhs_writeback_live.py` + `data/_xhs_refresh_session_file.py`)→ `python tools/xhs_sync_cloud.py`,三条命令。
+>   ★ **会话彻底过期(登录墙)是扫码才能修的**(服务端主动吊销,页面挂着不续——12-12~14 实测);
+>   哨兵(`RedianXhsSessionSentinel`,每 20 分钟)把「发现→叫人→扫完自动同步」闭环了,
+>   人工只剩扫码一下。
 > · **微博凭据**:本机家宽铸的 cookie 配云端机房出口可能被踢,推完单发验证;失败则要在云端重新登录。
 
 #### 4j.2 ★★ 2026-12-08:抖音/小红书**协议路整体上云**
