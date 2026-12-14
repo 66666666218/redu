@@ -1094,6 +1094,17 @@ def presence_tick(settings=None, platforms: list[str] | None = None,
                 out = probe(db, uid, settings=settings,
                             platforms=(platforms if platforms is not None
                                        else browser_platforms_of(settings)))
+                #: ★★ **无词表的租户写 skipped,不冒充 success**(2026-12-14)。
+                #: 双链回云端后云端有 uid1-5 五个用户,而资源词表只有 uid1 有 ——
+                #: uid2-5 的 `probe` 返回 `empty`,过去照写 `success「平台0 命中0」`:
+                #: 两天 144 条**假绿**(10:35 验收时 180 轮 success 的水分),把"链活着"
+                #: 与"链空转"混成同一形状。写 `skipped` 并说清原因 —— 可见、不假绿、
+                #: 也不违反"静默跳过=假成功"母题(与 12-08 抖音"无凭据不写 success 行"同一族)。
+                if out.get("status") == "empty":
+                    _record_run(db, uid, kind, "skipped",
+                                "词表空(该租户没有资源名)⇒ 本轮无词可探,非故障")
+                    db.commit()
+                    continue
                 items = out.get("items") or []
                 total += len(items)
                 # **配上了就自动转存**(2026-10-04 用户口径)。放在 push 之前,

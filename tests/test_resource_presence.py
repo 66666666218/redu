@@ -1173,3 +1173,49 @@ def test_对标账号与对标数据取同一条_且取指标最全的(session, 
     it = out["items"][0]
     assert it["metrics"] == {"liked_count": 42, "view_count": 960}, it["metrics"]
     assert it["author"] == "乙号", f"账号必须和取到的那条数据同源,实际 {it['author']}"
+
+
+class TestEmptyTenantWritesSkipped:
+    """★★ 2026-12-14 双链回云端后:云端有 uid1-5 五个用户,但**资源词表只有 uid1 有**
+    ⇒ uid2-5 的 `probe` 返回 `empty`,过去照写 `success「平台0 命中0」` —— 两天 144 条
+    **假绿**(180 轮 success 的大半是水分),把「链活着」与「链空转」混成同一形状。
+    ⇒ 现在写 `skipped` 并说清原因:可见、不假绿、也不违反「静默跳过=假成功」母题。"""
+
+    def _two_users(self, session):
+        session.add(User(id=2, username="u2", email="u2@b.c", password_hash="x", enabled=True))
+        session.commit()
+
+    def test_无词表用户写skipped不写success(self, session, monkeypatch) -> None:
+        self._two_users(session)
+        #: ⚠️ presence_tick 读的是 `get_session_local()`(另一个库)⇒ 必须把它指到 fixture 库,
+        #: 否则循环 0 个用户、probe/record 一次都不执行(空循环 = 测试什么都没测到)。
+        engine = session.get_bind()
+        #: ⚠️ presence_tick 是 `from app.db import get_session_local`(**包命名空间**)
+        monkeypatch.setattr("app.db.get_session_local",
+                            lambda: sessionmaker(bind=engine, autoflush=False, expire_on_commit=False))
+        #: uid2 没有任何资源词(库为空)⇒ probe 走 empty
+        seen: list[tuple] = []
+        monkeypatch.setattr("app.services.tenant_base._record_run",
+                            lambda db, uid, kind, status, detail: seen.append((uid, status, detail)))
+        n = rp.presence_tick(_S(), platforms=["tieba"], kind="resource_presence")
+        assert n == 0
+        by_user = {uid: (st, d) for uid, st, d in seen}
+        assert by_user[2][0] == "skipped", by_user
+        assert "词表空" in by_user[2][1], by_user
+        #: uid1 同样没有词(库空)⇒ 也写 skipped —— 空转显形不分租户
+        assert by_user[1][0] == "skipped", by_user
+
+    def test_有词表用户照旧写success(self, session, monkeypatch) -> None:
+        #: 词表直接钉住(_mk_library 只造 1 号同发,过不了 resonance 的 ≥2 门槛——
+        #: 这条用例的焦点是 tick 的**写行行为**,不是词表逻辑)
+        monkeypatch.setattr(rp, "library_names", lambda sess, uid, top=3: ["某资源"])
+        engine = session.get_bind()
+        monkeypatch.setattr("app.db.get_session_local",
+                            lambda: sessionmaker(bind=engine, autoflush=False, expire_on_commit=False))
+        seen: list[tuple] = []
+        monkeypatch.setattr("app.services.tenant_base._record_run",
+                            lambda db, uid, kind, status, detail: seen.append((uid, status, detail)))
+        monkeypatch.setattr("app.db.database.commit_with_lock_report", lambda db, *a, **k: None)
+        monkeypatch.setattr(rp, "_crawl_platform", lambda plat, names, session=None: [])
+        rp.presence_tick(_S(), platforms=["tieba"], kind="resource_presence")
+        assert seen and seen[0][1] == "success", seen
