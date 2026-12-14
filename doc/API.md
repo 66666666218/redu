@@ -1221,10 +1221,12 @@
 
 **响应示例 (200)**
 ```json
-{ "status": "ok", "id": 1, "week_start": "2026-09-22", "recruits": 60,
+{ "status": "ok", "id": 1, "week_start": "2026-09-21", "recruits": 60,
   "channels": { "douyin": 42, "wechat": 18 } }
 ```
 
+> 2026-12-14 调整。`week_start` 接受所在周任意日期，POST 统一返回该周周一。同周重录覆盖，列表保留历史原始日期便于核对。
+> 同周有多条历史记录时禁止覆盖，返回 HTTP 409，例如 `{"detail":"2026-09-21 所在周有多条历史记录，请先核对周录"}`。
 > **`channels` 是分渠道明细**(2026-10-03 用户口径:"我只能给你我的",且要**分渠道**给)——
 > 只有分开录,才能分别对账抖音/公众号两条链;**给了明细就以明细之和为准**,
 > 免得总数与明细打架。只传 `recruits` 仍按总量录(向后兼容)。
@@ -1243,15 +1245,16 @@
 - **接口名称**: 系统侧线索量级 vs 人工周录真值(按周并排)
 - **请求方式**: GET
 - **URL 路径**: `/api/hotspot/leads/settlement?weeks=8`(weeks 1~26)
+- 2026-12-14 新增 `record_conflict`。同周多条记录时为 `true`，`recorded_total` 返回 `null`，不计入已对账周数。
 - **权限**: 登录用户
 
 **响应示例 (200)**
 ```json
 {
   "weeks": [
-    { "week_start": "2026-09-29", "leads": 13, "share_total": 4123, "estimated": 2886.1,
+    { "week_start": "2026-09-28", "leads": 13, "share_total": 4123, "estimated": 2886.1,
       "recorded_total": 60, "recorded_channels": { "douyin": 42, "wechat": 18 },
-      "has_record": true }
+      "has_record": true, "record_conflict": false }
   ],
   "authors": [
     { "author": "籽***", "leads": 5, "share_total": 812, "estimated": 568.4 }

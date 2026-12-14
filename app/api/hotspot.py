@@ -7,12 +7,13 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user
 from app.db import get_db
 from app.db.models import HotspotSuggestion, PanRecruitWeekly, User
-from app.services import hotspot_agent
+from app.services import hotspot_agent, recruit_week
 
 router = APIRouter()
 
@@ -39,7 +40,7 @@ class ActedIn(BaseModel):
 
 
 class RecruitIn(BaseModel):
-    week_start: str          # 统计周期起始日 YYYY-MM-DD(默认按拉新后台口径,一般周一)
+    week_start: str          # 所在周任意日期 YYYY-MM-DD，按周一归档
     recruits: int
     # **分渠道明细**(2026-10-03 用户口径:"我只能给你我的",且要分渠道):
     # 如 `{"douyin": 42, "wechat": 18}`。只有分开录,才能分别对账两条链;
@@ -158,17 +159,21 @@ def upsert_recruit(payload: RecruitIn, user: User = Depends(get_current_user),
     except ValueError as exc:
         raise HTTPException(400, "week_start 需为 YYYY-MM-DD") from exc
     chans = {str(k)[:16]: max(0, int(v)) for k, v in (payload.channels or {}).items()}
-    row = db.scalar(select(PanRecruitWeekly).where(
-        PanRecruitWeekly.user_id == user.id, PanRecruitWeekly.week_start == week))
-    if row is None:
-        row = PanRecruitWeekly(user_id=user.id, week_start=week)
-        db.add(row)
-    row.recruits = sum(chans.values()) if chans else max(0, payload.recruits)
-    row.channels = json.dumps(chans, ensure_ascii=False) if chans else ""
-    row.note = payload.note[:255]
-    db.commit()
-    return {"status": "ok", "id": row.id, "week_start": payload.week_start,
-            "recruits": row.recruits, "channels": chans}
+    try:
+        row = recruit_week.record(db, user.id, week.date(), payload.recruits, payload.note, chans)
+        result = {"status": "ok", "id": row.id, "week_start": row.week_start.date().isoformat(),
+                  "recruits": row.recruits, "channels": chans}
+        db.commit()
+        return result
+    except recruit_week.WeekConflict as exc:
+        db.rollback()
+        raise HTTPException(409, str(exc)) from exc
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "周录发生冲突，请刷新后重试") from exc
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise HTTPException(500, "周录保存失败") from exc
 
 
 @router.get("/api/hotspot/recruits")

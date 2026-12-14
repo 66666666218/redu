@@ -426,10 +426,10 @@ def test_recruits_upsert_and_list(session) -> None:
     upsert_recruit(p3, user=user, db=session)
     listing = list_recruits(limit=12, user=user, db=session)
     assert listing["total"] == 2
-    assert listing["list"][0]["week_start"] == "2026-09-29"
+    assert listing["list"][0]["week_start"] == "2026-09-28"
     weeks = {r["week_start"]: r["recruits"] for r in listing["list"]}
-    assert weeks["2026-09-22"] == 15
-    assert weeks["2026-09-29"] == 60                    # 42+18,不是传进来的 999
+    assert weeks["2026-09-21"] == 15
+    assert weeks["2026-09-28"] == 60                    # 42+18,不是传进来的 999
     assert listing["list"][0]["channels"] == {"douyin": 42, "wechat": 18}
 
 
@@ -1434,3 +1434,12 @@ def test_热点候选自带品类时不覆盖(session, monkeypatch, agent_env) -
 
     row = session.scalars(select(HotspotSuggestion)).one()
     assert row.category == "影视"
+
+
+def test_draft_route_delegates_to_hotspot_agent(session, monkeypatch) -> None:
+    from app.api.hotspot import suggestion_draft
+    from app.db.models import User
+    from app.services import hotspot_agent
+
+    monkeypatch.setattr(hotspot_agent, "generate_draft", lambda db, uid, sid: {"id": sid, "user": uid})
+    assert suggestion_draft(7, User(id=1), session) == {"id": 7, "user": 1}

@@ -1,3 +1,4 @@
+- [2026-12-14 20:18] FIX: 周录、提醒与报表统一自然周，禁止覆盖同周历史冲突 (Files: app/api/hotspot.py, app/db/recruit_repository.py, app/services/recruit_week.py, app/services/lead_settlement.py, scripts/record_recruits.py, frontend/src/views/Suggestions.vue, tests/test_hotspot_agent.py, tests/test_lead_settlement.py, doc/API.md, CHANGELOG)
 - [2026-12-14 18:55] FIX: 区分作业成功、业务失败和空轮，保留未恢复的失败心跳 (Files: app/services/job_result.py, app/services/scheduler.py, app/services/remote_sync.py, app/services/remote_pull.py, tests/test_job_heartbeat.py, doc/architecture.md, CHANGELOG)
 - [2026-12-14 18:38] FIX: 同步窗口内文章补采读数与盘链，刷新事件增长率、复燃和成员快照 (Files: app/services/remote_sync.py, app/services/remote_pull.py, tests/test_remote_sync.py, tests/test_remote_pull.py, doc/architecture.md, CHANGELOG)
 - [2026-12-14 18:35] FIX: 批量索引事件成员，修正关闭自动刷新时的增长率、重复样本和跨平台首见时间 (Files: app/services/events.py, app/db/models.py, tests/test_events.py, doc/architecture.md, CHANGELOG)

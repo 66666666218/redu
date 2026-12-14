@@ -17,9 +17,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from sqlalchemy import select  # noqa: E402
+from sqlalchemy.orm import Session  # noqa: E402
 
 from app.db.database import get_session_local, init_db  # noqa: E402
 from app.db.models import PanRecruitWeekly  # noqa: E402
+from app.services.recruit_week import WeekConflict, record  # noqa: E402
 
 
 def main(argv: list[str]) -> int:
@@ -32,7 +34,16 @@ def main(argv: list[str]) -> int:
     if not argv:
         print(__doc__)
         return 1
-    db = get_session_local()()
+    with get_session_local()() as db:
+        try:
+            return _record_many(db, argv, note)
+        except Exception:
+            db.rollback()
+            print("周录保存或读取失败，请核对数据库状态", file=sys.stderr)
+            return 1
+
+
+def _record_many(db: Session, argv: list[str], note: str) -> int:
     hit, miss = [], []
     for arg in argv:
         week_s, _, num = arg.partition("=")
@@ -45,20 +56,16 @@ def main(argv: list[str]) -> int:
         if not num.isdigit():
             miss.append(f"{arg}(拉新数应为非负整数)")
             continue
-        row = db.scalar(select(PanRecruitWeekly).where(
-            PanRecruitWeekly.user_id == 1, PanRecruitWeekly.week_start == week))
-        if row is None:
-            row = PanRecruitWeekly(user_id=1, week_start=week)
-            db.add(row)
-        row.recruits = int(num)
-        if note:
-            row.note = note
-        hit.append(f"{week_s} 起的那周 → 拉新 {num}")
+        try:
+            row = record(db, 1, week.date(), int(num), note or None)
+        except WeekConflict as exc:
+            miss.append(str(exc))
+            continue
+        hit.append(f"{row.week_start.date()} 起的那周 → 拉新 {num}")
     db.commit()
     rows = db.scalars(select(PanRecruitWeekly).where(
         PanRecruitWeekly.user_id == 1).order_by(
         PanRecruitWeekly.week_start.desc()).limit(8)).all()
-    db.close()
     print("已记录:", "; ".join(hit) if hit else "(无)")
     if miss:
         print("没录入(检查格式):", "; ".join(miss))
@@ -68,7 +75,7 @@ def main(argv: list[str]) -> int:
         print(f"  {r.week_start.strftime('%Y-%m-%d')} 起: {r.recruits} 人"
               + (f" | {r.note}" if r.note else ""))
     print(f"  合计(近 {len(rows)} 周): {total}")
-    return 0
+    return 1 if miss else 0
 
 
 if __name__ == "__main__":

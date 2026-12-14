@@ -223,3 +223,33 @@ def test_weekly_report_includes_authors(session) -> None:
     assert rep["authors"] and rep["authors"][0]["author"] == "号甲"
     # 提示文案分两支(有周录 / 没有),但**两支都要讲清"预估转化是怎么来的"**
     assert "预估转化" in rep["note"]
+
+
+def test_natural_week_consistent_across_api_report_and_reminder(session) -> None:
+    from app.api.hotspot import RecruitIn, upsert_recruit
+
+    monday = _monday(1)
+    user = session.get(User, 1)
+    for offset in [1, 6]:
+        payload = RecruitIn(week_start=(monday + timedelta(days=offset)).isoformat(), recruits=60)
+        result = upsert_recruit(payload, user, session)
+        assert result["week_start"] == monday.isoformat()
+    assert session.query(PanRecruitWeekly).count() == 1
+    assert ls.weekly_report(session, 1, weeks=2)["weeks"][0]["recorded_total"] == 60
+    assert monday.isoformat() not in ls._missing_weeks(session, 1)
+
+
+def test_multiple_legacy_records_are_not_summed_or_overwritten(session) -> None:
+    from fastapi import HTTPException
+    from app.api.hotspot import RecruitIn, upsert_recruit
+
+    monday = datetime.combine(_monday(1), datetime.min.time())
+    for day in (1, 3):
+        session.add(PanRecruitWeekly(user_id=1, week_start=monday + timedelta(days=day), recruits=day))
+    session.commit()
+    report = ls.weekly_report(session, 1, weeks=2)["weeks"][0]
+    assert report["record_conflict"] and report["recorded_total"] is None
+    with pytest.raises(HTTPException) as error:
+        upsert_recruit(RecruitIn(week_start=monday.date().isoformat(), recruits=99), session.get(User, 1), session)
+    assert error.value.status_code == 409
+    assert sorted(r.recruits for r in session.query(PanRecruitWeekly)) == [1, 3]

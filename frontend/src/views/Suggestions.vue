@@ -8,7 +8,14 @@ const msg = ref('')
 const onlyActed = ref(false)
 const loading = ref(false)
 // 拉新周录表单
-const week = ref(new Date().toISOString().slice(0, 10))
+/** @param {Date} date 本地日历日期，避免凌晨跨到前一个 UTC 自然日。 */
+function mondayOf(date) {
+  const start = new Date(date)
+  start.setDate(start.getDate() - (start.getDay() + 6) % 7)
+  return [start.getFullYear(), start.getMonth() + 1, start.getDate()]
+    .map(value => String(value).padStart(2, '0')).join('-')
+}
+const week = ref(mondayOf(new Date()))
 const recruitsNum = ref('')
 const recruitNote = ref('')
 // **分渠道**(2026-10-03 用户口径:"我只能给你我的",且要分渠道给)——
@@ -82,7 +89,8 @@ async function saveRecruit() {
     msg.value = '拉新数需为非负整数(或填分渠道)'; return
   }
   try {
-    await api.recruitUpsert(week.value, total, recruitNote.value, channels)
+    const saved = await api.recruitUpsert(week.value, total, recruitNote.value, channels)
+    week.value = saved.week_start
     msg.value = Object.keys(channels).length
       ? `已记录 ${week.value} 起那周拉新:抖音 ${channels.douyin} / 公众号 ${channels.wechat}`
       : `已记录 ${week.value} 起那周拉新 ${total} 人`
@@ -170,7 +178,7 @@ onMounted(load)
     <h2 style="margin-top:28px">拉新周录(总账)</h2>
     <p class="muted">夸克官方不提供链接级转存统计(2026-09-29 确认)——每周从官方后台抄数录入。<b>填分渠道最好</b>:只有分开录,才能分别对账抖音/公众号两条链(两个都留空则按总量录)。</p>
     <div style="margin:10px 0;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-      <label>周起始 <input v-model="week" type="date"></label>
+      <label>所在周（按周一归档） <input v-model="week" type="date"></label>
       <label>抖音 <input v-model="dyNum" type="number" min="0" style="width:70px" placeholder="42"></label>
       <label>公众号 <input v-model="wxNum" type="number" min="0" style="width:70px" placeholder="18"></label>
       <label>或总量 <input v-model="recruitsNum" type="number" min="0" style="width:80px" placeholder="仅总量"></label>
@@ -213,7 +221,8 @@ onMounted(load)
           <td>{{ w.share_total }}</td>
           <td class="muted">≈{{ w.estimated }}</td>
           <td>
-            <span v-if="w.has_record">{{ w.recorded_total }}</span>
+            <span v-if="w.record_conflict">同周多条，请核对</span>
+            <span v-else-if="w.has_record">{{ w.recorded_total }}</span>
             <span v-else class="muted" style="font-size:12px">未录</span>
           </td>
           <td class="muted" style="font-size:12px">

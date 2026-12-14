@@ -24,6 +24,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.db.models import DouyinLead, PanRecruitWeekly, SystemConfig
+from app.services.recruit_week import monday
 from app.utils import get_logger
 
 logger = get_logger(__name__)
@@ -98,8 +99,8 @@ def author_ranking(db: Session, user_id: int, days: int = 30) -> list[dict]:
 def _missing_weeks(db: Session, user_id: int, weeks: int = 4) -> list[str]:
     """最近 `weeks` 个**已结束**的周里,哪些还没录(周一日期,倒序)。"""
     today = date.today()
-    this_monday = today - timedelta(days=today.weekday())
-    done = {r.week_start.date().isoformat() for r in db.scalars(
+    this_monday = monday(today)
+    done = {monday(r.week_start.date()).isoformat() for r in db.scalars(
         select(PanRecruitWeekly).where(PanRecruitWeekly.user_id == user_id)).all()}
     out: list[str] = []
     for i in range(1, weeks + 1):
@@ -180,7 +181,7 @@ def weekly_report(db: Session, user_id: int, weeks: int = 8) -> dict:
     `has_record=False` 的周**要明显区别对待**:那是"你还没录",不是"这周没拉新"。
     """
     today = date.today()
-    this_monday = today - timedelta(days=today.weekday())
+    this_monday = monday(today)
     start = this_monday - timedelta(weeks=max(1, weeks) - 1)
     coef = load_coefficients(db)
 
@@ -196,7 +197,7 @@ def weekly_report(db: Session, user_id: int, weeks: int = 8) -> dict:
             d = date.fromisoformat(str(fd))
         except (TypeError, ValueError):
             continue
-        wk = (d - timedelta(days=d.weekday())).isoformat()
+        wk = monday(d).isoformat()
         b = per_week.setdefault(wk, {"leads": 0, "share_total": 0})
         b["leads"] += int(n or 0)
         b["share_total"] += int(sc or 0)
@@ -204,19 +205,24 @@ def weekly_report(db: Session, user_id: int, weeks: int = 8) -> dict:
     rec_rows = db.scalars(select(PanRecruitWeekly).where(
         PanRecruitWeekly.user_id == user_id,
         PanRecruitWeekly.week_start >= datetime.combine(start, time.min))).all()
-    rec = {r.week_start.date().isoformat(): r for r in rec_rows}
+    rec: dict[str, list[PanRecruitWeekly]] = {}
+    for entry in rec_rows:
+        rec.setdefault(monday(entry.week_start.date()).isoformat(), []).append(entry)
 
     out: list[dict] = []
     for i in range(max(1, weeks)):
         wk = (start + timedelta(weeks=i)).isoformat()
         side = per_week.get(wk, {"leads": 0, "share_total": 0})
-        r = rec.get(wk)
+        entries = rec.get(wk, [])
+        conflict = len(entries) > 1
+        r = entries[0] if len(entries) == 1 else None
         out.append({
             "week_start": wk,
             "leads": side["leads"],
             "share_total": side["share_total"],
             "estimated": round(side["share_total"] * coef.get("douyin", 0.0), 1),
-            "recorded_total": (int(r.recruits) if r else 0),
+            "record_conflict": conflict,
+            "recorded_total": None if conflict else (int(r.recruits) if r else 0),
             "recorded_channels": _channels_of(r),
             "has_record": r is not None,
         })
