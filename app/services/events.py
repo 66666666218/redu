@@ -108,6 +108,20 @@ def _dice(grams_a: set[str], grams_b: set[str]) -> float:
     return 2 * len(grams_a & grams_b) / (len(grams_a) + len(grams_b))
 
 
+def _membership_index(db: Session, user_id: int, since: datetime) -> dict[tuple[int, str, str], EventMembership]:
+    """一次读取候选事件的成员。旧库同一键多行时取最近样本，不覆盖历史行。"""
+    stmt = select(EventMembership).join(HotspotEvent).where(
+        EventMembership.user_id == user_id, HotspotEvent.user_id == user_id,
+        HotspotEvent.last_seen >= since)
+    members: dict[tuple[int, str, str], EventMembership] = {}
+    for member in db.scalars(stmt):
+        key = (member.event_id, member.board, member.norm_title)
+        prior = members.get(key)
+        if not prior or (member.last_seen, member.id) > (prior.last_seen, prior.id):
+            members[key] = member
+    return members
+
+
 def assign_tick(db: Session, user_id: int, settings=None) -> dict:
     """归属一轮:扫近 24h 快照 → 归并到活跃事件/新建事件 → 刷新生命周期字段。"""
     settings = settings or get_settings()
@@ -145,7 +159,7 @@ def assign_tick(db: Session, user_id: int, settings=None) -> dict:
     by_exact_ended: dict[str, HotspotEvent] = {e.norm_title: e for e in ended_recent}
 
     created = merged = ended = 0
-    seen_pairs: set[tuple[int, str, str, datetime]] = set()  # (event_id, board, norm, ts)——同批同 norm 不同时刻的快照行都要计
+    members = _membership_index(db, user_id, now - timedelta(days=7))
 
     for board, (model, ts_col, title_col, value_col) in _TABLES.items():
         rows = db.scalars(select(model).where(
@@ -194,6 +208,9 @@ def assign_tick(db: Session, user_id: int, settings=None) -> dict:
                 created += 1
             else:
                 changed = False
+                if ts < ev.first_seen:
+                    ev.first_seen = ts
+                    changed = True
                 if ev.last_seen < ts:
                     ev.last_seen = ts
                     changed = True
@@ -209,16 +226,13 @@ def assign_tick(db: Session, user_id: int, settings=None) -> dict:
                 if changed:
                     merged += 1
 
-            pair = (ev.id, board, norm, ts)
-            if pair in seen_pairs:
-                continue
-            seen_pairs.add(pair)
-            m = db.scalar(select(EventMembership).where(
-                EventMembership.user_id == user_id, EventMembership.board == board,
-                EventMembership.norm_title == norm, EventMembership.event_id == ev.id))
+            key = (ev.id, board, norm)
+            m = members.get(key)
             if m is None:
-                db.add(EventMembership(user_id=user_id, board=board, norm_title=norm,
-                                       event_id=ev.id, latest_value=value, last_seen=ts))
+                m = EventMembership(user_id=user_id, board=board, norm_title=norm,
+                                    event_id=ev.id, latest_value=value, last_seen=ts)
+                db.add(m)
+                members[key] = m  # autoflush=False 时也对本轮后续快照可见
                 ev.sample_count = (ev.sample_count or 0) + 1
             elif ts > m.last_seen:
                 # 增长率:最近两次样本环比(事件级"当前增速"事实)
@@ -238,8 +252,7 @@ def assign_tick(db: Session, user_id: int, settings=None) -> dict:
         e.status, e.ended_at = "ended", now
         ended += 1
 
-    db.commit()
-    # 游标推进到本轮扫描起点+缓冲(用 commit 前的 now,保证严格单调)
+    # 游标与本轮写入同事务提交。
     payload = now.isoformat()
     if cursor_row:
         cursor_row.value = payload

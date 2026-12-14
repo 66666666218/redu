@@ -13,7 +13,7 @@ from app.db.models import (BaiduHotItem, HotspotEvent, WeiboHotItem, XianyuItem)
 def session():
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(engine)
-    db = sessionmaker(bind=engine)()
+    db = sessionmaker(bind=engine, autoflush=False)()
     db.add(__import__("app.db.models", fromlist=["User"]).User(id=1, username="a", email="a@b.c", password_hash="x"))
     db.commit()
     yield db
@@ -182,3 +182,31 @@ def test_last_growth_recorded(session):
     events.assign_tick(session, 1)
     ev = session.scalar(select(HotspotEvent))
     assert ev.last_growth == pytest.approx(0.6)
+
+
+def test_event_member_lookup_batched_and_time_range(session) -> None:
+    from sqlalchemy import event
+    from app.db.models import EventMembership
+    from app.services.events import assign_tick
+
+    now = datetime.now()
+    session.add_all(WeiboHotItem(user_id=1, title="市场开幕", rank=1, heat=1000 + i,
+                                captured_at=now - timedelta(seconds=101 - i)) for i in range(100))
+    session.add(BaiduHotItem(user_id=1, title="市场开幕", rank=2, heat=30,
+                             captured_at=now - timedelta(hours=3)))
+    session.commit()
+    queries = []
+
+    def track(conn, cursor, statement: str, *args) -> None:
+        if statement.startswith("SELECT") and "FROM event_memberships" in statement:
+            queries.append(statement)
+
+    event.listen(session.get_bind(), "before_cursor_execute", track)
+    for _ in range(2):
+        assign_tick(session, 1)
+    assert len(queries) <= 2
+    assert len(session.scalars(select(EventMembership)).all()) == 2
+    ev = session.scalars(select(HotspotEvent)).one()
+    assert ev.first_seen == now - timedelta(hours=3)
+    assert ev.last_seen == now - timedelta(seconds=2)
+    assert ev.sample_count == 101

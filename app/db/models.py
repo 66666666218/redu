@@ -1302,6 +1302,8 @@ class EventMembership(Base):
     """事件成员映射:(板块, 规范化标题) → 事件。不改五张平台老表结构。"""
 
     __tablename__ = "event_memberships"
+    __table_args__ = (UniqueConstraint("user_id", "event_id", "board", "norm_title",
+                                       name="uq_event_member_identity"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
