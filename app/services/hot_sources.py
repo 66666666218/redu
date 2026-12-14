@@ -42,6 +42,42 @@ _UA = CHROME_WINDOWS
 #: 测试里会把它关掉 —— 那种用例本该**只**验证"业务码当错误",不该偷偷发真请求。
 PLAIN_FALLBACK_ENABLED = True
 
+#: ★ **死源自动隔离**(2026-12-14):一个源**连续**失败 ≥`_QUAR_AFTER_FAILS` 轮 ⇒
+#: 隔离 `_QUAR_HOURS` 小时(期间**不发请求**、也不把整轮记成 partial)。
+#: 动机(freebuf 12-12 10:06 起死源):每 tick 都撞同一个死源 ⇒ 12-13/14 两天
+#: **每天 120 轮全 partial** —— partial 本该是"部分源抖动"的信号,被死源赖着不走
+#: 就成了常态噪音,真实健康被淹没(「1 个源死」与「60 个源死」读数长得一样)。
+#: 隔离期到点自动放出一轮:成功 ⇒ 解除;再失败 ⇒ 立即重新隔离(计数不清)。
+#: 计数与期限存 `system_config`(**跨重启**;与额度熔断同一教训:只存内存 = 多进程失忆)。
+_QUAR_KEY = "hot_source_quarantine"
+_QUAR_AFTER_FAILS = 6      # 每小时一轮 ⇒ 连挂 ~6 小时才隔离;间歇抖动不隔离
+_QUAR_HOURS = 24
+
+
+def _quar_load(session) -> dict:
+    """读隔离状态 `{sid: {"fails": n, "until": iso|""}}`;读不到当空(别让采集停摆)。"""
+    from app.db.models import SystemConfig
+
+    try:
+        row = session.scalar(select(SystemConfig).where(SystemConfig.key == _QUAR_KEY))
+        got = json.loads(str(row.value or "") or "{}") if row else {}
+        return got if isinstance(got, dict) else {}
+    except Exception:  # noqa: BLE001 - 状态读不出来就当没隔离,采集照跑
+        logger.debug("热榜隔离状态读取失败", exc_info=True)
+        return {}
+
+
+def _quar_save(session, state: dict) -> None:
+    from app.db.models import SystemConfig
+
+    blob = json.dumps(state, ensure_ascii=False, sort_keys=True)
+    row = session.scalar(select(SystemConfig).where(SystemConfig.key == _QUAR_KEY))
+    if row:
+        row.value = blob
+    else:
+        session.add(SystemConfig(key=_QUAR_KEY, value=blob))
+    session.commit()
+
 
 class HotSourceError(Exception):
     """热榜源异常(网络/解析/上游变更)。"""
@@ -845,6 +881,7 @@ def collect_hot_sources(session, user_id: int, sources: list[str] | None = None,
     from app.db.models import HotSourceItem
 
     ok = failed = items = 0
+    quar_skipped = 0
     #: **失败源必须带名字进运行记录**(2026-10-10)。为什么:`runs.detail` 原来只有计数
     #: (`ok=43 failed=1`),而 `logger.warning` 只写 stdout —— 本仓日志**不落盘**
     #: ⇒ 一个源间歇性挂掉时,**事后根本查不出是谁**(远程实测:7:05~17:05 连续 8 轮
@@ -855,9 +892,22 @@ def collect_hot_sources(session, user_id: int, sources: list[str] | None = None,
     #: ⚠️ 不共享的话每行走模型默认值 `datetime.now`,**同一批里每行微秒都不同**,
     #: "这一轮采到了什么"就**查不出来**(热榜卡因此被迫去猜,我两版都踩过)。
     from datetime import datetime as _dt
+    from datetime import timedelta as _td
 
     batch_ts = _dt.now()
+    quar = _quar_load(session)
+    quar_dirty = False
     for sid in (sources or list(SOURCES)):
+        q = quar.get(sid) or {}
+        #: ★ 隔离中的源:**不发请求也不记失败**(见 `_QUAR_KEY` 那段)。期限过了照常试。
+        _until = str(q.get("until") or "")
+        if _until:
+            try:
+                if _dt.fromisoformat(_until) > batch_ts:
+                    quar_skipped += 1
+                    continue
+            except ValueError:
+                pass                                  # 期限值坏了 = 没隔离,照常试
         try:
             rows = fetch_hot(sid, limit=limit)
         except HotSourceError as exc:
@@ -865,7 +915,20 @@ def collect_hot_sources(session, user_id: int, sources: list[str] | None = None,
             logger.warning("热榜源[%s]采集失败:%s", sid, str(exc)[:100])
             if len(fail_note) < 4:                       # 带名字与原因(见上面那段注释)
                 fail_note.append(f"{sid}:{str(exc)[:50]}")
+            #: ★ 连续失败计数 + 到点隔离(见 `_QUAR_KEY` 那段)。成功会清计数(下面)。
+            _fails = int(q.get("fails") or 0) + 1
+            if _fails >= _QUAR_AFTER_FAILS:
+                quar[sid] = {"fails": _fails,
+                             "until": (batch_ts + _td(hours=_QUAR_HOURS)).isoformat(timespec="seconds")}
+                logger.warning("热榜源[%s]连续失败 %d 轮 ⇒ 隔离 %dh(到期自动放出)",
+                               sid, _fails, _QUAR_HOURS)
+            else:
+                quar[sid] = {"fails": _fails, "until": ""}
+            quar_dirty = True
             continue
+        #: 成功 ⇒ 清该源的失败计数/隔离(放回正常轮换)
+        if quar.pop(sid, None) is not None:
+            quar_dirty = True
         for it in rows:
             session.add(HotSourceItem(user_id=user_id, source=sid, rank=int(it.get("rank") or 0),
                                       title=str(it.get("title") or "")[:500],
@@ -885,7 +948,10 @@ def collect_hot_sources(session, user_id: int, sources: list[str] | None = None,
                                       captured_at=batch_ts))
         ok += 1
         items += len(rows)
-    return {"ok": ok, "failed": failed, "items": items, "fail_sources": fail_note}
+    if quar_dirty:
+        _quar_save(session, quar)
+    return {"ok": ok, "failed": failed, "items": items, "fail_sources": fail_note,
+            "quarantined": quar_skipped}
 
 
 def hot_source_tick_all_users(settings=None) -> int:
@@ -936,6 +1002,7 @@ def hot_source_tick_all_users(settings=None) -> int:
                             # 「failed=1」这种计数在事后**无法定位**,而失败只在 stdout 里留痕。
                             + (f" 失败源:{'、'.join(out['fail_sources'])[:240]}"
                                if out.get("fail_sources") else "")
+                            + (f" 隔离{out.get('quarantined')}源" if out.get("quarantined") else "")
                             + (f" viral={out['viral']}" if out.get("viral") else ""))
                 db.commit()
                 total += out["items"]

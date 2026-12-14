@@ -351,3 +351,65 @@ def test_未配专属群时回落总群() -> None:
     from app.services.feishu_client import webhook_for
 
     assert webhook_for(_S(), "multiplatform") == "https://hook/main"
+
+
+# ---------------------------------------------------------------- 死源自动隔离(2026-12-14)
+
+class TestQuarantine:
+    """★ 死源隔离:连续失败 ≥6 轮 ⇒ 隔离 24h,期间不发请求、不把整轮拖成 partial。
+
+    动机(freebuf 12-12 起死源):每 tick 都撞同一个死源 ⇒ 12-13/14 两天每天
+    120 轮全 partial —— 「1 个源死」与「60 个源死」在 runs 里长得一样,
+    真实健康被淹没。隔离期到点自动放出一轮:成功解除;再失败重新隔离。
+    """
+
+    @staticmethod
+    def _two_sources(monkeypatch, fail_first: str) -> None:
+        from app.services import hot_sources as hs
+
+        def _fake_fetch(sid, limit=30):
+            if sid == fail_first:
+                raise hs.HotSourceError(f"{sid} 挂了")
+            return [{"title": f"t-{sid}", "url": f"https://e.example/{sid}"}]
+
+        monkeypatch.setattr(hs, "fetch_hot", _fake_fetch)
+        return hs
+
+    def test_连续失败到阈值就隔离且不再记partial(self, session, monkeypatch) -> None:
+        hs = self._two_sources(monkeypatch, "dead")
+        #: 前 6 轮:第 6 轮触发隔离(那一轮本身仍记失败 —— 隔离从**下一轮**起跳过)
+        for _ in range(hs._QUAR_AFTER_FAILS):
+            hs.collect_hot_sources(session, 1, sources=["dead", "alive"])
+        out = hs.collect_hot_sources(session, 1, sources=["dead", "alive"])
+        assert out["failed"] == 0, f"隔离生效后不应再记失败:{out}"
+        assert out["quarantined"] == 1 and out["ok"] == 1
+        state = hs._quar_load(session)
+        assert state["dead"]["until"], "隔离期限必须落库(跨重启)"
+
+    def test_隔离期过了会放出_成功则解除(self, session, monkeypatch) -> None:
+        from datetime import datetime, timedelta
+
+        hs = self._two_sources(monkeypatch, "never")
+        hs._quar_save(session, {"dead": {"fails": 6, "until":
+                       (datetime.now() - timedelta(minutes=1)).isoformat()}})
+        out = hs.collect_hot_sources(session, 1, sources=["dead", "alive"])
+        assert out["quarantined"] == 0 and out["ok"] == 2, out
+        assert "dead" not in hs._quar_load(session), "成功后要解除隔离"
+
+    def test_间歇抖动不隔离(self, session, monkeypatch) -> None:
+        """失败一轮然后成功 ⇒ 计数清零;凑不满阈值就永远不该隔离。"""
+        from app.services import hot_sources as hs
+        flip = {"n": 0}
+
+        def _fake_fetch(sid, limit=30):
+            if sid == "flaky" and flip["n"] % 2 == 0:
+                flip["n"] += 1
+                raise hs.HotSourceError("抖一下")
+            flip["n"] += 1
+            return [{"title": "t", "url": "https://e.example/x"}]
+
+        monkeypatch.setattr(hs, "fetch_hot", _fake_fetch)
+        for _ in range(12):
+            out = hs.collect_hot_sources(session, 1, sources=["flaky"])
+        assert out["quarantined"] == 0 and "flaky" not in hs._quar_load(session), \
+            "间歇抖动不该被隔离"
