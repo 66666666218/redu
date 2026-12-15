@@ -1585,7 +1585,7 @@ GET `/api/admin/pan/self-check?user_id=1`(perm `logs.view`)
 | 列表/搜索 | GET | `/api/admin/users?q=` | `[{"id","username","email","role","enabled",...}]` |
 | 详情 | GET | `/api/admin/users/{user_id}` | 404=不存在 |
 | 启停 | POST | `/api/admin/users/{user_id}/toggle` | 返回 `{"enabled": false, ...}`;不能停自己(403/400) |
-| 删除 | DELETE | `/api/admin/users/{user_id}` | 不能删自己;`{"deleted": true}` |
+| 删除用户（2026-12-15） | DELETE | `/api/admin/users/{user_id}` | 路径参数 `user_id` 为整数，无 Body 或 Query。不能删自己。成功返回 `{"deleted": true}`，同事务清除该用户的 Agent 学习状态，保留旧版全局历史。 |
 | 批量导入 | POST | `/api/admin/import/users` | Body `{"text": "每行一个用户"}` → `{"created":N,"skipped":N}` |
 | 导出 | GET | `/api/admin/export/users` | CSV 纯文本(id,username,email,role,enabled,created) |
 

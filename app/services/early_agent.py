@@ -102,7 +102,7 @@ def detect_signals(db: Session, user_id: int, settings: Settings) -> list[dict]:
     """全板块信号评分(纯函数式,可单测)。返回 [{board, kw, norm, score, parts, latest}] 按分排序。
 
     ⚠️ **分值是"可学习权重",不是写死的常数**(2026-10-03 修)。
-    每一项都从 `agent_learning.load_weights()` 取(读 `system_config.agent_weights`,
+    每一项都从 `agent_learning.load_weights()` 取(读 `system_config` 中的 `agent_weights:{user_id}`,
     没有记录/键缺失时回落 `DEFAULT_WEIGHTS`)。此前这里硬编码 40/30/20/25/15/15/30 ——
     而 `agent_learning` 每天回测、把调好的权重**存进库却没有任何消费者**,
     于是"自学习"名不副实(**学而不改**):权重算了、落库了,打分永远用常数。
@@ -110,7 +110,7 @@ def detect_signals(db: Session, user_id: int, settings: Settings) -> list[dict]:
     """
     from app.services.agent_learning import load_weights
 
-    w = load_weights(db)
+    w = load_weights(db, user_id)
     signals: list[dict] = []
     for sec, series in _board_series(db, user_id).items():
         for kw, pts in series.items():

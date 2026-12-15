@@ -257,7 +257,7 @@ def test_推送带信号就能归因(session, monkeypatch) -> None:
     out = al.backtest_and_learn(session, 1)
     assert out["backtested"] == 1 and out["attributed"] == 2, out
 
-    row = session.scalar(select(SystemConfig).where(SystemConfig.key == "agent_signal_stats"))
+    row = session.scalar(select(SystemConfig).where(SystemConfig.key == "agent_signal_stats:1"))
     stats = json.loads(row.value)
     assert stats["增速"] == {"hits": 1, "total": 1}
     assert stats["共振"] == {"hits": 1, "total": 1}

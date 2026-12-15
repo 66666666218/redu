@@ -142,8 +142,15 @@ def delete_user(db: Session, user_id: int) -> bool:
     u = db.get(User, user_id)
     if not u:
         return False
-    db.delete(u)
-    db.commit()
+    from app.db.agent_learning_repository import remove_user
+
+    try:
+        remove_user(db, user_id)
+        db.delete(u)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     return True
 
 

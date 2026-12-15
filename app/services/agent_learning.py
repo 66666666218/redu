@@ -9,25 +9,22 @@
   ③ 累计 ≥10 个样本、且某信号自己的样本 ≥5 后,按命中率调它的权重(在线学习)
      权重调整幅度限制在 ±30% 以内,避免小样本抖动
 
-设计原则:纯本地计算、无外部依赖;学习结果持久化到 system_config 表(agent_weights)。
+设计原则:纯本地计算、无外部依赖;学习结果持久化到 system_config 表的用户专属键。
 """
 from __future__ import annotations
 
-import json
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from config.settings import get_settings
+from app.db import agent_learning_repository as store
 from app.db import repository
-from app.db.models import AgentPush, HotspotSuggestion, SystemConfig
+from app.db.models import AgentPush
 from app.utils import get_logger
+from config.settings import Settings, get_settings
 
 logger = get_logger(__name__)
-
-# 信号 → 所在序列(回测用:按板块取关键词热度序列)
-_WEIGHTS_KEY = "agent_weights"
 
 DEFAULT_WEIGHTS = {
     "velocity": 40,   # 增速≥50%(+30)/≥100%(+40)按比例
@@ -73,43 +70,28 @@ def sig_of_part_name(part: str) -> str:
     return ""
 
 
-def load_weights(db: Session) -> dict[str, int]:
-    """读取学习后的权重(无记录用默认值;键缺失补默认)。"""
-    row = db.scalar(select(SystemConfig).where(SystemConfig.key == _WEIGHTS_KEY))
+def _weights(saved: dict) -> dict[str, int]:
     weights = dict(DEFAULT_WEIGHTS)
-    if row and row.value:
-        try:
-            saved = json.loads(row.value)
-            for k, v in saved.items():
-                if k in weights and isinstance(v, (int, float)):
-                    weights[k] = int(v)
-        except (ValueError, TypeError):
-            pass
+    for k, v in saved.items():
+        if k in weights and isinstance(v, (int, float)):
+            try:
+                weights[k] = int(v)
+            except (ValueError, OverflowError):
+                continue
     return weights
 
 
-def _put_json(db: Session, key: str, value: dict) -> None:
-    row = db.scalar(select(SystemConfig).where(SystemConfig.key == key))
-    payload = json.dumps(value, ensure_ascii=False)
-    if row:
-        row.value = payload
-    else:
-        db.add(SystemConfig(key=key, value=payload))
+def load_weights(db: Session, user_id: int) -> dict[str, int]:
+    return _weights(store.weights(db, user_id))
 
 
-def _get_json(db: Session, key: str) -> dict:
-    data = db.scalar(select(SystemConfig.value).where(SystemConfig.key == key))
-    if not data:
-        return {}
-    parsed = json.loads(data)
-    if not isinstance(parsed, dict):
-        raise ValueError(f"学习配置格式错误: {key}")
-    return parsed
-
-
-def save_weights(db: Session, weights: dict[str, int]) -> None:
-    _put_json(db, _WEIGHTS_KEY, weights)
-    db.commit()
+def save_weights(db: Session, user_id: int, weights: dict[str, int]) -> None:
+    try:
+        store.put(db, user_id, {store.WEIGHTS: weights})
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
 
 def _to_dt(ts) -> datetime | None:
@@ -155,10 +137,8 @@ def _settlements(db: Session, user_id: int) -> dict[str, list[tuple[datetime, in
     from app.services.hotspot_agent import _norm
 
     results: dict[str, list[tuple[datetime, int]]] = {}
-    for keyword, ts, gain in db.execute(select(
-            HotspotSuggestion.keyword, HotspotSuggestion.settled_at, HotspotSuggestion.repost_gain
-    ).where(HotspotSuggestion.user_id == user_id, HotspotSuggestion.has_current_settlement)):
-        results.setdefault(_norm(keyword or ""), []).append((ts, int(gain or 0)))
+    for keyword, ts, gain in store.settlements(db, user_id):
+        results.setdefault(_norm(keyword or ""), []).append((ts, gain))
     return results
 
 
@@ -188,35 +168,64 @@ def _adjust_weights(weights: dict[str, int], stats: dict, touched: set[str]) -> 
         weights[key] = int(max(base * 0.7, min(base * 1.3, weights[key] * factor)))
 
 
-def backtest_and_learn(db: Session, user_id: int, settings=None) -> dict:
-    """共享权重按累计推送样本调节。本轮归因计数按不同的(推送, 信号)对计算。"""
-    settings = settings or get_settings()
-    now = datetime.now()
-    cutoff = now - timedelta(days=int(getattr(settings, "data_retention_days", 30)) + 5)
-    weights = load_weights(db)
-    try:
-        pushes = db.scalars(select(AgentPush).where(
-            AgentPush.user_id == user_id, AgentPush.pushed_at >= cutoff,
-            AgentPush.pushed_at <= now - timedelta(days=2)).order_by(AgentPush.id)).all()
-    except Exception:
-        db.rollback()
-        logger.exception("Agent 学习:读取推送失败")
-        raise
-    stats = _get_json(db, "agent_signal_stats")
-    previous = _get_json(db, "agent_backtest_seen")
+def _push_key(push: AgentPush) -> str:
+    return f"push|{push.id}|{push.pushed_at.isoformat()}"
+
+
+def _attribute(stats: dict, push: AgentPush, hit: bool) -> set[str]:
+    signals = {sig_of_part_name(part) for part in (push.signals or "").split()} - {""}
+    for sig in signals:
+        bucket = stats.setdefault(sig, {"hits": 0, "total": 0})
+        bucket["total"] += 1
+        bucket["hits"] += int(hit)
+    return signals
+
+
+@dataclass
+class _State:
+    weights: dict[str, int]
+    stats: dict
+    seen: dict
+    total: int
+    last_adjustment: int
+    touched: set[str]
+    dirty: bool
+
+    def values(self) -> dict[str, dict]:
+        progress = {"total": self.total, "last_adjustment": self.last_adjustment,
+                    "signals": sorted(self.touched)}
+        return {store.WEIGHTS: self.weights, store.STATS: self.stats,
+                store.SEEN: self.seen, store.PROGRESS: progress}
+
+
+def _load_state(db: Session, user_id: int, pushes: list[AgentPush], cutoff: datetime) -> _State:
+    values, source = store.load(db, user_id)
+    weights = _weights(values.get(store.WEIGHTS, {}))
+    previous = values.get(store.SEEN, {})
+    if source == "mixed":
+        # 只恢复有精确推送证据的历史结果。混合进度无法分摊，重新累计下一次调权门槛。
+        stats, seen = {}, {}
+        for push in pushes:
+            key = _push_key(push)
+            if key in previous:
+                seen[key] = previous[key]
+                if seen[key] in ("hit", "miss"):
+                    _attribute(stats, push, seen[key] == "hit")
+        return _State(weights, stats, seen, len(seen), len(seen), set(), True)
     seen = {k: v for k, v in previous.items() if (ts := _to_dt(k.rsplit("|", 1)[-1])) is None or ts >= cutoff}
-    progress = _get_json(db, "agent_learning_progress")
-    total = int(progress.get("total", len(previous)))
-    last_adjustment = int(progress.get("last_adjustment", 0))
-    touched = set(progress.get("signals", []))
-    heat = _heat_index(db, user_id)
-    settled = _settlements(db, user_id)
+    progress = values.get(store.PROGRESS, {})
+    return _State(weights, values.get(store.STATS, {}), seen, int(progress.get("total", len(previous))),
+                  int(progress.get("last_adjustment", 0)), set(progress.get("signals", [])),
+                  source == "single" or seen != previous)
+
+
+def _evaluate(db: Session, user_id: int, pushes: list[AgentPush], state: _State) -> dict:
+    fresh = [p for p in pushes if _push_key(p) not in state.seen]
+    heat = _heat_index(db, user_id) if fresh else {}
+    settled = _settlements(db, user_id) if fresh else {}
     labels = {"结算": 0, "热度": 0}
     hits = attributed = pending = 0
-    for push in pushes:
-        key = f"push|{push.id}|{push.pushed_at.isoformat()}"
-        if key in seen:
-            continue
+    for push in fresh:
         result = _label(push, settled, heat)
         if result is None:
             pending += 1
@@ -224,34 +233,37 @@ def backtest_and_learn(db: Session, user_id: int, settings=None) -> dict:
         label, hit = result
         labels[label] += 1
         hits += int(hit)
-        seen[key] = "hit" if hit else "miss"
-        signals = {sig_of_part_name(part) for part in (push.signals or "").split()} - {""}
+        state.seen[_push_key(push)] = "hit" if hit else "miss"
+        signals = _attribute(state.stats, push, hit)
         attributed += len(signals)
-        touched.update(signals)
-        for sig in signals:
-            bucket = stats.setdefault(sig, {"hits": 0, "total": 0})
-            bucket["total"] += 1
-            bucket["hits"] += int(hit)
+        state.touched.update(signals)
     count = sum(labels.values())
-    total += count
+    state.total += count
+    state.dirty |= count > 0
     if count and not attributed:
         logger.warning("Agent 学习:本轮 %d 条样本无信号归因", count)
+    if attributed and state.total - state.last_adjustment >= 10:
+        _adjust_weights(state.weights, state.stats, state.touched)
+        state.last_adjustment = state.total
+        state.touched.clear()
+    return {"backtested": count, "hits": hits, "weights": state.weights, "attributed": attributed,
+            "labels": labels, "pending": pending, "total": state.total}
+
+
+def backtest_and_learn(db: Session, user_id: int, settings: Settings | None = None) -> dict:
+    """只累计当前用户的推送，权重、样本与去重游标共同提交。"""
+    settings = settings or get_settings()
+    now = datetime.now()
+    cutoff = now - timedelta(days=int(getattr(settings, "data_retention_days", 30)) + 5)
     try:
-        if attributed and total - last_adjustment >= 10:
-            _adjust_weights(weights, stats, touched)
-            _put_json(db, _WEIGHTS_KEY, weights)
-            last_adjustment = total
-            touched.clear()
-        if count:
-            _put_json(db, "agent_signal_stats", stats)
-            _put_json(db, "agent_learning_progress", {"total": total, "last_adjustment": last_adjustment,
-                                                     "signals": sorted(touched)})
-        if seen != previous:
-            _put_json(db, "agent_backtest_seen", seen)
-            db.commit()  # 权重、样本与去重游标共同提交
+        pushes = store.eligible_pushes(db, user_id, cutoff, now - timedelta(days=2))
+        state = _load_state(db, user_id, pushes, cutoff)
+        result = _evaluate(db, user_id, pushes, state)
+        if state.dirty:
+            store.put(db, user_id, state.values())
+            db.commit()
+        return result
     except Exception:
         db.rollback()
-        logger.exception("Agent 学习保存失败 user=%s", user_id)
+        logger.exception("Agent 学习失败 user=%s", user_id)
         raise
-    return {"backtested": count, "hits": hits, "weights": weights, "attributed": attributed,
-            "labels": labels, "pending": pending, "total": total}

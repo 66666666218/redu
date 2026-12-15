@@ -190,15 +190,15 @@ def test_agent_learning_roundtrip_and_backtest(session, st) -> None:
     """自学习:权重持久化 + 空数据回测安全。"""
     from app.services.agent_learning import load_weights, save_weights, backtest_and_learn
 
-    w = load_weights(session)
+    w = load_weights(session, 1)
     # ⚠️ `cross_resonance` 是 2026-10-07 新加的**独立**信号(跨平台同资源共振),
     # 与 `resonance`(同词跨板块)分开学 —— 混在一起就再也看不出是哪个在起作用。
     assert set(DEFAULT_W_KEYS := w.keys()) == {"velocity", "new_entry", "repeat", "volume",
                                                 "resonance", "rank_jump", "accel",
                                                 "cross_resonance"}
     w["resonance"] = 35
-    save_weights(session, w)
-    assert load_weights(session)["resonance"] == 35
+    save_weights(session, 1, w)
+    assert load_weights(session, 1)["resonance"] == 35
 
     out = backtest_and_learn(session, 1, settings=st)
     assert out["backtested"] == 0 and out["weights"]["resonance"] == 35
@@ -325,7 +325,7 @@ def test_tick_all_users_skips_disabled(session, st, monkeypatch) -> None:
 def test_detect_signals_uses_learned_weights(session, st) -> None:
     """⚠️ **分值是"可学习权重",不是写死的常数**(2026-10-03 修)。
 
-    `agent_learning` 每天回测、把调好的权重存进 `system_config(agent_weights)`,
+    `agent_learning` 每天回测、把调好的权重存进 `system_config(agent_weights:{user_id})`,
     但此前**没有任何消费者** —— `detect_signals` 用的是硬编码 40/20/15/15,
     于是"自学习"名不副实(**学而不改**)。这条钉住:同一组热度数据,权重一变分值必须跟着变。
 
@@ -342,7 +342,7 @@ def test_detect_signals_uses_learned_weights(session, st) -> None:
     assert next(x for x in early_agent.detect_signals(session, 1, st)
                 if x["kw"] == "某游戏新版本")["score"] == 90
 
-    session.add(SystemConfig(key="agent_weights", value=json.dumps({
+    session.add(SystemConfig(key="agent_weights:1", value=json.dumps({
         "velocity": 52, "accel": 14, "new_entry": 25,
         "repeat": 15, "volume": 15, "resonance": 30, "rank_jump": 15})))
     session.commit()
@@ -363,7 +363,7 @@ def test_learned_weights_round_trip_into_scoring(session, st) -> None:
     session.commit()
     w = dict(al.DEFAULT_WEIGHTS)
     w["volume"] = 20          # 15→20;总量 40+20+15+20=95,不触发 min(score,100) 截顶
-    al.save_weights(session, w)
+    al.save_weights(session, 1, w)
     s = next(x for x in early_agent.detect_signals(session, 1, st) if x["kw"] == "某游戏新版本")
     assert s["score"] == 40 + 20 + 15 + 20
 
@@ -389,7 +389,7 @@ def test_velocity_mild_tier_tracks_weight(session, st) -> None:
                     if x["kw"] == "某游戏新版本")["score"]
 
     base = _score()
-    session.add(SystemConfig(key="agent_weights", value=json.dumps({
+    session.add(SystemConfig(key="agent_weights:1", value=json.dumps({
         "velocity": 60, "accel": 20, "new_entry": 25,
         "repeat": 15, "volume": 15, "resonance": 30, "rank_jump": 15})))
     session.commit()
