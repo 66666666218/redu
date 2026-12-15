@@ -154,39 +154,11 @@ def _beat(job_id: str, ok: bool | None, err: str = "", duration_ms: int | None =
     ⚠️ **心跳失败绝不能影响作业本身**:它只是"顺手记一笔",DB 被锁/表缺失都得咽下去。
     """
     try:
-        from sqlalchemy import select
-
         from app.db.database import get_session_local
-        from app.db.models import JobHeartbeat
+        from app.db.heartbeat_repository import record_heartbeat
 
-        now = datetime.now()
-        with get_session_local()() as db:
-            row = db.scalar(select(JobHeartbeat).where(JobHeartbeat.job_id == job_id))
-            if row is None:
-                row = JobHeartbeat(job_id=job_id)
-                db.add(row)
-            row.last_run_at = now
-            # **上次执行耗时**(2026-10-07):此前全仓量不到作业时长(`runs.finished_at`
-            # 从没被写过),而"这个作业占着单写者的库多久"正是排期错峰要用的数。
-            if duration_ms is not None:
-                row.last_duration_ms = duration_ms
-            row.run_count = (row.run_count or 0) + 1
-            if ok:
-                row.last_ok_at = now
-                # ★★ **成功时必须把 `last_error` 清掉**(2026-11-18)。
-                # 它语义上是「**最近一次失败的原因**」——不清就会变成「历史上曾经出过的错」,
-                # 于是作业早就自愈了,`pan_self_check._check_run_detail` 还在报
-                # 「心跳里有 N 次错误:…」,人看到的是**假红灯**。
-                # 实测:`collect_failed_alert` 的 `last_ok_at=10:00`(刚刚成功),
-                # 而 `last_error` 里还挂着 09:00 那次 `UnmappedInstanceError` —— 两条读数
-                # **互相矛盾**,值班的人无从判断该信哪一条。
-                # ⚠️ `error_count` **保留累计**(它是"历史失败次数",语义不同,别一起清)——
-                # 判"现在坏没坏"看 `last_ok_at`,判"历史上出过几次"看 `error_count`。
-                row.last_error = ""
-            elif ok is False:
-                row.error_count = (row.error_count or 0) + 1
-                row.last_error = (err or "")[:255]
-            db.commit()
+        with get_session_local()() as db, db.begin():
+            record_heartbeat(db, job_id, datetime.now(), ok, err, duration_ms)
     except Exception:  # noqa: BLE001 - 见上:记不上就算了,不能连带作业
         logger.warning("作业心跳写入失败:%s", job_id)
 
@@ -387,16 +359,11 @@ def _register_beat(job_id: str) -> None:
     ⚠️ 与 `_beat` 一样:**写不上绝不能影响调度**(DB 锁/表缺失都咽下去)。
     """
     try:
-        from sqlalchemy import select
-
         from app.db.database import get_session_local
-        from app.db.models import JobHeartbeat
+        from app.db.heartbeat_repository import register_heartbeat
 
-        with get_session_local()() as db:
-            row = db.scalar(select(JobHeartbeat).where(JobHeartbeat.job_id == job_id))
-            if row is None:
-                db.add(JobHeartbeat(job_id=job_id, first_seen_at=datetime.now()))
-                db.commit()
+        with get_session_local()() as db, db.begin():
+            register_heartbeat(db, job_id, datetime.now())
     except Exception:  # noqa: BLE001 - 见上:记不上就算了,不能连带调度
         logger.debug("作业注册心跳写入失败:%s", job_id)
 
