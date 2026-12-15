@@ -4,11 +4,11 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
+from app.api.deps import ScheduleIn
 from app.auth import get_current_user
 from app.db import get_db
 from app.db.models import User
 from app.services import schedule_service, tenant
-from app.api.deps import ScheduleIn
 from app.utils import get_logger
 
 logger = get_logger(__name__)
@@ -76,7 +76,7 @@ def schedules_set(section: str, body: ScheduleIn, user: User = Depends(get_curre
 
 
 @router.get("/api/push-timeline")
-def push_timeline_get(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def push_timeline_get(user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict:
     """推送时段表:各推送类型的发送时刻(HH:MM)与生效星期(0=周日…6=周六)。
 
     取代原先写死在 settings 里的 7 条推送 cron(见 app/services/push_timeline.py)。
@@ -85,32 +85,28 @@ def push_timeline_get(user: User = Depends(get_current_user), db: Session = Depe
 
     try:
         cfg = push_timeline.load(db)
-    except Exception as exc:  # noqa: BLE001 - 读配置失败不该 500,回落默认值更有用
+    except Exception as exc:
         logger.exception("读取推送时段失败")
-        raise HTTPException(500, f"读取推送时段失败:{exc}") from exc
+        raise HTTPException(500, "读取推送时段失败，请稍后重试") from exc
     return {"kinds": [{"key": k, **v} for k, v in cfg["kinds"].items()]}
 
 
 @router.put("/api/push-timeline")
-def push_timeline_put(body: dict, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def push_timeline_put(body: dict, user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict:
     """保存推送时段(整表覆盖)。
 
     body: `{"kinds":[{"key":"daily","times":["08:00"],"days":[1,2,3,4,5],"enabled":true}, ...]}`
     非法时刻/星期会被丢弃而非整表报废;`times` 清空等价于关掉该类推送。
     """
     from app.services import push_timeline
+    from app.services.timeline_config import TimelineInputError, parse_kinds
 
-    items = (body or {}).get("kinds")
-    if not isinstance(items, list):
-        raise HTTPException(400, "kinds 需为数组")
-    payload = {}
-    for it in items:
-        if isinstance(it, dict) and it.get("key"):
-            payload[str(it["key"])] = {"times": it.get("times"), "days": it.get("days"),
-                                       "enabled": it.get("enabled", True)}
     try:
+        payload = parse_kinds(body.get("kinds"))
         cfg = push_timeline.save(db, {"kinds": payload})
-    except Exception as exc:  # noqa: BLE001 - 落库失败给出可读原因而不是裸 500
+    except TimelineInputError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
         logger.exception("保存推送时段失败")
-        raise HTTPException(500, f"保存推送时段失败:{exc}") from exc
+        raise HTTPException(500, "保存推送时段失败，请稍后重试") from exc
     return {"kinds": [{"key": k, **v} for k, v in cfg["kinds"].items()]}

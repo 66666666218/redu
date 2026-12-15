@@ -1,3 +1,4 @@
+- [2026-12-15 18:03] FIX: 统一推送时段的保存和调度格式，规范开关与星期，拒绝结构错误并隔离旧库坏项 (Files: app/api/dashboard.py, app/services/push_timeline.py, app/services/timeline_config.py, tests/test_timeline_config.py, doc/API.md, CHANGELOG)
 - [2026-12-15 17:47] FIX: SQLite 撞锁前记录事务状态，禁止回滚后空提交冒充成功，重建写入失败时释放事务 (Files: app/db/database.py, tests/test_commit_replay.py, doc/architecture.md, CHANGELOG)
 - [2026-12-15 17:41] FIX: 选题落库前按用户和类型复核冷却，合并并发结果并按实际新增建议生成通知和自动监控 (Files: app/db/suggestion_repository.py, app/services/hotspot_agent.py, app/services/suggestion_batch.py, tests/test_suggestion_concurrency.py, doc/API.md, doc/architecture.md, CHANGELOG)
 - [2026-12-15 17:35] FIX: 按上海时间在发送前领取推送时段，避免同库并发重发和迟到任务回退游标，配置保存失败时回滚 (Files: app/db/config_repository.py, app/services/push_timeline.py, tests/test_timeline_claim.py, doc/API.md, doc/architecture.md, doc/operations.md, CHANGELOG)

@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import json
-import re
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -25,8 +24,11 @@ from sqlalchemy.orm import Session
 from app.db.config_repository import lock_config, read_value
 from app.services.job_cron import SCHEDULER_TIMEZONE
 from app.services.job_result import JobResult
+from app.services.timeline_config import PUSH_KINDS, merge_config
 from app.utils import get_logger
 from config.settings import Settings, get_settings
+
+__all__ = ["PUSH_KINDS", "due_kinds", "load", "minutes_since", "save", "tick"]
 
 logger = get_logger(__name__)
 
@@ -34,24 +36,6 @@ _ZONE = ZoneInfo(SCHEDULER_TIMEZONE)
 _KEY = "push_timeline"
 _LAST_TICK_KEY = "push_timeline_last_tick"   # 上次检查到的分钟(补跑用,见 minutes_since)
 _MAX_BACKFILL_MIN = 10                       # 补跑窗口上限(分钟)
-_TIME_RE = re.compile(r"^([01]?\d|2[0-3]):[0-5]\d$")
-
-# 推送类型定义:times=每天推送时刻(HH:MM),days=生效星期(**POSIX 口径:0=周日 … 6=周六**,
-# 与 settings 里的 cron 一致,换算见 doc/dev.md),role=**由哪个实例发**(见 settings.scheduler_role)——
-# 分体部署时两端的库不同(本机有公众号+闲鱼、远程有热点),推送必须各归各的,
-# 否则同一个飞书群会收到两份标题相同、内容各异的卡。单实例(all)时照常全推。
-# 时刻表(2026-10-01 错峰版):用户要求"不要堆在一个时间点推送"——
-# 旧默认里 09:10(agent)/09:30(hotrank) 只差 20 分,周一 10:00 是 insight/review/analysis
-# **三箭齐发**。新表按"起床/午前/午后/晚间"拉开,同一时刻至多一类推送。
-PUSH_KINDS: dict[str, dict] = {
-    "daily":    {"label": "热点日报",       "times": ["07:30"],                  "days": [0, 1, 2, 3, 4, 5, 6], "role": "hotspot"},
-    "agent":    {"label": "选题 Agent",     "times": ["09:10", "14:10", "20:40"], "days": [0, 1, 2, 3, 4, 5, 6], "role": "hotspot"},
-    "hotrank":  {"label": "多平台热榜速览", "times": ["10:30", "21:30"],         "days": [0, 1, 2, 3, 4, 5, 6], "role": "hotspot"},
-    "analysis": {"label": "公众号选题分析", "times": ["11:30"],                  "days": [0, 1, 2, 3, 4, 5, 6], "role": "wechat"},
-    "insight":  {"label": "爆点回顾",       "times": ["13:30"],                  "days": [1],                   "role": "hotspot"},
-    "review":   {"label": "选题复盘周报",   "times": ["16:30"],                  "days": [1],                   "role": "hotspot"},
-    "weekly":   {"label": "本周热点洞察",   "times": ["19:00"],                  "days": [0],                   "role": "hotspot"},
-}
 
 
 def _instance_role() -> str:
@@ -103,25 +87,6 @@ def _run(kind: str, settings: Settings | None) -> int | JobResult:
     raise KeyError(f"未知推送类型:{kind}")
 
 
-def _merge(raw: dict | None) -> dict:
-    """把库里的配置叠到默认值上,并**丢弃非法项**(坏时刻/坏星期不该把整份配置变成哑弹)。
-
-    时刻全被剔光(= 用户实际关掉了它)时把 `enabled` 置假,免得界面上看着是开的却永不触发。
-    """
-    given = (raw or {}).get("kinds") or {}
-    kinds: dict[str, dict] = {}
-    for kind, spec in PUSH_KINDS.items():
-        cur = given.get(kind) or {}
-        times = [str(t) for t in (cur.get("times") if cur.get("times") is not None else spec["times"])
-                 if _TIME_RE.match(str(t).strip())]
-        days = [int(d) for d in (cur.get("days") if cur.get("days") is not None else spec["days"])
-                if str(d).lstrip("-").isdigit() and 0 <= int(d) <= 6]
-        kinds[kind] = {"label": spec["label"], "role": spec.get("role", "both"),
-                       "times": times, "days": days,
-                       "enabled": bool(cur.get("enabled", True)) and bool(times)}
-    return {"kinds": kinds}
-
-
 def load(db: Session) -> dict:
     """读推送时段配置(缺省项用默认补齐)。"""
     value = read_value(db, _KEY)
@@ -131,12 +96,12 @@ def load(db: Session) -> dict:
             raw = json.loads(value)
         except ValueError:
             logger.warning("push_timeline 配置不是合法 JSON,已回落默认值")
-    return _merge(raw)
+    return merge_config(raw)
 
 
 def save(db: Session, payload: dict | None) -> dict:
-    """保存配置(先过 `_merge` 校验);返回落库后的完整配置供前端回显。"""
-    cfg = _merge(payload)
+    """保存配置(先过 `merge_config` 校验);返回落库后的完整配置供前端回显。"""
+    cfg = merge_config(payload)
     text = json.dumps(cfg, ensure_ascii=False)
     try:
         lock_config(db, _KEY).value = text
