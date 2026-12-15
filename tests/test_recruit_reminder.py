@@ -1,6 +1,6 @@
 """周录提醒包含所有启用用户，使用内存库及模拟通知，验证真实调度入口。"""
 from collections.abc import Iterator
-from datetime import datetime, time, timedelta
+from datetime import UTC, datetime, time, timedelta
 from unittest.mock import Mock
 
 import pytest
@@ -132,8 +132,8 @@ def test_registered_job_fallback_failure_idle_and_recovery(sessions: sessionmake
     sched = BackgroundScheduler(timezone="Asia/Shanghai")
     scheduler.build_jobs(sched)
     job = sched.get_job("recruit_reminder")
-    fields = {f.name: str(f) for f in job.trigger.fields}
-    assert (fields["day_of_week"], fields["hour"], fields["minute"]) == ("mon", "9", "40")
+    first = job.trigger.get_next_fire_time(None, datetime(2026, 12, 13, tzinfo=UTC))
+    assert first == datetime(2026, 12, 14, 1, 40, tzinfo=UTC)  # 上海周一 09:40
     client.send.return_value = False
     job.func()
     failed = _heartbeat(sessions)

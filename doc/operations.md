@@ -1748,6 +1748,8 @@ python scripts/job_liveness.py --strict   # 有"从没跑过/已超期"就退出
 (`wechat_collect_tick` → `wechat_listen`、`collect_tick` → `weibo/baidu/xianyu`),
 有的**压根不写**;于是"配置说每天跑"与"实际跑没跑"之间无从对照。
 
+`*_CRON` 按上海时间使用五段表达式，依次填写分、时、日、月、星期。星期数字 `0` 和 `7` 都表示周日。范围按递增顺序填写，例如 `5-7` 表示周五至周日。表达式无法解析时，在日志中搜索「调度配置」和字段名，核对 `config/settings.py` 中的默认排期。修正环境配置后重启对应的调度进程。`DOUYIN_LEADS_DAGUA_CRON` 留空仍会由业务入口跳过专轮。
+
 现在 `scheduler._add_job` 给**每个**作业自动包一层心跳(执行后 upsert 一行到 `job_heartbeats`),
 所以 **注册了就一定有痕迹**;上表由脚本并排打出来。**新增作业无需做任何事**。
 
@@ -1922,8 +1924,7 @@ python scripts/job_liveness.py --strict   # 有"从没跑过/已超期"就退出
 
 - **机制**:wr_skey 短效(约 12~24h)且**轮换制**——浏览器和服务端谁调续期,旧 skey 都会失效。
   长效兜底是 `wr_rt`(约 30 天)。
-- **自动续期**:调度每 6 小时跑 `weread_refresh_tick`(50 */6 * * *),用 wr_rt 换新 wr_skey
-  并回写平台内「weread」Cookie,**有效期内主动轮换 = 永不过期**。
+- **自动续期**默认在上海时间 03:52、07:52、09:52、13:52、19:52 运行 `weread_refresh_tick`，各比对应的监听早 10 分钟。`WEREAD_REFRESH_CRON` 默认值为 `52 3,7,9,13,19 * * *`。
 - **失败即报**:续期没成功会即时推公众号飞书群(带冷却,不刷屏),不等监听断掉才发现。
   提醒里点名原因(2026-09-22 起,原来一律写"wr_rt 已整体失效"误导处理方向):
   `renewal 换不出新 wr_skey`=wr_rt 死/被频控 → 重新复制;

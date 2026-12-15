@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from app.services import schedule_service
 from app.services.job_catalog import JobSpec, business_jobs
+from app.services.job_cron import SCHEDULER_TIMEZONE, configured_trigger
 from app.services.job_cron import cron_trigger as _cron_trigger
 from app.services.job_result import JobResult
 from app.services.role_scope import (
@@ -436,32 +437,32 @@ def _core_jobs(settings: Settings) -> list[JobSpec]:
     # 公众号监听与采集、重试错峰，补跑沿用一小时宽限。清理在监听之前完成。
     hours = ",".join(str(h) for h in sorted(WECHAT_LISTEN_HOURS))
     return [
-        JobSpec("collect_tick", "both", collect_tick, CronTrigger(minute="*")),
+        JobSpec("collect_tick", "both", collect_tick, _cron_trigger("* * * * *")),
         JobSpec("wechat_collect_tick", "wechat", wechat_collect_tick,
-                CronTrigger(hour=hours, minute=WECHAT_LISTEN_MINUTE), misfire_grace_time=3600),
-        JobSpec("alert_fixed_time", "both", run_fixed_time_digests, CronTrigger(minute="*")),
-        JobSpec("auto_retry_failed_runs", "both", retry_failed_runs, CronTrigger(minute="*/30")),
-        JobSpec("collect_failed_alert", "both", check_collect_failures, CronTrigger(minute="*/30")),
-        JobSpec("health_stall_alert", "both", check_health_stalls, CronTrigger(minute="*/30")),
-        JobSpec("data_cleanup", "both", cleanup_old_data, CronTrigger(hour=3, minute=10)),
+                _cron_trigger(f"{WECHAT_LISTEN_MINUTE} {hours} * * *"), misfire_grace_time=3600),
+        JobSpec("alert_fixed_time", "both", run_fixed_time_digests, _cron_trigger("* * * * *")),
+        JobSpec("auto_retry_failed_runs", "both", retry_failed_runs, _cron_trigger("*/30 * * * *")),
+        JobSpec("collect_failed_alert", "both", check_collect_failures, _cron_trigger("*/30 * * * *")),
+        JobSpec("health_stall_alert", "both", check_health_stalls, _cron_trigger("*/30 * * * *")),
+        JobSpec("data_cleanup", "both", cleanup_old_data, _cron_trigger("10 3 * * *")),
         # 阅读量采样已停用。保活、热榜和对标号治理仍按各自实例执行。
         JobSpec("pan_cookie_keepalive", "wechat", pan_cookie_keepalive_tick,
-                _cron_trigger("34 7 * * *", {"minute": 34, "hour": 7})),
+                _cron_trigger("34 7 * * *")),
         JobSpec("hot_source", "hotspot", hot_source_tick_all_users,
-                _cron_trigger("5 * * * *", {"minute": 5})),
+                _cron_trigger("5 * * * *")),
         JobSpec("bench_retire", "wechat", retire_dormant_tick_all_users,
-                _cron_trigger("34 5 * * *", {"minute": 34, "hour": 5})),
+                _cron_trigger("34 5 * * *")),
         JobSpec("member_renewal", "wechat", _member_renewal,
-                _cron_trigger("4 10 * * *", {"minute": 4, "hour": 10})),
+                _cron_trigger("4 10 * * *")),
         # 归并近 24 小时快照，避开整点和半点的采集重试。
         JobSpec("event_assign", "hotspot", _event_assign,
-                _cron_trigger("6,21,36,51 * * * *", {"minute": "6,21,36,51"})),
+                _cron_trigger("6,21,36,51 * * * *")),
         JobSpec("agent_learning", "hotspot", _agent_learn_all,
-                _cron_trigger("4 6 * * *", {"minute": 4, "hour": 6})),
+                _cron_trigger("4 6 * * *")),
         JobSpec("early_agent_tick", "hotspot", early_agent_job,
-                _cron_trigger("8,38 * * * *", {"minute": "8,38"})),
+                _cron_trigger("8,38 * * * *")),
         JobSpec("douhot_window_tick", "hotspot", douhot_window_tick,
-                _cron_trigger(settings.douhot_window_cron, {"minute": "*/20"})),
+                configured_trigger(settings, "douhot_window_cron")),
     ]
 
 
@@ -495,7 +496,7 @@ def _scheduler_kwargs() -> dict:
     from apscheduler.executors.pool import ThreadPoolExecutor
 
     return {
-        "timezone": "Asia/Shanghai",
+        "timezone": SCHEDULER_TIMEZONE,
         "executors": {"default": ThreadPoolExecutor(24)},
         "job_defaults": {
             "coalesce": True,

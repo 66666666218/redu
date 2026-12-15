@@ -1,50 +1,69 @@
-"""调度表达式转换。对外使用五段 Cron，回退参数沿用 APScheduler 格式。"""
+"""调度器使用上海时间。外部配置为五段 Cron，星期按 0 或 7 为周日解析。"""
 from __future__ import annotations
 
 from apscheduler.triggers.cron import CronTrigger
 
+from app.utils import get_logger
+from config.settings import Settings
 
-def cron_trigger(expr: str, default: dict) -> CronTrigger:
-    """解析 5 段 Cron 为 APScheduler 触发;非法时回退到 default(避免死作业)。
+SCHEDULER_TIMEZONE = "Asia/Shanghai"
+_WEEKDAYS = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
+_INVALID_CRON = (AttributeError, TypeError, ValueError, OverflowError)
+logger = get_logger(__name__)
 
-    ⚠️ 星期几字段必须做 **POSIX → APScheduler** 换算:标准 cron 里 0=周日,而
-    APScheduler 的 `day_of_week` 是 **0=周一**(0 周一,1 周二, …, 6 周日)。
-    不换算会把"0 9 * * 1"(想周一)跑成周二、"0 20 * * 0"(想周日)跑成周一。
-    """
+
+def _weekday(token: str) -> int:
+    if token.isdecimal() and 0 <= int(token) <= 7:
+        return int(token)
+    return _WEEKDAYS.index(token)
+
+
+def _weekday_range(piece: str) -> range:
+    """先按外部星期编号展开，保留步进起点。允许 sun-tue 和 fri-sun。"""
+    span, slash, step_text = piece.partition("/")
+    if span == "*":
+        start, end = 0, 6
+    else:
+        first, dash, last = span.partition("-")
+        start = _weekday(first)
+        if dash:
+            end = 7 if last == "sun" and start > 0 else _weekday(last)
+        else:
+            end = 6 if slash else start
+    if end < start:
+        raise ValueError("星期范围倒序")
+    if not slash:
+        return range(start, end + 1)
+    if not step_text.isdecimal() or not 1 <= int(step_text) <= end - start:
+        raise ValueError("星期步进超出范围")
+    return range(start, end + 1, int(step_text))
+
+
+def _scheduler_weekdays(token: str) -> str:
+    """将展开后的各天映射到 APScheduler 的周一 0 至周日 6。"""
+    days = {(day - 1) % 7 for piece in token.lower().split(",") for day in _weekday_range(piece)}
+    return "*" if len(days) == 7 else ",".join(map(str, sorted(days)))
+
+
+def cron_trigger(expr: str, default: dict[str, object] | None = None) -> CronTrigger:
+    """解析固定排期。兼容旧调用方传入的 APScheduler 格式回退参数。"""
     try:
-        parts = expr.split()
-        if len(parts) != 5:
-            raise ValueError(f"需 5 段,收到 {len(parts)} 段")
-        # 星期几:数字按 POSIX(0=Sun..6=Sat)→ APScheduler(0=Mon..6=Sun) 换算。
-        # 单字符之外的 `1,5` / `1-5` / `1-5/2` 也要换算——否则整体错位一天却无报错
-        # (POSIX 1=Mon,APScheduler 1=Tue;`0 20 * * 1,5` 想周一/周五,实跑周二/周六)。
-        # 只处理纯数字端点(名称 mon/tue 等保持原样);步进 /N 与步长段保留。
-        def _conv_dow_field(token: str) -> str:
-            def _conv_num(s: str) -> str | None:
-                if s.isdigit() and len(s) == 1:
-                    return str((int(s) + 6) % 7)
-                return None
+        minute, hour, day, month, weekday = expr.split()
+        return CronTrigger(minute=minute, hour=hour, day=day, month=month,
+                           day_of_week=_scheduler_weekdays(weekday), timezone=SCHEDULER_TIMEZONE)
+    except _INVALID_CRON:
+        if default is None:
+            raise
+        return CronTrigger(**{"timezone": SCHEDULER_TIMEZONE, **default})
 
-            out_parts = []
-            for piece in token.split(","):
-                step = ""
-                if "/" in piece:
-                    piece, _, step_str = piece.partition("/")
-                    step = "/" + step_str
-                if "-" in piece:
-                    lo, _, hi = piece.partition("-")
-                    nlo, nhi = _conv_num(lo), _conv_num(hi)
-                    if nlo is not None and nhi is not None:
-                        out_parts.append(f"{nlo}-{nhi}{step}")
-                    else:
-                        out_parts.append(piece + step)
-                else:
-                    n = _conv_num(piece)
-                    out_parts.append((n if n is not None else piece) + step)
-            return ",".join(out_parts)
 
-        parts[4] = _conv_dow_field(parts[4])
-        cron_kw = dict(zip(("minute", "hour", "day", "month", "day_of_week"), parts))
-        return CronTrigger(**cron_kw)
-    except (AttributeError, TypeError, ValueError, OverflowError):
-        return CronTrigger(**default)
+def configured_trigger(settings: Settings, field: str, *, allow_blank: bool = False) -> CronTrigger:
+    """配置值和 Settings 内建默认值使用同一套星期和时区规则。"""
+    expr = getattr(settings, field)
+    try:
+        return cron_trigger(expr)
+    except _INVALID_CRON:
+        default = Settings.model_fields[field].default
+        if not allow_blank or str(expr or "").strip():
+            logger.warning("调度配置 %s 无效，采用内建默认时间 %s", field, default)
+        return cron_trigger(default)
