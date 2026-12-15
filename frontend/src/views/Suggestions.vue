@@ -3,49 +3,42 @@ import { ref, computed, onMounted } from 'vue'
 import { api } from '../api'
 import { referenceLabel } from '../suggestionSettlement'
 import { useSuggestionDraft } from '../useSuggestionDraft'
+import { channelText, useRecruitWeeks } from '../useRecruitWeeks'
+import RecruitForm from '../components/RecruitForm.vue'
 
 const items = ref([])
-const recruits = ref([])
 const msg = ref('')
 const onlyActed = ref(false)
 const loading = ref(false)
 const settling = ref(false)
-// 拉新周录表单
-/** @param {Date} date 本地日历日期，避免凌晨跨到前一个 UTC 自然日。 */
-function mondayOf(date) {
-  const start = new Date(date)
-  start.setDate(start.getDate() - (start.getDay() + 6) % 7)
-  return [start.getFullYear(), start.getMonth() + 1, start.getDate()]
-    .map(value => String(value).padStart(2, '0')).join('-')
-}
-const week = ref(mondayOf(new Date()))
-const recruitsNum = ref('')
-const recruitNote = ref('')
-// **分渠道**(2026-10-03 用户口径:"我只能给你我的",且要分渠道给)——
-// 只有分开录,才能分别对账抖音/公众号两条链;两个都空时退回"只录总量"。
-const dyNum = ref('')
-const wxNum = ref('')
-// 线索结算对账(系统侧线索量级 vs 人工周录真值)
-const settlement = ref({ weeks: [], coefficients: {}, recorded_weeks: 0, note: '' })
+const { form, recruits, settlement, saveNotice, readErrors, saving, recruitBusy,
+  refreshRecruits, saveRecruit } = useRecruitWeeks(api)
 
 const shown = computed(() => onlyActed.value ? items.value.filter(x => x.acted) : items.value)
 
 const { drafting, feedback, genDraft } = useSuggestionDraft(items, api)
 // 列表刷新与文案生成互斥，避免较早发出的列表请求覆盖刚保存的文案。
-const busy = computed(() => loading.value || settling.value || drafting.size > 0)
+const busy = computed(() => loading.value || settling.value || drafting.size > 0 || recruitBusy.value)
+
+async function loadSuggestions() {
+  try {
+    const result = await api.suggestions('limit=100')
+    if (!Array.isArray(result?.list)) throw new Error('建议列表格式异常。')
+    items.value = result.list
+    feedback.clear()
+  } catch (error) {
+    msg.value = error?.message || '建议列表读取失败。'
+  }
+}
 
 async function load() {
   loading.value = true
   msg.value = ''
   try {
-    const [a, b, c] = await Promise.all([
-      api.suggestions('limit=100'), api.recruits(), api.leadsSettlement(8)])
-    items.value = a.list
-    feedback.clear()
-    recruits.value = b.list
-    settlement.value = c
-  } catch (e) { msg.value = e.message }
-  loading.value = false
+    await Promise.all([loadSuggestions(), refreshRecruits()])
+  } finally {
+    loading.value = false
+  }
 }
 
 async function toggleActed(row) {
@@ -74,44 +67,7 @@ async function settle() {
   }
 }
 
-async function saveRecruit() {
-  msg.value = ''
-  // 分渠道优先:填了任一渠道就按渠道提交(后端以明细之和为准),否则退回总量。
-  const channels = {}
-  if (dyNum.value !== '' || wxNum.value !== '') {
-    channels.douyin = parseInt(dyNum.value || '0', 10)
-    channels.wechat = parseInt(wxNum.value || '0', 10)
-  }
-  const total = Object.keys(channels).length
-    ? channels.douyin + channels.wechat
-    : parseInt(recruitsNum.value || '0', 10)
-  if (!Number.isFinite(total) || total < 0) { msg.value = '拉新数需为非负整数'; return }
-  if (!Object.keys(channels).length && !/^\d+$/.test(recruitsNum.value)) {
-    msg.value = '拉新数需为非负整数(或填分渠道)'; return
-  }
-  try {
-    const saved = await api.recruitUpsert(week.value, total, recruitNote.value, channels)
-    week.value = saved.week_start
-    msg.value = Object.keys(channels).length
-      ? `已记录 ${week.value} 起那周拉新:抖音 ${channels.douyin} / 公众号 ${channels.wechat}`
-      : `已记录 ${week.value} 起那周拉新 ${total} 人`
-    recruitsNum.value = ''
-    dyNum.value = ''
-    wxNum.value = ''
-    recruitNote.value = ''
-    await refreshRecruits()
-  } catch (e) { msg.value = e.message }
-}
-
-async function refreshRecruits() {
-  const [b, c] = await Promise.all([api.recruits(), api.leadsSettlement(8)])
-  recruits.value = b.list
-  settlement.value = c
-}
-
 function fmt(t) { return t ? t.slice(5, 16).replace('T', ' ') : '—' }
-// 模板里**别直接用 Object.keys** —— 依赖全局白名单,且未声明变量会整页白屏(踩过)。
-function hasAny(obj) { return !!obj && Object.keys(obj).length > 0 }
 onMounted(load)
 </script>
 
@@ -132,7 +88,7 @@ onMounted(load)
         <li><b>看结算复盘</b>。待结算表示尚无结果，0 人表示暂未观察到其他作者引用。标有「旧口径」的历史值仅供回看。</li>
       </ol>
     </details>
-    <p v-if="msg" :style="{ color: msg.includes('完成') || msg.includes('已记录') ? '#080' : '#c00' }">{{ msg }}</p>
+    <p v-if="msg" :class="msg.startsWith('结算完成') ? 'up' : 'down'" role="status">{{ msg }}</p>
 
     <div style="margin:10px 0">
       <button @click="onlyActed = !onlyActed">{{ onlyActed ? '显示全部' : '只看已发' }}</button>
@@ -185,42 +141,31 @@ onMounted(load)
     </table>
 
     <h2 style="margin-top:28px">拉新周录(总账)</h2>
-    <p class="muted">夸克官方不提供链接级转存统计(2026-09-29 确认)——每周从官方后台抄数录入。<b>填分渠道最好</b>:只有分开录,才能分别对账抖音/公众号两条链(两个都留空则按总量录)。</p>
-    <div style="margin:10px 0;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-      <label>所在周（按周一归档） <input v-model="week" type="date"></label>
-      <label>抖音 <input v-model="dyNum" type="number" min="0" style="width:70px" placeholder="42"></label>
-      <label>公众号 <input v-model="wxNum" type="number" min="0" style="width:70px" placeholder="18"></label>
-      <label>或总量 <input v-model="recruitsNum" type="number" min="0" style="width:80px" placeholder="仅总量"></label>
-      <label>备注 <input v-model="recruitNote" style="width:140px"></label>
-      <button @click="saveRecruit">录入</button>
-    </div>
+    <RecruitForm v-model="form" :disabled="recruitBusy || settling || loading" :saving="saving" @save="saveRecruit" />
+    <p v-if="saveNotice" role="status" :class="saveNotice.ok ? 'up' : 'down'">{{ saveNotice.text }}</p>
+    <p v-if="readErrors.recruits" role="alert" class="down">{{ readErrors.recruits }}</p>
     <table style="margin-top:8px;max-width:640px">
       <thead><tr><th>周起始</th><th>拉新数</th><th>分渠道</th><th>备注</th><th>录入时间</th></tr></thead>
       <tbody>
-        <tr v-for="r in recruits" :key="r.week_start">
-          <td>{{ r.week_start }}</td><td>{{ r.recruits }}</td>
+        <tr v-for="r in recruits" :key="r.id">
+          <td>{{ r.week_start }}</td>
+          <td :class="{ down: r.total_invalid }">{{ r.total_invalid ? '总量异常，请核对' : r.recruits }}</td>
           <td class="muted" style="font-size:12px">
-            <span v-if="r.channels && r.channels.douyin">抖音 {{ r.channels.douyin }}</span>
-            <span v-if="r.channels && r.channels.wechat"> · 公众号 {{ r.channels.wechat }}</span>
-            <span v-if="!hasAny(r.channels)">未分渠道</span>
+            <span :class="{ down: r.channels_invalid }">{{ channelText(r.channels, r.channels_invalid) }}</span>
           </td>
           <td class="muted">{{ r.note || '—' }}</td><td class="muted" style="font-size:12px">{{ fmt(r.created_at) }}</td>
         </tr>
-        <tr v-if="!recruits.length"><td colspan="5" class="muted">暂无录入</td></tr>
+        <tr v-if="!recruits.length && !readErrors.recruits && !recruitBusy"><td colspan="5" class="muted">暂无录入</td></tr>
       </tbody>
     </table>
 
     <h2 style="margin-top:28px">线索结算对账</h2>
-    <p class="muted">
-      系统侧 = <b>本周发现的线索数 + 转发量之和</b>;真值 = 你录的周拉新。
-      <b>两边口径不同源</b>:转发量是<b>别人视频</b>的(衡量这个资源在抖音有多热),
-      不是你自己的转化 —— <b>只看趋势是否同步,别拿它们相除当转化率</b>。
-      <span v-if="settlement.note"> {{ settlement.note }}</span>
-    </p>
+    <p v-if="readErrors.settlement" role="alert" class="down">{{ readErrors.settlement }}</p>
+    <p class="muted">系统侧统计本周发现的线索和转发量，周录来自自己账号的实际拉新。{{ settlement.note }}</p>
     <table style="margin-top:8px;max-width:760px">
       <thead><tr>
         <th>周起始</th><th>线索数</th><th>转发量合计</th>
-        <th>粗估(×{{ (settlement.coefficients || {}).douyin || 0.7 }})</th>
+        <th>粗估(×{{ settlement.coefficients?.douyin ?? 0.7 }})</th>
         <th>你录的真值</th><th>分渠道</th>
       </tr></thead>
       <tbody>
@@ -230,22 +175,24 @@ onMounted(load)
           <td>{{ w.share_total }}</td>
           <td class="muted">≈{{ w.estimated }}</td>
           <td>
-            <span v-if="w.record_conflict">同周多条，请核对</span>
+            <span v-if="w.record_conflict" class="down">同周多条，请核对</span>
+            <span v-else-if="w.total_invalid" class="down">总量异常，请核对</span>
             <span v-else-if="w.has_record">{{ w.recorded_total }}</span>
             <span v-else class="muted" style="font-size:12px">未录</span>
           </td>
           <td class="muted" style="font-size:12px">
-            <span v-if="w.recorded_channels && w.recorded_channels.douyin">抖音 {{ w.recorded_channels.douyin }}</span>
-            <span v-if="w.recorded_channels && w.recorded_channels.wechat"> · 公众号 {{ w.recorded_channels.wechat }}</span>
-            <span v-if="!hasAny(w.recorded_channels)">—</span>
+            <span v-if="w.has_record || w.total_invalid" :class="{ down: w.channels_invalid }">
+              {{ channelText(w.recorded_channels, w.channels_invalid) }}
+            </span>
+            <span v-else>—</span>
           </td>
         </tr>
       </tbody>
     </table>
     <h2 style="margin-top:28px">按推广号排行(谁最能带量)</h2>
     <p class="muted">
-      预估转化 = 该号的<b>互动量(转发量)之和 × 渠道系数</b> —— <b>全自动,不需要任何人填</b>。
-      (抖音看转发 ×70%,公众号看阅读 ×30%,可按你给的口径调。)
+      按推广号汇总线索和转发量。
+      此处按抖音转发量乘以 {{ settlement.coefficients?.douyin ?? 0.7 }} 估算。
       ⚠️ 抖音账号名被采集工具脱敏(如「籽***」),只能用来<b>区分不同号</b>,不能拿去站内搜人。
     </p>
     <table style="margin-top:8px;max-width:640px">
@@ -255,7 +202,7 @@ onMounted(load)
           <td>{{ a.author }}</td><td>{{ a.leads }}</td>
           <td>{{ a.share_total }}</td><td class="up">{{ a.estimated }}</td>
         </tr>
-        <tr v-if="!settlement.authors || !settlement.authors.length">
+        <tr v-if="!settlement.authors?.length && !readErrors.settlement && !recruitBusy">
           <td colspan="4" class="muted">还没有线索数据(抖音链每天 11:00 跑一轮)</td>
         </tr>
       </tbody>

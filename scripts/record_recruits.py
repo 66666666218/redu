@@ -22,6 +22,7 @@ from app.db.database import get_session_local, init_db
 from app.db.recruit_repository import recent_rows
 from app.services.recruit_week import WeekConflict, record
 from app.utils.calendar_week import monday, parse_day
+from app.utils.recruit_channels import InvalidRecruit, valid_count
 
 
 def main(argv: list[str]) -> int:
@@ -53,13 +54,14 @@ def _record_many(db: Session, argv: list[str], note: str) -> int:
         except ValueError:
             miss.append(f"{arg}(日期格式应为 YYYY-MM-DD)")
             continue
-        if not num.isdigit():
-            miss.append(f"{arg}(拉新数应为非负整数)")
-            continue
         try:
-            row = record(db, 1, week, int(num), note or None)
-        except WeekConflict as exc:
-            miss.append(str(exc))
+            count = int(num) if num.isdecimal() else -1
+        except ValueError:
+            count = -1
+        try:
+            row = record(db, 1, week, count, note or None)
+        except (WeekConflict, InvalidRecruit) as exc:
+            miss.append(f"{week} {exc}")
             continue
         hit[row.week_start.date()] = row.recruits
     # 多取一行，避免第八条所在的周还有一行被截断而误算总量。
@@ -67,7 +69,7 @@ def _record_many(db: Session, argv: list[str], note: str) -> int:
     dates = [monday(r.week_start.date()) for r in recent]
     lines = [f"  {r.week_start.date()} 拉新 {r.recruits} 人" + (f" | {r.note}" if r.note else "")
              for r in recent[:8]]
-    total = sum(r.recruits for r in recent[:8])
+    values = [r.recruits for r in recent[:8]]
     db.commit()
     print("已记录:", "、".join(f"{week} 起的那周 → 拉新 {n}" for week, n in hit.items()) or "(无)")
     if miss:
@@ -77,8 +79,10 @@ def _record_many(db: Session, argv: list[str], note: str) -> int:
         print(line)
     if len(dates) != len(set(dates)):
         print("存在同周多条记录，请核对后再合计")
+    elif not all(valid_count(n) for n in values):
+        print("存在异常拉新数，请核对后再合计")
     else:
-        print(f"  合计(近 {len(lines)} 周): {total}")
+        print(f"  合计(近 {len(lines)} 周): {sum(values)}")
     return 1 if miss else 0
 
 

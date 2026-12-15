@@ -15,8 +15,8 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.db.database import Base
 from app.db import models  # noqa: F401
+from app.db.database import Base
 from app.db.models import DouyinLead, PanRecruitWeekly, User
 from app.services import lead_settlement as ls
 
@@ -241,6 +241,7 @@ def test_natural_week_consistent_across_api_report_and_reminder(session) -> None
 
 def test_multiple_legacy_records_are_not_summed_or_overwritten(session) -> None:
     from fastapi import HTTPException
+
     from app.api.hotspot import RecruitIn, upsert_recruit
 
     monday = datetime.combine(_monday(1), datetime.min.time())
@@ -283,6 +284,7 @@ def test_legacy_week_overwrite_keeps_id_and_adjacent_week(session: Session, suff
 
 def test_legacy_conflict_at_lower_bound_is_counted_and_blocks_overwrite(session: Session) -> None:
     from fastapi import HTTPException
+
     from app.api.hotspot import RecruitIn, upsert_recruit
 
     start = _monday(1).isoformat()
@@ -310,6 +312,7 @@ def test_legacy_report_and_reminder_share_first_week(session: Session) -> None:
 
 def test_recent_list_rejects_bad_legacy_date_with_readable_error(session: Session) -> None:
     from fastapi import HTTPException
+
     from app.api.hotspot import list_recruits
 
     _legacy_week(session, 1, "oops")
@@ -335,6 +338,7 @@ def test_cli_skips_total_when_last_week_is_truncated(session: Session, capsys: p
 @pytest.mark.parametrize("day", ["2026-1-1", "20260101", "2026-W01-1", "2026-02-29"])
 def test_recruit_rejects_non_calendar_date(session: Session, day: str) -> None:
     from fastapi import HTTPException
+
     from app.api.hotspot import RecruitIn, upsert_recruit
 
     with pytest.raises(HTTPException) as error:

@@ -25,8 +25,9 @@ from sqlalchemy.orm import Session
 
 from app.db.models import DouyinLead, PanRecruitWeekly, SystemConfig
 from app.db.recruit_repository import rows_between
-from app.utils.calendar_week import monday
 from app.utils import get_logger
+from app.utils.calendar_week import monday
+from app.utils.recruit_channels import read_counts
 
 logger = get_logger(__name__)
 
@@ -50,29 +51,28 @@ def load_coefficients(db: Session) -> dict[str, float]:
     if row and row.value:
         try:
             saved = json.loads(row.value)
-            for k, v in saved.items():
-                if k in out and isinstance(v, (int, float)):
-                    out[k] = float(v)
-        except (ValueError, TypeError):
-            pass
+        except (ValueError, TypeError, RecursionError):
+            return out
+        if isinstance(saved, dict):
+            for name, value in saved.items():
+                if (name in out and isinstance(value, (int, float)) and not isinstance(value, bool)
+                        and 0 <= value <= 1):
+                    out[name] = float(value)
     return out
 
 
-def _channels_of(row: PanRecruitWeekly | None) -> dict[str, int]:
-    """周录行的**分渠道明细**;老行没有这个字段(空串)就返回空表。
-
-    空表不等于"没有数据" —— 调用方要拿 `has_record` 区分"录了但没分渠道"。
-    """
-    if row is None or not row.channels:
-        return {}
-    try:
-        d = json.loads(row.channels)
-    except (ValueError, TypeError):
-        return {}
-    return {str(k): int(v) for k, v in d.items() if isinstance(v, (int, float))}
+def _recorded_week(entries: list[PanRecruitWeekly]) -> dict:
+    if len(entries) != 1:
+        return {"record_conflict": bool(entries), "recorded_total": None if entries else 0,
+                "recorded_channels": {}, "total_invalid": False, "channels_invalid": False, "has_record": False}
+    row = entries[0]
+    counts = read_counts(row.recruits, row.channels)
+    return {"record_conflict": False, "recorded_total": counts.total, "recorded_channels": counts.channels,
+            **counts.flags, "has_record": counts.total is not None}
 
 
-def author_ranking(db: Session, user_id: int, days: int = 30) -> list[dict]:
+def author_ranking(db: Session, user_id: int, days: int = 30, *,
+                   coefficients: dict[str, float] | None = None) -> list[dict]:
     """按**推广号**聚合:谁最能带量。
 
     用户口径(2026-10-03):"根据播放量转化率去进行分析…**还能统计不同用户的情况**"。
@@ -82,7 +82,7 @@ def author_ranking(db: Session, user_id: int, days: int = 30) -> list[dict]:
     ⚠️ 抖音线索的 `author` 是 MediaCrawler **脱敏过的**(如「籽***」),所以它只能用来
     **区分不同号**,不能直接去站内搜人 —— 这是那个工具教学版的已知限制。
     """
-    coef = load_coefficients(db)
+    coef = coefficients if coefficients is not None else load_coefficients(db)
     cutoff = datetime.now() - timedelta(days=max(1, days))
     rows = db.execute(
         select(DouyinLead.author, func.count(), func.sum(DouyinLead.share_count))
@@ -175,11 +175,11 @@ def weekly_report(db: Session, user_id: int, weeks: int = 8) -> dict:
 
         {"week_start": "2026-09-29", "leads": 13, "share_total": 4123,
          "estimated": 2886.1,               # share_total × 先验系数(标注为粗估)
-         "recorded_total": 60,              # 用户录的周总量(0 = 没录)
+         "recorded_total": 60,              # 用 has_record 区分真实的 0 和未录
          "recorded_channels": {"douyin": 42, "wechat": 18},
          "has_record": true}
 
-    `has_record=False` 的周**要明显区别对待**:那是"你还没录",不是"这周没拉新"。
+    `has_record` 表示有唯一且可用的总量。冲突、总量异常与缺录分别标注。
     """
     today = date.today()
     this_monday = monday(today)
@@ -212,27 +212,16 @@ def weekly_report(db: Session, user_id: int, weeks: int = 8) -> dict:
     for i in range(max(1, weeks)):
         wk = (start + timedelta(weeks=i)).isoformat()
         side = per_week.get(wk, {"leads": 0, "share_total": 0})
-        entries = rec.get(wk, [])
-        conflict = len(entries) > 1
-        r = entries[0] if len(entries) == 1 else None
         out.append({
             "week_start": wk,
             "leads": side["leads"],
             "share_total": side["share_total"],
             "estimated": round(side["share_total"] * coef.get("douyin", 0.0), 1),
-            "record_conflict": conflict,
-            "recorded_total": None if conflict else (int(r.recruits) if r else 0),
-            "recorded_channels": _channels_of(r),
-            "has_record": r is not None,
+            **_recorded_week(rec.get(wk, [])),
         })
     recorded_weeks = sum(1 for x in out if x["has_record"])
     return {"weeks": out, "coefficients": coef, "recorded_weeks": recorded_weeks,
             # 按**推广号**聚合 —— 用户口径"还能统计不同用户的情况"(谁最能带量)
-            "authors": author_ranking(db, user_id, days=max(1, weeks) * 7),
-            "note": ("预估转化 = **互动量 × 渠道系数**(抖音看转发 70%,公众号看阅读 30%)——"
-                     "**全自动、不需要任何人填**。"
-                     "对账表右侧那栏是你**自己号**的真实拉新,两者不同源:"
-                     "**看趋势是否同步就好,别拿它们相除**。"
-                     if recorded_weeks else
-                     "还没有任何周录 —— 系统侧(预估转化)已经在算了,"
-                     "把官方后台的数字录进来,这张表才开始有意义。")}
+            "authors": author_ranking(db, user_id, days=max(1, weeks) * 7, coefficients=coef),
+            "note": ("预估转化按互动量乘以渠道系数计算。请对照周录观察趋势，两者口径不同。"
+                     if recorded_weeks else "当前没有可用于对账的周录总量。请补录或核对异常记录，预估转化仍按系统数据计算。")}

@@ -1,11 +1,10 @@
 """热点建议路由:一键标记「已发」+ 结算 + 拉新周录(预测→下注→结算闭环的 API 面)。"""
 from __future__ import annotations
 
-import json
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StrictInt
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -13,9 +12,9 @@ from sqlalchemy.orm import Session
 from app.auth import get_current_user
 from app.db import get_db, suggestion_repository
 from app.db.models import HotspotSuggestion, User
-from app.db.recruit_repository import recent_rows
 from app.services import hotspot_agent, recruit_week
 from app.utils.calendar_week import parse_day
+from app.utils.recruit_channels import InvalidRecruit
 
 router = APIRouter()
 
@@ -43,11 +42,11 @@ class ActedIn(BaseModel):
 
 class RecruitIn(BaseModel):
     week_start: str          # 所在周任意日期 YYYY-MM-DD，按周一归档
-    recruits: int
+    recruits: StrictInt
     # **分渠道明细**(2026-10-03 用户口径:"我只能给你我的",且要分渠道):
     # 如 `{"douyin": 42, "wechat": 18}`。只有分开录,才能分别对账两条链;
     # 给了明细就以**明细之和**为准(免得总数和明细打架)。
-    channels: dict[str, int] = {}
+    channels: dict[str, StrictInt] = Field(default_factory=dict)
     note: str = ""
 
 
@@ -162,13 +161,15 @@ def upsert_recruit(payload: RecruitIn, user: User = Depends(get_current_user),
         week = parse_day(payload.week_start)
     except ValueError as exc:
         raise HTTPException(400, "week_start 需为 YYYY-MM-DD") from exc
-    chans = {str(k)[:16]: max(0, int(v)) for k, v in (payload.channels or {}).items()}
     try:
-        row = recruit_week.record(db, user.id, week, payload.recruits, payload.note, chans)
+        row = recruit_week.record(db, user.id, week, payload.recruits, payload.note, payload.channels)
         result = {"status": "ok", "id": row.id, "week_start": row.week_start.date().isoformat(),
-                  "recruits": row.recruits, "channels": chans}
+                  "recruits": row.recruits, "channels": payload.channels}
         db.commit()
         return result
+    except InvalidRecruit as exc:
+        db.rollback()
+        raise HTTPException(422, str(exc)) from exc
     except recruit_week.WeekConflict as exc:
         db.rollback()
         raise HTTPException(409, str(exc)) from exc
@@ -188,28 +189,10 @@ def list_recruits(limit: int = 12, user: User = Depends(get_current_user),
                   db: Session = Depends(get_db)) -> dict:
     """拉新周录列表(最近在前),供与建议侧信号对账。"""
     try:
-        rows = recent_rows(db, user.id, limit)
+        return recruit_week.recent(db, user.id, limit)
     except (SQLAlchemyError, ValueError, TypeError) as exc:
         db.rollback()
         raise HTTPException(503, "周录读取失败，请检查数据库及历史日期") from exc
-    return {"total": len(rows), "list": [{
-        "id": r.id,
-        "week_start": r.week_start.strftime("%Y-%m-%d"), "recruits": r.recruits,
-        "channels": _channels_json(r.channels),
-        "note": r.note,
-        "created_at": r.created_at.isoformat() if r.created_at else None,
-    } for r in rows]}
-
-
-def _channels_json(raw: str) -> dict:
-    """周录的分渠道明细(老行没有 → 空表,前端据此显示"未分渠道")。"""
-    if not raw:
-        return {}
-    try:
-        d = json.loads(raw)
-    except (ValueError, TypeError):
-        return {}
-    return {str(k): v for k, v in d.items()} if isinstance(d, dict) else {}
 
 
 @router.get("/api/hotspot/suppliers")

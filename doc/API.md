@@ -1245,12 +1245,15 @@
   "channels": { "douyin": 42, "wechat": 18 } }
 ```
 
+> 2026-12-15 调整。仅登录用户可录入自己的周录。`recruits` 必填，`channels` 默认 `{}`。总量、各渠道及渠道合计须为 0 至 2147483647 的 JSON 整数，拒绝布尔值、字符串、小数、负数和超限值。渠道名为 1 至 16 个可见字符，首尾不能有空格。`note` 可省略，最多 255 个字符。
+> 校验失败返回 HTTP 422，保留原记录。例如 `{"detail":"渠道合计不能超过 2147483647"}`。字段类型不符时 `detail` 为 FastAPI 字段错误数组。传一项渠道仅保存这一项，显式的 `0` 会保留。同周重录会替换原明细，只录总量会清空原明细。
+>
 > 2026-12-14 调整。`week_start` 接受所在周任意日期，POST 统一返回该周周一。同周重录覆盖，列表保留历史原始日期便于核对。
 > 同周有多条历史记录时禁止覆盖，返回 HTTP 409，例如 `{"detail":"2026-09-21 所在周有多条历史记录，请先核对周录"}`。
 > **`channels` 是分渠道明细**(2026-10-03 用户口径:"我只能给你我的",且要**分渠道**给)——
 > 只有分开录,才能分别对账抖音/公众号两条链;**给了明细就以明细之和为准**,
 > 免得总数与明细打架。只传 `recruits` 仍按总量录(向后兼容)。
-> 落库为 `pan_recruit_weekly.channels`(JSON 列)。
+> `pan_recruit_weekly.channels` 使用文本列保存 JSON 对象。
 
 #### 查询拉新周录
 
@@ -1264,11 +1267,12 @@
   "total": 1,
   "list": [
     { "id": 1, "week_start": "2026-09-21", "recruits": 60, "channels": { "douyin": 42, "wechat": 18 },
-      "note": "含国庆活动", "created_at": "2026-09-28T09:00:00" }
+      "channels_invalid": false, "total_invalid": false, "note": "含国庆活动", "created_at": "2026-09-28T09:00:00" }
   ]
 }
 ```
 
+- 2026-12-15 列表和对账增加 `channels_invalid`、`total_invalid`。历史明细损坏、渠道名重复或明细合计与总量不符时，`channels_invalid` 为 `true`，明细返回 `{}`，保留有效总量。数据库空列、空串、空对象均表示未分渠道。总量本身无效时 `total_invalid` 为 `true`，总量返回 `null`。读取不会修改原记录。
 - 2026-12-15 增加记录 `id`，按原始日期时间、ID 倒序排列。`total` 为本次返回条数。同周多条会分别列出供核对。
 - POST、对账与提醒使用同一自然周，周一至周日均计入。兼容 SQLite 仅存日期、精确到秒或带微秒的旧记录。单条重录保留 ID，相邻周不受影响。提交日期严格使用 `YYYY-MM-DD`，格式错误返回 400。遇到无法解析的历史日期，写入返回 409，列表读取失败返回 503，例如 `{"detail":"周录读取失败，请检查数据库及历史日期"}`。
 - 命令行同批重复录入同一周，最终值以最后一次成功写入为准。最近 8 条涉及同周冲突时不显示合计。
@@ -1294,7 +1298,7 @@
   "weeks": [
     { "week_start": "2026-09-28", "leads": 13, "share_total": 4123, "estimated": 2886.1,
       "recorded_total": 60, "recorded_channels": { "douyin": 42, "wechat": 18 },
-      "has_record": true, "record_conflict": false }
+      "has_record": true, "record_conflict": false, "total_invalid": false, "channels_invalid": false }
   ],
   "authors": [
     { "author": "籽***", "leads": 5, "share_total": 812, "estimated": 568.4 }
@@ -1321,7 +1325,8 @@
 >
 > `share_total` 是本周线索所带**转发量之和**(别人视频的),`recorded_*` 是用户从官方后台
 > 抄来的**自己号**拉新 —— 两者**不同源**,对账时**看趋势、别相除**。
-> `has_record=false` 表示**这一周你还没录**,与"录了 0"是两件事。
+> 2026-12-15 起 `total_invalid` 或 `record_conflict` 为真时，`recorded_total` 为 `null`，`has_record=false` 且不计入 `recorded_weeks`。仅 `channels_invalid` 为真时仍按有效总量对账，`recorded_channels` 为空对象。两类异常均保留在原库供核对。
+> 缺录时 `has_record=false` 且 `recorded_total=0`。已录的零值返回 `has_record=true`。校准系数仅接受 0 至 1 的数值，缺失或异常项分别使用默认值。
 
 ### 11.6 供应商评分(2026-10-03 接出来)
 
