@@ -302,13 +302,13 @@ def wechat_collect_tick(settings: Settings | None = None) -> dict:
     try:
         schedule_service.ensure_all_users(db)
         now = datetime.now()
-        # 四定点作业:候选集必须无视用户间隔直接取所有启用的 wechat 设置。
+        # 定点作业:候选集必须无视用户间隔直接取所有启用的 wechat 设置。
         # 早期用 due_schedules(按 interval_minutes 过滤)导致间隔 ≥360min 的用户
         # 在 18:00 等"距上次不足间隔"的定点静默丢轮(2026-09-22 审计)。
         due = schedule_service.enabled_section_schedules(db, "wechat")
         for row in due:
             # 原子抢占:API 内嵌调度器与独立调度进程双跑时防重复监听
-            # force=True: 四定点作业自身即调度,不受用户间隔约束
+            # force=True: 定点作业自身即调度,不受用户间隔约束
             if not schedule_service.claim_schedule(db, row, now, force=True):
                 skipped += 1
                 continue
@@ -467,7 +467,7 @@ def build_jobs(scheduler: BackgroundScheduler) -> None:
     # (Cookie 生命周期优先);注意**轮次数 ≠ 列表请求数** —— 新加这轮捞新文靠 cover,
     # 不占 `/web/mp/articles` 那份会话额度,详见 `WECHAT_LISTEN_HOURS` 的说明。
     # misfire_grace_time=3600:定点错过后 1 小时内仍补跑(防止休眠/重启错过窗口)。
-    from app.services.schedule_service import WECHAT_LISTEN_HOURS
+    from app.services.schedule_service import WECHAT_LISTEN_HOURS, WECHAT_LISTEN_MINUTE
     # ⚠️⚠️ **挪到整点后 2 分钟**(2026-10-07)—— 起因是今天 04:00 / 08:00 / 14:00
     # **三轮监听全被 `database is locked` 挡死**,而 `busy_timeout` 明明有 30 秒,
     # 它却**只等 8 秒就失败**。机理:SQLite 对"**先读后写**"的锁升级**不走 busy_timeout**
@@ -477,7 +477,7 @@ def build_jobs(scheduler: BackgroundScheduler) -> None:
     # ⇒ 整点是最挤的时刻,监听挤在里面必输。
     # 错开 2 分钟就能避开那一波(它们是 */20、*/30 的整点档,不会在 :02 上再撞)。
     _add_job(scheduler, wechat_collect_tick,
-             CronTrigger(hour=",".join(str(h) for h in sorted(WECHAT_LISTEN_HOURS)), minute="2"),
+             CronTrigger(hour=",".join(str(h) for h in sorted(WECHAT_LISTEN_HOURS)), minute=WECHAT_LISTEN_MINUTE),
              "wechat_collect_tick", "wechat", misfire_grace_time=3600)
     _add_job(scheduler, run_fixed_time_digests, CronTrigger(minute="*"), "alert_fixed_time", "both")
     for func, job_id in ((retry_failed_runs, "auto_retry_failed_runs"), (check_collect_failures, "collect_failed_alert"),
@@ -584,15 +584,15 @@ def build_jobs(scheduler: BackgroundScheduler) -> None:
         (retire_dormant_tick_all_users, "34 5 * * *", {"minute": 34, "hour": 5}, "bench_retire", "wechat"),
         # 选题复盘周报已并入推送时段表(默认**周一 16:30**)
         # 多平台热榜速览卡已并入推送时段表(默认 10:30/21:30)
-        # 会员续费检查:每日 10:05(到期该收续费/超 24h 该踢名单 → 飞书);业务运营,归主实例
-        (_member_renewal, "5 10 * * *", {"minute": 5, "hour": 10}, "member_renewal", "wechat"),
+        # 会员续费检查:每日 10:04(到期该收续费/超 24h 该踢名单 → 飞书);业务运营,归主实例
+        (_member_renewal, "4 10 * * *", {"minute": 4, "hour": 10}, "member_renewal", "wechat"),
         # 事件归属:每 15 分钟把近 24h 快照归并为事件(跨平台共振/生命周期的基础层)
-        (_event_assign, "*/15 * * * *", {"minute": "*/15"}, "event_assign", "hotspot"),
-        (_agent_learn_all, "0 6 * * *", {"minute": 0, "hour": 6}, "agent_learning", "hotspot"),
-        (agent_tick_all_users, "*/30 * * * *", {"minute": "*/30"}, "early_agent_tick", "hotspot"),
+        (_event_assign, "6,21,36,51 * * * *", {"minute": "6,21,36,51"}, "event_assign", "hotspot"),
+        (_agent_learn_all, "4 6 * * *", {"minute": 4, "hour": 6}, "agent_learning", "hotspot"),
+        (agent_tick_all_users, "8,38 * * * *", {"minute": "8,38"}, "early_agent_tick", "hotspot"),
         (douhot_window_tick, _get_settings().douhot_window_cron, {"minute": "*/20"}, "douhot_window_tick", "hotspot"),
         # wr_skey 短效且轮换:主动换新则永不过期;失败即时推飞书。
-        # 计划读 settings.weread_refresh_cron(默认对齐 4 个监听定点前 10 分钟)。
+        # 计划读 settings.weread_refresh_cron(默认对齐 5 个监听定点前 10 分钟)。
         # ⚠️ 当年"对齐定点"的理由是"renewal 换新会话后 mp/articles 列表能列一会儿" ——
         # 2026-10-04 实测**开不出这个窗口**(续期 success+verified 后立刻再拉仍恒 -2041;
         # 续期只是同会话换 skey,不是新会话)。对齐现只为"每轮监听都拿到最新鲜的会话",
@@ -600,8 +600,8 @@ def build_jobs(scheduler: BackgroundScheduler) -> None:
         # ⚠️ 此前这里硬编码 "50 */6 * * *",settings 的对齐改动从未生效(2026-09-28 修复)
         (weread_refresh_tick, _get_settings().weread_refresh_cron, {"minute": 50, "hour": "*/6"}, "weread_refresh", "wechat"),
         # 选题 Agent 已并入推送时段表(默认 09:10/14:10/20:40)
-        # 建议结算:每日 22:00(v5 结算端:盘链全网扩散增量 repost_gain,2026-09-30 起 reads_gain 采样已废)
-        (settle_suggestions_all_users, "0 22 * * *", {"minute": 0, "hour": 22}, "suggestion_settle", "hotspot"),
+        # 建议结算:每日 22:04，按引用资源的其他作者去重
+        (settle_suggestions_all_users, "4 22 * * *", {"minute": 4, "hour": 22}, "suggestion_settle", "hotspot"),
         # 搜狗验证码红线约 30~50 次/天:每 4 小时一轮 × 每轮最多 5 词 = 30 次/天(安全区)
         (keyword_article_all_users, "40 */4 * * *", {"minute": 40}, "keyword_article", "wechat"),
         (candidate_discover_tick, _get_settings().candidate_discover_cron, {"minute": 20, "hour": 8}, "wechat_candidates", "wechat"),
@@ -675,7 +675,7 @@ def build_jobs(scheduler: BackgroundScheduler) -> None:
         # ★ **求1型数据汇总**(2026-10-30,用户「先收集数据发到管理群,再根据数据改策略」):
         # 每天一次,把近 24 小时的**分母**(扫描条数/命中条数/平均密度)发管理群。
         (demand_digest_tick, _get_settings().demand_digest_cron,
-         {"minute": 20, "hour": 21}, "demand_digest", "hotspot"),
+         {"minute": 22, "hour": 21}, "demand_digest", "hotspot"),
         # ★ **AI 分数线自动校准**(2026-10-29):用「AI 分数 ↔ 真实搬成」的配对挑阈值。
         # 每周一次就够(滚动 21 天、一次最多动 1 分);样本不足时只记「跳过」。
         (ai_calibrate_tick, _get_settings().ai_calibration_cron,
@@ -777,10 +777,10 @@ def build_jobs(scheduler: BackgroundScheduler) -> None:
         #    一个长期每天 6 人的资源不会触发 `push_surge`(没增量),但若它是新出现的,
         #    这一条会报 —— 那正是「主动发现」要抓的。
         # ⚠️ 角色 **wechat**:数据源 `push_ledger` 只在本机写(与上一条同一条理由)。
-        # ⚠️ 时刻 `:37` 与 `:33` 错开(两者都写 `FeishuAlert` 冷却门);
+        # ⚠️ 时刻 `:54` 与 `:33` 错开(两者都写 `FeishuAlert` 冷却门);
         #    `:41` 被 `quark_link_pull`(`41 */2`,持夸克凭据的重活)占着。
         (promo_forecast_tick, _get_settings().promo_forecast_cron,
-         {"minute": 37}, "promo_forecast", "wechat"),
+         {"minute": 54}, "promo_forecast", "wechat"),
         # ★ **破圈前预警**(2026-11-24):「**还没同行入局**时就把热点抓出来」。
         # 用户口径:「热点刚破圈 / 马上就要破圈的前夕 / 还没人发的时候能抓吗 ——
         #    等同行都一起发的时候再跟风往往就晚了」。
@@ -821,13 +821,13 @@ def build_jobs(scheduler: BackgroundScheduler) -> None:
         # ⚠️ 样本故意小(`link_audit_per_source`,默认 6 ⇒ 约 30 次探活):这是**日常盯趋势**;
         #   全量排查手动跑 `python scripts/link_audit.py --n 50`。
         # ⚠️ 角色 wechat:它读本机库里的链接、并用本机那几枚盘凭据去探活。
-        (link_audit_tick, _get_settings().link_audit_cron, {"minute": 8, "hour": 6},
+        (link_audit_tick, _get_settings().link_audit_cron, {"minute": 11, "hour": 6},
          "link_audit", "wechat"),
         # 跨实例健康可见(2026-10-03):远端每天推一张**板块健康卡**到管理员群。
         # 为什么推卡而不是本机轮询远端库:两边**库是独立的**,推飞书零配置、零新增暴露面;
         # 远端整机挂了这张卡就断,"该来没来"本身是信号(本机另有 peer_status 探活兜底)。
         # 角色 hotspot → 只在远端跑,本机不重复推。
-        (health_push_tick, _get_settings().health_push_cron, {"minute": 20, "hour": 9}, "health_push", "hotspot"),
+        (health_push_tick, _get_settings().health_push_cron, {"minute": 23, "hour": 9}, "health_push", "hotspot"),
         # 磁盘水位守卫(2026-10-03 全项目审查补):磁盘写满 → **整站 502**,而水位是**逐渐**涨的,
         # 远在崩溃前就有征兆 —— 属"本可以预警却没预警"的典型。角色 **both**:两端机器各有各的盘,
         # 各查自己的(不是"同一件事两边都推")。超阈值推管理员群,标题不含数字以免冷却门失效。

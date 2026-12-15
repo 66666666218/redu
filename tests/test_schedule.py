@@ -265,7 +265,7 @@ def test_wechat_collect_tick_handles_wechat_section(monkeypatch, session) -> Non
 
 
 def test_wechat_fixed_point_ignores_user_interval(monkeypatch, session) -> None:
-    """公众号四定点候选集无视用户间隔:间隔 720min 且 4h 前刚跑过的用户,
+    """公众号定点候选集无视用户间隔:间隔 720min 且 9h 前刚跑过的用户,
     在下一个定点(如 14:00→18:00)仍应被选入并监听,不再静默丢轮(2026-09-22 审计)。
     旧实现用 due_schedules(按间隔过滤)取候选,该用户根本进不了循环。"""
     _patch_session(monkeypatch, session)
@@ -273,10 +273,10 @@ def test_wechat_fixed_point_ignores_user_interval(monkeypatch, session) -> None:
     from app.services import wechat_monitor
 
     _add_user(session, 7)
-    # 用户设 720min 间隔,4 小时前跑过一次 → due_schedules 判"未到期"
+    # 用户设 720min 间隔,9 小时前跑过一次(保证早于上一时段) → due_schedules 判"未到期"
     row = svc.get_or_create(session, 7, "wechat")
     row.interval_minutes = 720
-    row.last_run_at = datetime.now() - timedelta(hours=4)
+    row.last_run_at = datetime.now() - timedelta(hours=9)
     session.commit()
     assert row not in svc.due_schedules(session, datetime.now())  # 旧口径会被间隔筛掉
 
@@ -292,7 +292,7 @@ def test_wechat_fixed_point_ignores_user_interval(monkeypatch, session) -> None:
 
 
 def test_next_wechat_listen_at() -> None:
-    """定点作业"下次预计"取最近的未过定点,跨天回绕到 4:00。
+    """定点作业"下次预计"取最近的未过定点,跨天回绕到 4:02。
 
     ⚠️ 期望值**跟着 `WECHAT_LISTEN_HOURS` 走**(2026-11-17 加了 10 点):
     这个函数就是"按那份常量算下一个定点",测试若硬写死一个时刻,常量一改就会红 ——
@@ -303,10 +303,10 @@ def test_next_wechat_listen_at() -> None:
 
     def _want(now: datetime) -> datetime:
         for h in hours:
-            cand = now.replace(hour=h, minute=0, second=0, microsecond=0)
+            cand = now.replace(hour=h, minute=2, second=0, microsecond=0)
             if cand > now:
                 return cand
-        return (now + timedelta(days=1)).replace(hour=hours[0], minute=0, second=0,
+        return (now + timedelta(days=1)).replace(hour=hours[0], minute=2, second=0,
                                                  microsecond=0)
 
     for now in (datetime(2026, 9, 22, 9, 5), datetime(2026, 9, 22, 21, 0),
@@ -316,8 +316,8 @@ def test_next_wechat_listen_at() -> None:
         assert got == _want(now), f"{now} → {got},不是最近的定点"
 
     # 具体时刻仍钉一次(改常量时这里会红,**是有意的**:逼改的人确认这是决策而不是手滑)
-    #: 2026-11-17 起定点 = 4/8/10/14/20 ⇒ 09:05 之后最近的是 10:00(旧值是 14:00)
-    assert svc.next_wechat_listen_at(datetime(2026, 9, 22, 9, 5)) == datetime(2026, 9, 22, 10, 0)
+    #: 2026-11-17 起定点 = 4/8/10/14/20 ⇒ 09:05 之后最近的是 10:02(旧值是 14:02)
+    assert svc.next_wechat_listen_at(datetime(2026, 9, 22, 9, 5)) == datetime(2026, 9, 22, 10, 2)
 
 
 def test_wechat_listen_gap_hours_covers_night_gap() -> None:
@@ -343,7 +343,7 @@ def test_wechat_schedule_row_reports_fixed_hours(session) -> None:
     row.last_run_at = datetime.now().replace(microsecond=0) - timedelta(days=2)
     session.commit()
     out = svc._to_dict(session, row)
-    assert out["fixed_hours"].startswith("4:00") and "20:00" in out["fixed_hours"]
+    assert out["fixed_hours"].startswith("04:02") and "20:02" in out["fixed_hours"]
     assert out["next_run_at"] == svc.next_wechat_listen_at().isoformat(sep=" ", timespec="seconds")
     wb = svc._to_dict(session, svc.get_or_create(session, 7, "weibo"))
     assert wb["fixed_hours"] == ""  # 其它板块仍按间隔估
@@ -373,7 +373,7 @@ def test_claim_schedule_race_second_claimant_loses(session) -> None:
 
 
 def test_claim_schedule_force_race_second_claimant_loses(session) -> None:
-    """定点作业 force=True:无视间隔,但同刻双进程只有一个能抢到(乐观锁防双跑)。"""
+    """定点作业 force=True:无视间隔,但同刻双进程只有一个能抢到(时段防双跑)。"""
     from datetime import datetime, timedelta
 
     from app.db.models import UserSchedule
@@ -389,7 +389,7 @@ def test_claim_schedule_force_race_second_claimant_loses(session) -> None:
     second = UserSchedule(id=row.id, user_id=9, section="wechat",
                           interval_minutes=120, enabled=True, last_run_at=row.last_run_at)
     assert svc.claim_schedule(session, row, now, force=True) is True   # 第一个抢到并刷新
-    assert svc.claim_schedule(session, second, now, force=True) is False  # 旧值已不匹配→抢不到
+    assert svc.claim_schedule(session, second, now, force=True) is False  # 同一时段不能重复领取
 
 
 def test_instance_role_filters_jobs(monkeypatch) -> None:
@@ -545,3 +545,16 @@ def test_预判回验只在wechat侧登记(monkeypatch) -> None:
     assert "forecast_review" in _ids("wechat")
     assert "forecast_review" not in _ids("hotspot"), \
         "远程 push_ledger 0 行 ⇒ 它跑只会产出「到期 0」的假绿"
+
+
+def test_claim_force_rejects_fresh_read_same_slot(session) -> None:
+    _add_user(session, 9)
+    row = svc.get_or_create(session, 9, "wechat")
+    now = datetime(2026, 12, 14, 8, 2)
+    assert svc.next_wechat_listen_at(now - timedelta(minutes=1)) == now
+    assert svc.claim_schedule(session, row, now, force=True)
+    with sessionmaker(bind=session.get_bind())() as other:
+        refreshed = other.get(UserSchedule, row.id)
+        assert not svc.claim_schedule(other, refreshed, now + timedelta(seconds=1), force=True)
+        assert not svc.claim_schedule(other, refreshed, now + timedelta(minutes=28), force=True)
+    assert svc.claim_schedule(session, row, now + timedelta(hours=2), force=True)

@@ -49,23 +49,38 @@ DEFAULT_INTERVALS = {"wechat": 60}
 #   新加这轮捞新文靠的是 **cover(每号一次、不占列表额度)**,它才是凌晨那轮
 #   `new=172.8`(列表只问 28.5 个号)的真正来源。加轮次不等于加列表请求。
 WECHAT_LISTEN_HOURS = (4, 8, 10, 14, 20)
+WECHAT_LISTEN_MINUTE = 2
+
+
+def wechat_fixed_hours() -> str:
+    return " / ".join(f"{h:02d}:{WECHAT_LISTEN_MINUTE:02d}" for h in sorted(WECHAT_LISTEN_HOURS))
+
+
+def _wechat_slot(now: datetime) -> datetime:
+    """最近已到的定点。延迟执行仍归到同一个时段，午夜前后按前日末轮处理。"""
+    for hour in sorted(WECHAT_LISTEN_HOURS, reverse=True):
+        point = now.replace(hour=hour, minute=WECHAT_LISTEN_MINUTE, second=0, microsecond=0)
+        if point <= now:
+            return point
+    return (now - timedelta(days=1)).replace(hour=max(WECHAT_LISTEN_HOURS), minute=WECHAT_LISTEN_MINUTE,
+                                             second=0, microsecond=0)
 
 
 def next_wechat_listen_at(now: datetime | None = None) -> datetime:
     """下一个监听定点:今天尚未到的最早定点,都没有则明天最早那个。"""
     now = now or datetime.now()
     for hour in sorted(WECHAT_LISTEN_HOURS):
-        cand = now.replace(hour=hour, minute=0, second=0, microsecond=0)
+        cand = now.replace(hour=hour, minute=WECHAT_LISTEN_MINUTE, second=0, microsecond=0)
         if cand > now:
             return cand
     first = min(WECHAT_LISTEN_HOURS)
-    return (now + timedelta(days=1)).replace(hour=first, minute=0, second=0, microsecond=0)
+    return (now + timedelta(days=1)).replace(hour=first, minute=WECHAT_LISTEN_MINUTE, second=0, microsecond=0)
 
 
 def wechat_listen_gap_hours() -> float:
     """定点之间最大的空档(小时)——健康页判"数据停滞"的基准。
 
-    4 个定点是不均匀分布的(20:00→次日 4:00 空 8h),用用户 interval_minutes(默认 60)
+    定点是不均匀分布的(20:02→次日 04:02 空 8h),用用户 interval_minutes(默认 60)
     会把正常的夜间空档算成"停滞 8.8h"而误标 DEGRADED。
     """
     hours = sorted(WECHAT_LISTEN_HOURS)
@@ -105,7 +120,7 @@ def _to_dict(db: Session, row: UserSchedule) -> dict:
         "last_run_at": row.last_run_at.isoformat(sep=" ", timespec="seconds") if row.last_run_at else None,
         "next_run_at": _next_run(row).isoformat(sep=" ", timespec="seconds") if row.enabled else None,
         # 定点板块(公众号)不理会 interval:前端据此说明"改间隔不影响它"
-        "fixed_hours": " / ".join(f"{h}:00" for h in sorted(WECHAT_LISTEN_HOURS)) \
+        "fixed_hours": wechat_fixed_hours() \
             if row.section == "wechat" else "",
     }
 
@@ -239,10 +254,10 @@ def due_schedules(db: Session, now: datetime | None = None) -> list[UserSchedule
 def enabled_section_schedules(db: Session, section: str) -> list[UserSchedule]:
     """某板块所有"已启用 + 用户未停用"的采集设置,**无视用户间隔**。
 
-    供公众号"四定点"作业用:这类作业的触发时刻由 CronTrigger 决定(4/8/14/20 点),
+    供公众号定点作业用:这类作业的触发时刻由 CronTrigger 决定,
     本身就代表调度意图;若复用 due_schedules 的间隔判定,设了 ≥360 分钟间隔的用户
     会在某些定点(如 4:00→8:00 仅隔 4h)永久不被选入候选,静默丢轮且无失败记录。
-    并发防重交给调用方的 claim_schedule(force=True)乐观锁,不靠这里的间隔。
+    并发防重交给调用方的 claim_schedule(force=True)按时段原子更新,不靠这里的间隔。
     与 due_schedules 同口径用 `notin_(停用 id)` 精确剔除显式停用者(孤儿频率记录维持旧行为)。
     """
     disabled_ids = select(User.id).where(User.enabled.is_(False))
@@ -269,19 +284,16 @@ def claim_schedule(db: Session, row: UserSchedule, now: datetime | None = None,
     from sqlalchemy import update
 
     now = now or datetime.now()
-    # force=True: 定点作业(公众号四定点)无视用户间隔,但仍须防并发双跑。
-    # 旧写法 `... | force` 让 WHERE 恒真→两进程都判"抢到",抢占形同虚设。
-    # 改为对"本次读到的 last_run_at"做乐观锁:库里已被他进程刷新则 rowcount=0。
     if force:
-        observed = row.last_run_at
-        guard = (UserSchedule.last_run_at.is_(None) if observed is None
-                 else UserSchedule.last_run_at == observed)
+        # 每个用户/板块一行。由数据库比较时段起点，即使另一个进程重新读到了新值也不能重复领取。
+        slot = _wechat_slot(now)
+        guard = UserSchedule.last_run_at.is_(None) | (UserSchedule.last_run_at < slot)
     else:
         expiry = now - timedelta(minutes=row.interval_minutes or 1)
         guard = (UserSchedule.last_run_at.is_(None)) | (UserSchedule.last_run_at <= expiry)
     result = db.execute(
         update(UserSchedule)
-        .where(UserSchedule.id == row.id, guard)
+        .where(UserSchedule.id == row.id, UserSchedule.enabled.is_(True), guard)
         .values(last_run_at=now)
     )
     db.commit()

@@ -491,10 +491,10 @@ class Settings(BaseSettings):
     promo_forecast_top: int = 5
     #: 冷却 **168h**:一个桶的「头 24h」只有一个,重复报同一件事只是噪音
     promo_forecast_cooldown_hours: int = 168
-    #: ⚠️ 时刻 **:37** —— 不与 push_surge(:33) 同分钟(两者都会往 FeishuAlert 写),
+    #: ⚠️ 时刻 **:54** —— 不与 push_surge(:33) 同分钟(两者都会往 FeishuAlert 写),
     #: 也不撞 `quark_link_pull`(`41 */2`,它持有夸克凭据、是重活,别跟它抢),
     #: 更不落 `:00/:30` 网格(`test_job_stagger` 是硬守卫)。
-    promo_forecast_cron: str = "37 * * * *"
+    promo_forecast_cron: str = "54 * * * *"
     # ---- **破圈前预警**(2026-11-24)----
     # 用户口径:「热点**刚破圈 / 马上就要破圈的前夕 / 还没有同行入局**的时候能抓吗 ——
     # 就像《斗破苍穹》几个小时到顶;等同行都一起发的时候再跟风往往就晚了」。
@@ -1609,7 +1609,8 @@ class Settings(BaseSettings):
     #: ⚠️ **21:20 → 21:21**(2026-11-18):`:20` 与 `douyin_peer`(`20 */3`)撞在同一分钟 ——
     #: 两条都是 DB 写方,`test_job_stagger` 的「定点作业不挤在同一分钟」当场红。
     #: 这对撞在 11-18 之前就已存在(用 HEAD 工作区复跑确认过),不是新作业引入的。
-    demand_digest_cron: str = "21 21 * * *"
+    # 2026-12-15 再错开事件归并的 :21。
+    demand_digest_cron: str = "22 21 * * *"
     # ---- 小红书(2026-10-30,用户「小红书上的热点大瓜应该更好监控」)----
     #: 开关。⚠️ 它要求**人**开着那个 CDP 浏览器(`python tools/xhs_cdp.py launch`)并登录过;
     #: 不可达时本轮自动跳过,不会自己拉起浏览器(脚本拉起会让 `navigator.webdriver=True`)。
@@ -1915,7 +1916,7 @@ class Settings(BaseSettings):
     #: **链接体检**(2026-10-16):抽样探活我方分享链 + 判"货不对版/空分享"。
     #: 样本故意小(默认每来源 6 条 ≈ 30 次探活)—— 这是**日常盯趋势**;
     #: 全量排查手动跑 `python scripts/link_audit.py --n 50`(见 `doc/链接体检.md`)。
-    link_audit_cron: str = "8 6 * * *"
+    link_audit_cron: str = "11 6 * * *"
     link_audit_per_source: int = 6
     link_audit_alert: bool = True            # 有坏链就推管理群(链腐是每天在发生的)
     #: **小红书 CDP 路**(2026-10-16 用户拍板「接 CDP 路」+「每轮 1~2 词」)。
@@ -1961,7 +1962,7 @@ class Settings(BaseSettings):
     # ② 远端每天推一张**板块健康卡**到管理员群(零配置、零暴露面);远端整机挂了这张卡就断,
     #    "该来没来"本身就是信号。作业角色 hotspot → 只在远端跑,本机不重复推。
     health_push_enabled: bool = True
-    health_push_cron: str = "20 9 * * *"
+    health_push_cron: str = "23 9 * * *"
     # ③ 磁盘水位守卫(2026-10-03 全项目审查补):磁盘写满 → **整站 502**(写不进库、写不进日志),
     #    而水位是**逐渐**涨上来的,远在崩溃之前就有征兆 —— 这是最典型"本可以预警却没预警"的故障。
     #    每天查一次,超 `disk_warn_ratio` 推**管理员群**(运维信息,按 2026-10-01 受众分流口径);

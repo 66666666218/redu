@@ -623,16 +623,16 @@
   },
   "data": { "weibo": "...", "xianyu": null, "douhot": "...", "baidu": "...", "wechat": "..." },
   "wechat_monitor": { "benchmarks": 81, "users": 2, "articles_24h": 20,
-                      "fixed_hours": "4:00 / 8:00 / 14:00 / 20:00", "next_point": "2026-09-22T14:00",
+                      "fixed_hours": "04:02 / 08:02 / 10:02 / 14:02 / 20:02", "next_point": "2026-09-22T14:02",
                       "pan_30d": 226, "transferred_30d": 202, "pending_30d": 0,
                       "dead_source_30d": 24, "quark_cookie_users": 1 },
   "feishu": { "pushes_by_section": [ {"section": "douhot", "count": 106}, {"section": "wechat", "count": 40} ], "last_push": "..." },
   "cookies": { "goofish": 1, "weread": 2, "quark": 1, "baidupan": 1 }
 }
 ```
-> `platforms` 每项为最近一次 `RunRecord`(采集运行)状态;`last_status=failed` 且 `last_detail` 含"滑块/限流"即闲鱼被风控。公众号的 kind 是 `wechat_listen`(定点作业,`runs_24h` 恒 ≤4 属正常)。
+> `platforms` 每项为最近一次 `RunRecord`(采集运行)状态;`last_status=failed` 且 `last_detail` 含"滑块/限流"即闲鱼被风控。公众号的 kind 是 `wechat_listen`(定点作业,默认每天 5 轮)。
 > `data` 各平台最新一条数据写入时间(为空=该平台从未进数据);`feishu` 为飞书推送计数/最近推送;`cookies` 为各平台已配 Cookie 的用户数(平台名含 `weread`/`quark`/`baidupan`/`dajiala` 等)。
-> `wechat_monitor` 是公众号专属指标:`benchmarks` 全站在监对标号数、`users` 有在监号的用户数、`articles_24h` 近 24h 新收文章、`fixed_hours` 定点时刻、`next_point` 下一轮。
+> `wechat_monitor` 是公众号专属指标:`benchmarks` 全站在监对标号数、`users` 有在监号的用户数、`articles_24h` 近 24h 新收文章、`fixed_hours` 定点时刻（2026-12-15 修正，按实际分钟显示）、`next_point` 下一轮。
 > 转存覆盖率(近 30 天带盘链文章,决定飞书标题点进去是"我方夸克链"还是公众号原文):`pan_30d` 带盘链文章数、`transferred_30d` 已换成我方夸克链、`pending_30d` 仍在补转存队列、`dead_source_30d` 源分享被封(41031)永久转不了、`quark_cookie_users` 配了夸克 Cookie 的用户数(为 0 时 `pending` 只增不减)。
 
 
@@ -745,7 +745,7 @@
 | `min_interval` | 最小间隔(分钟),默认 10;低于该值返回 400 |
 | `cookie_ready` | 该板块是否已配好 Cookie;为 `false` 时不会采集 |
 | `enabled` | 是否启用该板块的定时采集;停用时 `next_run_at` 为 `null` |
-| `fixed_hours` | **定点作业板块**(公众号监听)的触发时刻,如 `"4:00 / 8:00 / 14:00 / 20:00"`。此时 `interval_minutes` **不参与调度**(抢占走 `force=True`),`next_run_at` 也按下一个定点而非"上次+间隔"计算;其它板块恒为 `""` |
+| `fixed_hours` | **定点作业板块**(公众号监听)的触发时刻,如 `"04:02 / 08:02 / 10:02 / 14:02 / 20:02"`。此时 `interval_minutes` **不参与调度**(抢占走 `force=True`),`next_run_at` 也按下一个定点而非"上次+间隔"计算;其它板块恒为 `""` |
 
 ### 8.2 设置某板块的采集频率
 
@@ -1203,7 +1203,7 @@
 > 2026-12-14 口径变更：`repost_gain` 为同一用户监测范围内，执行时间与归因原文入库时间两者较晚者起，
 > 在其他文章中引用目标盘链的不同作者数。只将一对一的源链和我方链视为别名。排除原作者和空作者。
 > 可重复结算，原文离开近 30 天窗口后保留原结果。历史未重算数据仍为旧口径。此值不能代表真实转存量。
-> 调度作业 id:`suggestion_settle`(每日 22:00)。
+> 调度作业 id:`suggestion_settle`(每日 22:04)。
 > ⚠️ **`reads_gain` 已从响应里摘掉(2026-10-03)**:2026-09-30 放弃 dajiala 阅读采样后它
 > **永远是 0**,而返回 0 会被读成"阅读增量为 0"而不是"**这项早就不测了**" ——
 > 属于"拿假 0 冒充真数据"。列仍在表里(兼容旧行),只是不再对外给。
@@ -1321,7 +1321,7 @@
 > 这个探活把两种情况分开。用的是对端**已有的公开 `/healthz`**,**不新增任何暴露面**。
 > 未配 `PEER_HEALTH_URL` 时返回 `{"configured": false}`,不探、不报错。
 >
-> 配套:远端每天 09:20(`health_push`)往**管理员群**推一张**板块健康卡**(仅在远端跑,
+> 配套:远端每天 09:23(`health_push`)往**管理员群**推一张**板块健康卡**(仅在远端跑,
 > 角色 `hotspot`)。⚠️ **只推管理员群,不回落主群** —— 采集源健康属运维噪音,
 > 推进客户群是事故;没配 `FEISHU_WEBHOOK_ADMIN` 就安静跳过。
 

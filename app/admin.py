@@ -428,7 +428,7 @@ def collection_health(db: Session) -> dict:
 
     # 公众号监听的专属指标:它不是"每轮采一批"的热榜,运维要看在监面(对标号)、
     # 进账(新文)和下一定点——这几项在 platforms/data 两栏里都体现不出来。
-    from app.services.schedule_service import WECHAT_LISTEN_HOURS, next_wechat_listen_at
+    from app.services.schedule_service import next_wechat_listen_at, wechat_fixed_hours
 
     wechat_monitor = {
         "benchmarks": db.scalar(select(func.count(WechatBenchmark.id)).where(
@@ -437,7 +437,7 @@ def collection_health(db: Session) -> dict:
             WechatBenchmark.active.is_(True))) or 0,
         "articles_24h": db.scalar(select(func.count(WechatArticle.id)).where(
             WechatArticle.created_at >= since)) or 0,
-        "fixed_hours": " / ".join(f"{h}:00" for h in sorted(WECHAT_LISTEN_HOURS)),
+        "fixed_hours": wechat_fixed_hours(),
         "next_point": next_wechat_listen_at().isoformat(timespec="minutes"),
     }
 

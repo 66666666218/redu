@@ -118,15 +118,18 @@ WeRSS(容器,成熟实现,含free_publish降级)
 | 作业 | 频率 | 职责 |
 |---|---|---|
 | collect_tick | 每分钟 | 四板块按用户间隔采集（微博/百度/抖音/闲鱼） |
-| wechat_collect_tick | 4/8/14/20 点 | 公众号监听(**自适应分批**:批=ceil(池/4)夹[8,75];沉睡号(miss≥7)每3轮1次;扩建无需手调) |
-| weread_refresh_tick | 每 6 小时 :50 | 微信读书 Cookie 主动续期（rt 单次编码自洽） |
+| wechat_collect_tick | 04:02 / 08:02 / 10:02 / 14:02 / 20:02 | 公众号监听，同一用户每时段至多抢占一次 |
+| weread_refresh_tick | 03:52 / 07:52 / 09:52 / 13:52 / 19:52 | 监听前续期 |
 | douhot_window_tick | 20 分钟 | 抖音多窗口对比 |
 | hotspot_agent_tick | **09:10/14:10/20:40** | 热点选题建议(三层匹配+机会分) —— ⚠️ **没有独立 cron**,由 `push_timeline` 的 `agent` 类驱动(改时段改那里,不是这里) |
-| settle_suggestions | 22:00 | 建议结算（盘链扩散增量）+ acted 自动归因 |
-| event_assign | 15 分钟 | 跨平台事件归并 |
+| suggestion_settle | 22:04 | 建议结算（盘链扩散增量）+ acted 自动归因 |
+| event_assign | 每小时 06、21、36、51 分 | 跨平台事件归并 |
+| early_agent_tick / agent_learning | 每小时 08、38 分 / 每天 06:04 | 推送与回测 |
+| member_renewal / link_audit | 10:04 / 06:11 | 会员与链接检查 |
+| promo_forecast / demand_digest | 每小时 54 分 / 21:22 | 资源预警和需求汇总 |
 | push_timeline | 每分钟 tick | **7 类推送的统一时段表**(日报 07:30 / 选题 Agent 09:10·14:10·20:40 / 热榜速览 10:30·21:30 / 选题分析 11:30 / 爆点回顾周一 13:30 / 复盘周报周一 16:30 / 洞察周报周日 19:00) —— 改时间改库里配置,即时生效 |
-| health_push / health_stalls / check_collect_failures | 09:20 / 30 分钟 | 采集源健康卡(**远端推管理员群**)/ 停摆告警 / 失败聚合告警 |
-| pan_cookie_keepalive | 7:00 | 网盘 Cookie 保活 |
+| health_push / health_stalls / check_collect_failures | 09:23 / 30 分钟 | 采集源健康卡(**远端推管理员群**)/ 停摆告警 / 失败聚合告警 |
+| pan_cookie_keepalive | 07:34 | 网盘 Cookie 保活 |
 | check_collect_failures / health_stalls | 30 分钟 | 失败聚合告警（含 ✅ 恢复确认）/ 停摆告警 |
 | cleanup_old_data | **3:10** | 数据保留治理(**按表分档**,见 `doc/operations.md` §数据保留;⚠️ 曾在 4:00,与 `wechat_collect_tick` 撞、争 SQLite 写锁,2026-10-03 错开) |
 
@@ -155,6 +158,6 @@ WeRSS(容器,成熟实现,含free_publish降级)
 
 `last_run_at` 跟踪调度活性。执行成功更新 `last_ok_at` 并清除最近错误。异常、明确失败、部分失败或非空 `failed` 会累计错误。无到期任务、空推送轮次和显式跳过只更新调度活性。新任务可返回 `JobResult`。旧任务返回普通计数或 `None` 仍表示正常完成。
 
-### 保留期清理（2026-12-14）
+### 保留期清理（2026-12-15）
 
 每批最多选择 400 个过期事件或文章 ID，先删除事件成员或文章的盘链、改写稿、流量采样，再删除父记录。沿用无盘链文章 60 天、带盘链文章 180 天的保留规则。所有批次同事务提交，父子清理失败时回滚。历史孤儿记录另行检查。
