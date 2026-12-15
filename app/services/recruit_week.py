@@ -1,19 +1,16 @@
 """周录的 API、命令行与报表使用同一周一基准。"""
 import json
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time
 
 from sqlalchemy.orm import Session
 
 from app.db.models import PanRecruitWeekly
 from app.db.recruit_repository import week_rows
+from app.utils.calendar_week import monday
 
 
 class WeekConflict(ValueError):
     """同一自然周有多条历史周录，需要核对。"""
-
-
-def monday(day: date) -> date:
-    return day - timedelta(days=day.weekday())
 
 
 def record(db: Session, user_id: int, day: date, total: int, note: str | None,
