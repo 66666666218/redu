@@ -7,6 +7,7 @@
 import os
 
 import pytest
+from sqlalchemy.orm import Session
 
 os.environ.setdefault("JWT_SECRET", "test_secret_0123456789abcdef0123456789abcdef")
 os.environ.setdefault("DATABASE_URL", "sqlite://")
@@ -337,16 +338,13 @@ def _add_run(db, kind, detail, status="success", minutes_ago=1):
     db.commit()
 
 
-def _row(db, name, role="hotspot"):
-    """取某条链的判定行。`role` 决定**在哪一侧判** —— 与 `check_chains` 同一口径
-    (★ 2026-12-12:双链回云端,`resource_presence` kind 归 `hotspot`,默认 `hotspot` 侧
-    就是归属侧,按本地记录判;`wechat` 侧只看"跑在另一侧"说明)。"""
-    import types
-
+def _row(db: Session, name: str, role: str = "wechat") -> dict:
+    """默认从公众号侧查看体检结果。热点侧的用例显式传入角色。"""
     from app.services.chain_health import check_chains
+    from config.settings import Settings
 
-    return next(r for r in check_chains(db, settings=types.SimpleNamespace(scheduler_role=role))
-                if r["name"] == name)
+    settings = Settings.model_construct(scheduler_role=role)
+    return next(r for r in check_chains(db, settings=settings) if r["name"] == name)
 
 
 class TestPartialFailureIsNotDrowned:
@@ -404,7 +402,9 @@ class TestUnwatchedChainsAreNowWatched:
             assert "quark_kouling" in {c[1] for c in CHAINS}
             _add_run(db, "quark_kouling",
                      "试8 成功0 (其中**三盘互通复用0**) 失败2;主因:环境前置检查未过:雷电窗口不在前台")
-            r = _row(db, "网盘·夸克口令转存")
+            owner = _row(db, "网盘·夸克口令转存", role="hotspot")
+            assert owner["level"] == YELLOW and "成功=0" in owner["detail"]
+            r = _row(db, "网盘·夸克口令转存", role="wechat")
             assert r["level"] == YELLOW and "远程" in r["detail"], r
             assert "quark_link_pull" in r["detail"], f"要给本机的观测口:{r['detail']}"
         finally:

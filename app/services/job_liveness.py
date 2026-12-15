@@ -30,6 +30,7 @@ from typing import Any, Protocol, TypedDict
 from sqlalchemy.orm import Session
 
 from app.db.heartbeat_repository import HeartbeatSnapshot, read_heartbeats
+from config.settings import Settings
 
 
 class ScheduledJob(Protocol):
@@ -155,11 +156,12 @@ def should_have_fired(trigger: Any, since: datetime, now: datetime) -> bool:
         return True
 
 
-def audit(session: Session, scheduler: Any | None = None, now: datetime | None = None) -> AuditReport:
+def audit(session: Session, scheduler: Any | None = None, now: datetime | None = None, *,
+          settings: Settings | None = None) -> AuditReport:
     """只读核对本实例的排期与实际执行记录。注入调度器时检查其已注册作业。"""
     from app.services.scheduler import expected_jobs
 
-    candidates = expected_jobs() if scheduler is None else scheduler.get_jobs()
+    candidates = expected_jobs(settings) if scheduler is None else scheduler.get_jobs()
     jobs: list[ScheduledJob] = sorted(candidates, key=lambda j: j.id)
     beats = read_heartbeats(session, [j.id for j in jobs])
     # 存量心跳按宿主本地时间存为无时区日期。统一后再计算已过秒数。

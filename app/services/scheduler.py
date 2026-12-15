@@ -352,7 +352,7 @@ def _agent_learn_all() -> JobResult:
     return run_user_job("Agent 回测", learn)
 
 
-def _role_allows(job_role: str) -> bool:
+def _role_allows(job_role: str, settings: Settings | None = None) -> bool:
     """本实例该不该跑这一类作业(见 `settings.scheduler_role`)。
 
     分体部署时:本机设 `wechat`(公众号 + 闲鱼侧)、远程设 `hotspot`(热点侧),各自只跑
@@ -362,7 +362,7 @@ def _role_allows(job_role: str) -> bool:
     `both` 标记的是**中性作业**:它们各按自己库里的数据行事(采集调度、告警、清理),
     两边跑不会互相干扰,反而是各自实例该做的事。
     """
-    cur = (getattr(get_settings(), "scheduler_role", "all") or "all").strip().lower()
+    cur = (getattr(settings or get_settings(), "scheduler_role", "all") or "all").strip().lower()
     return cur == "all" or job_role == "both" or cur == job_role
 
 
@@ -466,11 +466,11 @@ def _core_jobs(settings: Settings) -> list[JobSpec]:
     ]
 
 
-def job_specs() -> list[JobSpec]:
+def job_specs(settings: Settings | None = None) -> list[JobSpec]:
     """一次读取 Cron 配置，先核对整份清单，再按实例角色注册。"""
     from config.settings import get_settings as get_cron_settings
 
-    settings = get_cron_settings()
+    settings = settings or get_cron_settings()
     specs = [*_core_jobs(settings), *business_jobs(settings)]
     seen: set[str] = set()
     for spec in specs:
@@ -480,9 +480,12 @@ def job_specs() -> list[JobSpec]:
     return specs
 
 
-def expected_jobs() -> list[JobSpec]:
+def expected_jobs(settings: Settings | None = None) -> list[JobSpec]:
     """返回本实例应注册的作业。只读体检与实际注册共用同一份清单和角色判定。"""
-    return [spec for spec in job_specs() if _role_allows(spec.role)]
+    # 脚本可只提供角色。完整配置同时决定实例角色和自定义 Cron。
+    specs = job_specs(settings if isinstance(settings, Settings) else None)
+    role_settings = settings or get_settings()
+    return [spec for spec in specs if _role_allows(spec.role, role_settings)]
 
 
 def build_jobs(scheduler: BaseScheduler) -> None:

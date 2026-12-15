@@ -21,8 +21,10 @@ import re          # ⚠️ 模块级(2026-10-08):`_PARTIAL_FAIL_RE` 是模块�
 import sys
 from datetime import datetime, timedelta
 
-from app.utils import get_logger
-from app.utils import winproc
+from sqlalchemy.orm import Session
+
+from app.utils import get_logger, winproc
+from config.settings import Settings
 
 logger = get_logger(__name__)
 
@@ -30,10 +32,11 @@ GREEN, YELLOW, RED = "🟢", "🟡", "🔴"
 
 # 每条链:`(名称, 运行记录 kind, 期望产出的字段, 说明, 侧)`
 # 「期望产出字段」取运行记录 detail 里的 `key=数字`;`None` = 该链没有产出计数
-# 「侧」:`"local"`(默认,跑在本机)/ **`"remote"`(跑在远程,本机库看不到它的运行记录)**
+# 第五列从公众号侧描述归属。未在 role_scope 登记的链，local 或省略代表 wechat，remote 代表 hotspot。
 #   ⚠️ **远程侧不能按本地标准判红** —— 本机与远程**库是独立的**,本机查不到它的记录是**正常的**,
 #   报红就是误报。而"一条永远红的项会训练人忽略整份报告"(与"闸门失准"同一条教训)。
-CHAINS: tuple[tuple[str, str, str | None, str, str], ...] = (
+Chain = tuple[str, str, str | None, str] | tuple[str, str, str | None, str, str]
+CHAINS: tuple[Chain, ...] = (
     ("公众号·发现候选号", "wechat_candidates", "new", "搜狗微信搜索(免费免账号)"),
     ("公众号·收录对标号", "wechat_candidate_import", "listenable", "WeRSS search_mp → MP_WXS_*"),
     ("公众号·监听采文", "wechat_listen", "new", "微信读书 cover + 列表轮转"),
@@ -78,8 +81,8 @@ CHAINS: tuple[tuple[str, str, str | None, str, str], ...] = (
     ("本机→远程·公众号数据同步", "remote_sync", "文章", "SSH 隧道推到远程(补 Agent 的输入)"),
     # ⚠️ 这一条重点看 detail 里的「证据触发」:**恒为 0 的那几档**是"接了但没生效"的信号
     # (数据源没接上 / 阈值太高),不是"今天恰好没有" —— 那是本仓反复出现的"废弃链只摘了一半"。
-    ("热点选题 Agent(远程)", "hotspot_agent", "热点",
-     "detail 尾部带各档证据的触发次数,恒 0 的档要查;⚠️ 它跑在远程,本机库看不到", "remote"),
+    ("热点选题 Agent", "hotspot_agent", "热点",
+     "运行详情末尾列出各档证据的触发次数，长期为零时应检查数据来源。", "remote"),
     # ⚠️⚠️ 下面三条**以前根本不在体检里**(2026-10-08 首次做覆盖面审计时发现):
     # 它们有运行记录、也有失败,但**没有任何一行报告会读到** —— 属于"埋了但没人看"。
     # - 夸克口令:`quark_kouling` 的记录**状态是 success**,而 detail 里写着
@@ -1463,32 +1466,20 @@ def _partial_failures(detail: str) -> list[str]:
 
 
 def _chain_runs_remotely(kind: str, declared_remote: bool, role: str) -> bool:
-    """`CHAINS` 的 `remote` 标记**按本实例角色**求值 ⇒ 到底该不该看本机记录。
-
-    ★★ 2026-12-08 补:标记原来是一刀切的 —— 只要写了 `remote`,**任何实例**都报
-    「跑在远程」。这在 wechat 侧是对的,但 `check_chains` 的 CLI 也可能在 hotspot
-    侧被执行(排查时最常干的事),那时 `douyin_leads`/`resource_presence` 明明
-    **就跑在本机**,却被报成"看不到它的记录" —— 描述与事实相反。
-    ⇒ 归属判定**复用** `role_scope` 那一份(别再抄第三份映射):
-      · 本实例角色就是那条链的归属侧 ⇒ **本地判**(它有记录、红黄绿都算数);
-      · 否则(含 `all`/`both` 单机) ⇒ 按标记报"跑在对端"。
-    ⚠️ `KIND_SECTION` 里**没有登记**的 kind(`hotspot_agent` / `quark_kouling`)保持
-    静态标记 —— 那些链的归属本来就不由本模块定义,别在这里猜。
-    """
-    if not declared_remote:
-        return False
-    if role in ("all", "both", ""):
+    """按检查者的角色决定是否读本地记录。单实例检查全部链路。"""
+    if role not in {"wechat", "hotspot"}:
         return False
     from app.services.role_scope import KIND_SECTION, SECTION_ROLE
 
+    # 对没有板块映射的独立作业，清单沿用公众号侧的视角。
     section = KIND_SECTION.get(kind)
     owner = SECTION_ROLE.get(section) if section else None
     if owner is None:
-        return True
-    return owner != role
+        owner = "hotspot" if declared_remote else "wechat"
+    return role != owner
 
 
-def check_chains(db, days: int = 3, settings=None) -> list[dict]:
+def check_chains(db: Session, days: int = 3, settings: Settings | None = None) -> list[dict]:
     """③ 产出层:每条链最近几次运行的产出(判据取自运行记录的 detail)。"""
     import re
 
@@ -1498,9 +1489,8 @@ def check_chains(db, days: int = 3, settings=None) -> list[dict]:
     _role = (getattr(_st, "scheduler_role", "all") or "all").strip().lower()
     out: list[dict] = []
     for entry in CHAINS:
-        label, kind, metric = entry[0], entry[1], entry[2]
-        side = entry[4] if len(entry) > 4 else "local"
-        desc = entry[3] if len(entry) > 3 else ""
+        label, kind, metric, desc = entry[:4]
+        side = entry[4] if len(entry) == 5 else "local"
         # ⚠️⚠️ **远程侧的链一律不看本机记录**(2026-10-16 修)。原实现只在「**一条记录都没有**」
         # 时才走"跑在远程"那支 —— 而本机往往留着**化石**:夸克口令 10-10 从 wechat 改挂
         # hotspot 之后,本机那条 10-10 的记录**永远不会再更新**,于是被判成
@@ -1667,7 +1657,7 @@ def render(sections: list[tuple[str, list[dict]]]) -> str:
     return chr(10).join(lines)
 
 
-def check_job_liveness(db) -> list[dict]:
+def check_job_liveness(db: Session, settings: Settings | None = None) -> list[dict]:
     """⑤ 按本实例应运行的作业核对真实心跳。
 
     ⚠️ **为什么必须加这一条**:2026-10-07 实测,公众号监听轮**从 10-06 20:02 起 30 小时
@@ -1683,7 +1673,7 @@ def check_job_liveness(db) -> list[dict]:
     from app.services.job_liveness import STALE_FACTOR, audit
 
     try:
-        r = audit(db)
+        r = audit(db, settings=settings)
     except Exception as exc:  # noqa: BLE001 - 隔离单项体检故障，报告仅展示异常类别
         logger.error("作业落实性对账失败（%s）", type(exc).__name__)
         return [{"name": "作业落实性", "level": YELLOW,
@@ -1990,15 +1980,13 @@ def check_weread_list_rotation(db, rounds: int = 3) -> list[dict]:
     return [{"name": name, "level": RED, "detail": f"{shape} ⇒ {action}{extra}"}]
 
 
-def collect_sections(db, settings=None) -> list[tuple[str, list[dict]]]:
+def collect_sections(db: Session, settings: Settings | None = None) -> list[tuple[str, list[dict]]]:
     """跑完三层检查,返回 [(小标题, 结果列表)]。**只读**。调用方负责渲染/推送。
 
     ⚠️ ② 凭证层**不只是列 Cookie**,还有 `check_list_sources`(逐个列表源验活)——
     10-02 起 `wemp` 失效 4 天、报告上却一行都没有,就是缺了这一段。
 
-    `settings` 传下去是为了**同一份角色**:`check_chains` 的 remote 标记按实例角色
-    求值(见 `_chain_runs_remotely`)—— 若这里用全局单例、调用方用替身,
-    两边判出来的"该看谁的记录"会不一致。
+    业务链归属和作业心跳均使用调用方传入的实例配置，保持角色和自定义排期一致。
     """
     return [("依赖(容器/库/venv/档案)", check_dependencies(settings) + check_leaked_browsers()),
             ("凭证(Cookie 在不在 / 源活不活)",
@@ -2011,7 +1999,7 @@ def collect_sections(db, settings=None) -> list[tuple[str, list[dict]]]:
              #: 连续 9 天 failed 却零告警。判据见 `check_streak_failures` 头注。
              + check_streak_failures(db)),
             # ⑤ **"该跑没跑"** —— 与"跑了但没产出"是两个层次的事,分开报(2026-10-07)。
-            ("作业落实性（预期排期与执行记录）", check_job_liveness(db))]
+            ("作业落实性（预期排期与执行记录）", check_job_liveness(db, settings))]
 
 
 def chain_report_tick(settings=None) -> int:

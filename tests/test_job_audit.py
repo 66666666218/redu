@@ -126,10 +126,10 @@ def test_audit_keeps_pending_and_finished_jobs_separate(db: Session, monkeypatch
                 JobHeartbeat(job_id="chain_ordering", first_seen_at=local)])
     db.commit()
     jobs = [s for s in scheduler.job_specs() if s.id in {"collect_tick", "chain_ordering"}]
-    monkeypatch.setattr(scheduler, "expected_jobs", lambda: jobs)
+    monkeypatch.setattr(scheduler, "expected_jobs", lambda settings: jobs)
     report = job_liveness.audit(db, now=now)
     assert report["not_yet"] == ["chain_ordering"] and not report["never"] and not report["stale"]
-    monkeypatch.setattr(job_liveness, "audit", lambda db: report)
+    monkeypatch.setattr(job_liveness, "audit", lambda db, **kwargs: report)
     item = chain_health.check_job_liveness(db)[0]
     assert item["level"] == chain_health.GREEN
     assert "1 个已有执行记录" in item["detail"] and "1 个未到首次触发时间" in item["detail"]
@@ -145,3 +145,47 @@ def test_mysql_audit_starts_read_only_transaction_and_closes_on_failure() -> Non
         raise RuntimeError("模拟查询失败")
     engine.connect.return_value.__exit__.assert_called_once()
     engine.dispose.assert_called_once()
+
+
+@pytest.mark.parametrize("role", ["wechat", "hotspot", "all"])
+def test_health_reads_only_owned_chains(
+    settings: Settings, role: str, monkeypatch: pytest.MonkeyPatch, db: Session,
+) -> None:
+    """按实际作业 ID、板块或推送时段归属独立核对报告中的每条链。"""
+    from app.services.push_timeline import PUSH_KINDS
+    from app.services.role_scope import KIND_SECTION, SECTION_ROLE
+
+    owners = {spec.id: spec.role for spec in scheduler.job_specs(settings)}
+    owners["hotspot_agent"] = PUSH_KINDS["agent"]["role"]
+    local: set[str] = set()
+    remote: set[str] = set()
+    for name, kind, *_ in chain_health.CHAINS:
+        owner = owners.get(kind) or SECTION_ROLE[KIND_SECTION[kind]]
+        if role == "all" or role == owner:
+            local.add(kind)
+        else:
+            remote.add(name)
+    settings.scheduler_role = role
+    reader = Mock(return_value=[])
+    monkeypatch.setattr(chain_health, "_rows", reader)
+    rows = chain_health.check_chains(db, settings=settings)
+    assert {call.args[1] for call in reader.call_args_list} == local
+    assert {row["name"] for row in rows if row["level"] == chain_health.YELLOW} == remote
+    assert all(row["level"] == chain_health.RED for row in rows if row["name"] not in remote)
+
+
+def test_report_uses_explicit_settings_for_schedule_and_role(
+    db: Session, settings: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings.scheduler_role = "wechat"
+    other = settings.model_copy(update={"scheduler_role": "hotspot", "douhot_window_cron": "7 12 * * *"})
+    for name in ("check_dependencies", "check_leaked_browsers", "check_credentials", "check_list_sources",
+                 "check_chains", "check_read_num_coverage", "check_weread_list_rotation", "check_streak_failures"):
+        monkeypatch.setattr(chain_health, name, lambda *args, **kwargs: [])
+    results = chain_health.collect_sections(db, other)
+    assert "预期 28 个作业" in results[-1][1][0]["detail"]
+    result = job_liveness.audit(db, settings=other)
+    jobs = {j.id: j.trigger for j in result["jobs"]}
+    assert "wechat_collect_tick" not in jobs
+    assert jobs["douhot_window_tick"].get_next_fire_time(None, datetime(2026, 12, 13, tzinfo=UTC)) == datetime(
+        2026, 12, 13, 4, 7, tzinfo=UTC)

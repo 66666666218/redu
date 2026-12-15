@@ -874,8 +874,7 @@ python scripts/wemp_cred.py --check          # 以后想确认还能不能用
 
 - 本机(wechat 侧):这几条链在 `chain_health.CHAINS` 里标 `remote`,报"跑在远程"是**正常**;
   `/health` 板块页按 `SECTION_ROLE` 把微博/抖音/百度标 `N/A`(**预期**)。
-  `_chain_runs_remotely()` 把 `remote` 标记**按本实例角色**求值 —— hotspot 侧执行
-  同一份体检时,这些链**按本机记录判**(它就在本机跑)。
+- `check_chains` 共列出 16 条业务链。`wechat` 查询本侧 12 条，`hotspot` 查询抖音口令线索、名字型热度、热点选题 Agent 和夸克口令转存这 4 条。另一侧的链只提示查看对应实例，黄色说明不表示该链运行失败。单机 `all` 按本库记录检查全部 16 条。
 - 远程(hotspot 侧):`resource_presence` 数据龄看小红书/贴吧/B站;`pan` 板块数据龄在
   云端看 `douyin_leads.found_at` + `discovered_pan_links.found_at`(迅雷两表在远程恒 0 行,
   它是 wechat 侧的链)。
