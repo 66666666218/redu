@@ -1013,34 +1013,37 @@ def test_evidence_tally_calls_out_never_fired_tiers() -> None:
     assert "值得看一眼" in t2
 
 
-def test_evidence_tag_is_wired_into_both_entry_types() -> None:
-    """★ 两种展示行(有现成资源 / LLM 选题)**都要带** —— 否则可观测性只覆盖一半。"""
-    import inspect
+def test_evidence_tag_is_wired_into_both_entry_types(session, monkeypatch, agent_env) -> None:
+    """核对实际通知中的建议编号、分项证据及本轮统计。"""
+    _snap(session, "摄影构图", 160)
+    _snap(session, "播客入门", 130)
+    _baidu(session, "摄影构图")
+    _weibo(session, "播客入门")
+    _supply(session, 61, "摄影构图教程")
+    out = _run(session, monkeypatch, json.dumps({"plans": [{"hotspot": "播客入门", "resource": "录音指南"}]}))
+    detail = agent_env[0][1]
+    assert out["evidence_tally"] in detail and "百度榜1 微博榜1" in out["evidence_tally"]
+    rows = session.scalars(select(HotspotSuggestion)).all()
+    assert {r.kind for r in rows} == {"match", "llm"}
+    for row in rows:
+        line = next(line for line in detail.splitlines() if f"[# {row.id}]" in line)
+        assert row.keyword in line
+        assert ("百度榜×1.5" if row.kind == "match" else "微博榜×1.2") in line
 
-    from app.services import hotspot_agent as ha
-    src = inspect.getsource(ha.run_hotspot_agent)
-    assert src.count("_evidence_tag(h)") >= 2, "两种 entry 都要带证据标记"
-    assert "_evidence_tally(fresh)" in src, "体检行要进推送头部"
 
+def test_agent_records_a_run_so_health_can_see_it(session, monkeypatch, agent_env) -> None:
+    from app.db.models import RunRecord
 
-def test_agent_records_a_run_so_health_can_see_it() -> None:
-    """★ **agent 此前一行运行记录都不留**(2026-10-05 补)。
+    _snap(session, "摄影构图", 160)
+    _baidu(session, "摄影构图")
+    _supply(session, 62, "摄影构图教程")
+    monkeypatch.setattr("app.db.get_session_local", lambda: sessionmaker(bind=session.get_bind()))
+    result = hotspot_agent.hotspot_agent_job(_agent_settings())
+    assert result.ok and result.count == 1
+    run = session.scalars(select(RunRecord).where(RunRecord.kind == "hotspot_agent")).one()
+    assert run.user_id == 1 and run.status == "success"
+    assert "证据触发" in run.detail and "百度榜1" in run.detail
 
-    后果有两层:⒜ 链路体检**根本看不见这个作业**;⒝ 更看不见"**哪档证据从没触发过**"——
-    而那是"接了但没生效"的信号(数据源没接上 / 阈值太高),本仓反复出现的
-    "废弃链只摘了一半"就是这类。所以把证据触发统计写进运行记录的 detail。
-    """
-    import inspect
-
-    from app.services import hotspot_agent as ha
-
-    tick_src = inspect.getsource(ha.hotspot_agent_job)
-    assert "_record_run" in tick_src, "tick 必须记运行记录"
-    assert '"hotspot_agent"' in tick_src, "运行记录的 kind 要对(体检按它查)"
-    assert "evidence_tally" in tick_src, "证据统计要写进 detail,否则体检读不到"
-
-    # `run_hotspot_agent` 要把统计**带出去**给 tick 用
-    assert "evidence_tally" in inspect.getsource(ha.run_hotspot_agent)
 
 # ------------------------------------------------ LLM 返回被截断时的抢救(2026-10-05)
 
@@ -1573,3 +1576,156 @@ def test_draft_route_delegates_to_hotspot_agent(session, monkeypatch) -> None:
 
     monkeypatch.setattr(hotspot_agent, "generate_draft", lambda db, uid, sid: {"id": sid, "user": uid})
     assert suggestion_draft(7, User(id=1), session) == {"id": 7, "user": 1}
+
+
+@pytest.mark.parametrize("semantic", [False, True])
+def test_match_excludes_fallback_before_applying_cap(session, monkeypatch, agent_env, semantic: bool) -> None:
+    """已匹配词不能再占保底名额，也不能覆盖通知里的现成资源编号。"""
+    _snap(session, "摄影构图", 500)
+    _snap(session, "播客入门", 80)
+    _supply(session, 81, "风景拍摄指南" if semantic else "摄影构图指南")
+    monkeypatch.setattr("app.services.resource_library.search_resources", lambda *a, **kw: [
+        {"titles": ["教程合集"], "my_link": "现成链接"}])
+    llm = json.dumps({"matches": [{"hotspot": "摄影构图", "article_id": 81}]}) if semantic else None
+    out = _run(session, monkeypatch, llm, hotspot_agent_fallback_max=1)
+    rows = session.scalars(select(HotspotSuggestion)).all()
+    assert out["notified"] == len(rows) == 2
+    assert {(r.kind, r.keyword) for r in rows} == {("match", "摄影构图"), ("fallback", "播客入门")}
+    assert all(agent_env[0][1].count(f"[# {r.id}]") == 1 for r in rows)
+
+
+def test_cooldown_only_for_persisted_suggestions(session, monkeypatch, agent_env) -> None:
+    _snap(session, "摄影构图", 200)
+    _snap(session, "播客入门", 100)
+    _supply(session, 82, "摄影构图指南")
+    first = _run(session, monkeypatch, hotspot_agent_fallback_plans=False)
+    assert first["hotspots"] == 2 and first["notified"] == 1
+    assert set(json.loads(session.get(SystemConfig, "hotspot_agent_last_1").value)) == {"摄影构图"}
+    _supply(session, 83, "播客入门指南")
+    again = _run(session, monkeypatch, hotspot_agent_fallback_plans=False)
+    assert again["matched"] == 1 and "播客入门" in agent_env[1][1]
+    assert _run(session, monkeypatch)["status"] == "all_duplicated"
+
+
+def test_same_normalized_keyword_only_generates_one_row(session, monkeypatch, agent_env) -> None:
+    _snap(session, "PS 图层", 110)
+    _snap(session, "ps图层", 140)
+    _supply(session, 84, "PS图层速查手册")
+    out = _run(session, monkeypatch, hotspot_agent_fallback_plans=False)
+    assert out["matched"] == out["hotspots"] == 1
+    assert session.scalars(select(HotspotSuggestion)).one().growth == 140
+
+
+@pytest.mark.parametrize("source", ["baidu", "weibo", "low_growth", "normal"])
+def test_all_candidate_paths_apply_same_filter(session, monkeypatch, agent_env, source: str) -> None:
+    topic = "靖国神社相关话题"
+    if source in {"baidu", "weibo"}:
+        (_baidu if source == "baidu" else _weibo)(session, topic)
+    else:
+        _snap(session, topic, 25 if source == "low_growth" else 100)
+    seen = []
+    monkeypatch.setattr(hotspot_agent, "_llm_plan", lambda s, hs, *a: seen.extend(hs) or {})
+    out = _run(session, monkeypatch, deepseek_api_key="test")
+    assert not seen and out["status"] == "no_hotspots" and not agent_env
+
+
+def test_burst_only_cools_emitted_topics_and_retries_remainder(session, monkeypatch, agent_env) -> None:
+    settings = _agent_settings(hotspot_agent_llm_top=1, deepseek_api_key="test")
+    seen = []
+
+    def model(settings, hs, supply, proven) -> dict:
+        seen.append([h["keyword"] for h in hs])
+        return {"plans": {name: {"resource": "入门指南"} for name in ("摄影构图", "播客入门")}}
+
+    monkeypatch.setattr(hotspot_agent, "_llm_plan", model)
+    session.add(SystemConfig(key="hotspot_agent_burst_1", value='{"摄影构图":"坏时间"}'))
+    session.commit()
+    topics = ["摄影构图", "摄 影构图", "播客入门"]
+    first = hotspot_agent.burst_plan(session, 1, topics, settings)
+    assert "摄影构图" in first and "播客入门" not in first
+    assert "播客入门" in hotspot_agent.burst_plan(session, 1, topics, settings)
+    assert hotspot_agent.burst_plan(session, 1, topics, settings) is None
+    assert seen == [["摄影构图"], ["播客入门"]]
+    assert len(session.scalars(select(HotspotSuggestion)).all()) == 2
+
+
+def test_cooldown_damaged_json_does_not_break_round(session, monkeypatch, agent_env) -> None:
+    session.add(SystemConfig(key="hotspot_agent_last_1", value="[]"))
+    _snap(session, "摄影构图", 200)
+    _supply(session, 85, "摄影构图指南")
+    assert _run(session, monkeypatch)["matched"] == 1
+    assert set(json.loads(session.get(SystemConfig, "hotspot_agent_last_1").value)) == {"摄影构图"}
+
+
+def test_no_model_or_library_when_limit_is_zero(session, monkeypatch, agent_env) -> None:
+    _snap(session, "摄影构图", 100)
+    monkeypatch.setattr(hotspot_agent, "_llm_plan", lambda *a: pytest.fail("模型限额为零"))
+    monkeypatch.setattr(hotspot_agent, "_library_candidates", lambda *a, **kw: pytest.fail("资源限额为零"))
+    opts = {"hotspot_agent_llm_top": 0, "hotspot_agent_library_top": 0, "hotspot_agent_fallback_plans": False}
+    assert _run(session, monkeypatch, **opts)["status"] == "no_suggestions"
+    assert hotspot_agent.burst_plan(session, 1, ["摄影构图"], _agent_settings(**opts)) is None
+
+
+def test_agent_write_failure_rolls_back_rows_and_memory(session, monkeypatch, agent_env) -> None:
+    from sqlalchemy.exc import SQLAlchemyError
+
+    _snap(session, "摄影构图", 100)
+    _supply(session, 86, "摄影构图指南")
+
+    def fail() -> None:
+        raise SQLAlchemyError("数据库详情")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(session, "commit", fail)
+        out = _run(session, patch)
+        assert out["status"] == "failed" and "数据库详情" not in str(out)
+    assert session.scalar(select(HotspotSuggestion)) is None
+    assert session.get(SystemConfig, "hotspot_agent_last_1") is None and not agent_env
+    assert _run(session, monkeypatch)["matched"] == 1
+
+
+def test_agent_active_memory_exact_boundary_and_invalid_entries() -> None:
+    from app.services.hotspot_selection import active_memory
+
+    now = dt.datetime.fromisoformat("2026-12-15T15:00:00")
+    value = json.dumps({"PS 图层": "2026-12-14T15:00:01", "ps图层": "2026-12-15T14:59:59",
+                        "到期": "2026-12-14T15:00:00", "将来": "2026-12-15T15:00:01",
+                        "错误": "x", "异常": [], "空": None})
+    assert active_memory(value, now) == {"ps图层": "2026-12-15T14:59:59"}
+    assert active_memory("{", now) == {}
+
+
+def test_agent_source_link_matches_notification_and_settlement_key(session, monkeypatch, agent_env) -> None:
+    from types import SimpleNamespace
+
+    _snap(session, "摄影构图", 100)
+    _supply(session, 87, "摄影构图指南", pan=" 已失效\n第一条可用链接 \n第二条可用链接")
+    session.get(WechatArticle, 87).my_pan_urls = "已失效"
+    session.commit()
+    monkeypatch.setattr("app.services.resource_library.dead_links",
+                        lambda *a: SimpleNamespace(is_dead=lambda url: url == "已失效"))
+    assert _run(session, monkeypatch)["matched"] == 1
+    row = session.scalars(select(HotspotSuggestion)).one()
+    assert row.link == "第一条可用链接"
+    detail = agent_env[0][1]
+    assert row.link in detail and "已失效" not in detail and "第二条可用链接" not in detail
+
+
+def test_burst_uses_only_current_round_articles_and_topics(session, monkeypatch, agent_env) -> None:
+    _supply(session, 88, "过去的摄影指南", hours_ago=110)
+    monkeypatch.setattr(hotspot_agent, "_llm_plan", lambda *a: {
+        "matches": {"摄影构图": {"article_id": 88}}, "plans": {"播客入门": {"resource": "录音指南"}},
+    })
+    settings = _agent_settings(deepseek_api_key="test")
+    assert hotspot_agent.burst_plan(session, 1, ["摄影构图"], settings) is None
+    assert session.get(SystemConfig, "hotspot_agent_burst_1") is None
+    assert session.scalar(select(HotspotSuggestion)) is None
+
+
+def test_agent_no_evidence_query_for_cooled_topics(session, monkeypatch, agent_env) -> None:
+    _snap(session, "摄影构图", 100)
+    _supply(session, 89, "摄影构图指南")
+    assert _run(session, monkeypatch)["matched"] == 1
+    for name in ("_library_evidence", "_cross_platform_evidence", "_resonance", "_supply_articles"):
+        monkeypatch.setattr(hotspot_agent, name, lambda *a: pytest.fail("冷却词不得再检索证据"))
+    assert _run(session, monkeypatch)["status"] == "all_duplicated"

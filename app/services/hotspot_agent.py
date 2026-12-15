@@ -31,52 +31,65 @@ LLM 只负责选题发散,不参与排序——可解释、可回测、可调权
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timedelta
 
-import re
 import requests
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from config.settings import Settings, get_settings
 from app.db import suggestion_repository
-from app.db.models import (WechatPanLink, BaiduHotItem, DouhotWatchSnap, HotspotSuggestion,
-                           SystemConfig, WechatArticle, WeiboHotItem)
-from app.services import alert_service
+from app.db.models import (
+    BaiduHotItem,
+    DouhotWatchSnap,
+    HotspotSuggestion,
+    SystemConfig,
+    WechatArticle,
+    WechatPanLink,
+    WeiboHotItem,
+)
+from app.services import alert_service, hotspot_output, hotspot_selection
+from app.services.hotspot_output import plat_cn, resource_risk
+from app.services.hotspot_selection import Decision, Match, Plan
+from app.services.hotspot_selection import normalize as _norm
+from app.services.hotspot_selection import sensitive as _sensitive
 from app.services.job_result import JobResult
+
 # 旧 API 与脚本仍可使用原导入路径。
-from app.services.suggestion_settlement import settle_suggestions as settle_suggestions
-from app.services.suggestion_settlement import settle_suggestions_all_users as settle_suggestions_all_users
+from app.services.suggestion_settlement import (
+    settle_suggestions,
+    settle_suggestions_all_users,
+)
 from app.services.user_jobs import run_user_job
 from app.utils import get_logger
+from config.settings import Settings, get_settings
+
+# 向已有调用方保留原导入路径，展示实现统一由 hotspot_output 维护。
+__all__ = [
+    "burst_plan", "generate_draft", "hotspot_agent_job", "hotspot_agent_tick_all_users", "loads_llm_json",
+    "plat_cn", "resource_risk", "run_hotspot_agent", "settle_suggestions", "settle_suggestions_all_users",
+    "supplier_scores",
+]
+_cross_platform_tag = hotspot_output._cross_platform_tag
+_evidence_tag = hotspot_output._evidence_tag
+_evidence_tally = hotspot_output._evidence_tally
+_library_tag = hotspot_output._library_tag
+_heat_text = hotspot_output._heat_text
+_lead_tag = hotspot_output._lead_tag
+_plan_text = hotspot_output._plan_text
+_window_tag = hotspot_output._window_tag
+_resonance_tag = hotspot_output._resonance_tag
+_fit_line = hotspot_output._fit_line
+_safe_author = hotspot_output._safe_author
 
 logger = get_logger(__name__)
 
 
-def _norm(text: str) -> str:
-    return "".join(str(text or "").lower().split())
-
-
-def _hotspots(db: Session, user_id: int, min_growth: float,
-              hours: int = 24) -> list[dict]:
-    """近 N 小时每个监控词的最新一拍,按涨幅过滤排序。"""
-    cutoff = datetime.now() - timedelta(hours=hours)
-    rows = db.execute(
-        select(DouhotWatchSnap.keyword, func.max(DouhotWatchSnap.trend_growth),
-               func.max(DouhotWatchSnap.rank_now), func.max(DouhotWatchSnap.score),
-               func.max(DouhotWatchSnap.captured_at))
-        .where(DouhotWatchSnap.user_id == user_id,
-               DouhotWatchSnap.section == "douhot",
-               DouhotWatchSnap.captured_at >= cutoff)
-        .group_by(DouhotWatchSnap.keyword)).all()
-    out = []
-    for kw, growth, rank, score, _ in rows:
-        if (growth or 0) >= min_growth:
-            out.append({"keyword": str(kw or ""), "growth": float(growth or 0),
-                        "rank": int(rank or 0), "score": float(score or 0)})
-    out.sort(key=lambda h: h["growth"], reverse=True)
-    return out
+def _hotspots(db: Session, user_id: int, min_growth: float, hours: int = 24) -> list[dict]:
+    """近 N 小时监控词按最高涨幅排序。"""
+    since = datetime.now() - timedelta(hours=hours)
+    return suggestion_repository.growth_candidates(db, user_id, since, min_growth)
 
 
 # 同平台的多个榜单算**一个平台**:36氪有 quick/renqi/主榜三条、财联社有 hot/depth/telegraph……
@@ -371,42 +384,6 @@ def _resonance(db: Session, user_id: int, hotspots: list[dict],
         h["effective_growth"] = h["growth"] * boost
 
 
-def _heat_text(h: dict) -> str:
-    """**热度口径**一行:线索用「扩散率」,其余用「涨幅%」。
-
-    ⚠️ 为什么要分口径:线索**没有**涨幅(`growth` 恒为 0)——
-    照原样渲染就是「热度 +0%」,读起来像"没人理",而事实是**转发率很高**。
-    **不能为了显示好看就把转发率塞进 `growth`** —— 那是把两个量纲混成一个字段,
-    以后谁都分不清"这个 300 到底是 300% 还是 300 次/小时"。
-    """
-    if "lead_rate" in h:
-        return (f"📈扩散 {h['lead_rate']:.0f} 转发/小时"
-                f"(已发布 {h.get('lead_age_h', 0):.0f}h,共 {h.get('lead_shares', 0)} 转发)")
-    return f"热度 +{h['growth']:.0f}%"
-
-
-def _lead_tag(h: dict) -> str:
-    """线索的**紧凑**标记 —— 给"没配到现成资源"的那一行用(那行本来不显示热度)。
-
-    返回空串 = 不是线索(所有非线索条目走这条,输出与改动前**完全一致**)。
-    """
-    if "lead_rate" not in h:
-        return ""
-    return f" 📈扩散 {h['lead_rate']:.0f}/h(发布 {h.get('lead_age_h', 0):.0f}h)"
-
-
-def _resonance_tag(h: dict) -> str:
-    """人读共振标记:🌐抖音+微博+百度三榜共振 / 空串(仅抖音)。"""
-    parts = []
-    if h.get("weibo"):
-        parts.append(f"微博榜第{h['weibo']['rank']}名")
-    if h.get("baidu"):
-        parts.append(f"百度榜第{h['baidu']['rank']}名")
-    if not parts:
-        return ""
-    return f" 🌐共振({' + '.join(['抖音'] + parts)})"
-
-
 # **资源库证据**的加权(2026-10-04)。与榜单共振同一套分级思路,但依据不同:
 #   榜单说"**大家在讨论**";资源库说"**已经有人在发这个资源的盘链**"。
 LIBRARY_BOOST_WITH_LINK = 1.4   # 库里有 + **我方已有链** ⇒ 点一下就能发,最强
@@ -452,42 +429,10 @@ def _library_evidence(db: Session, user_id: int, hotspots: list[dict],
         h.setdefault("library_boost", 1.0)
 
 
-def _library_tag(h: dict) -> str:
-    """人读资源库标记:`📦库内已有链`(点一下就能发)/ `📦库内有(待搬)` / 空串。"""
-    hit = h.get("library")
-    if not hit:
-        return ""
-    titles = hit.get("titles") or []
-    sample = str(titles[0])[:20] if titles else ""
-    if hit.get("my_link"):
-        return f" 📦库内已有链「{sample}」"
-    return f" 📦库内有「{sample}」(还没搬)"
-
-
 # **跨平台资源同现**的加权(2026-10-05)。比榜单共振**更硬的一档**:
 #   榜单共振 = "大家在**讨论**";这一档 = "**同一个资源被多个平台的人贴过**"
 #   —— 有人已经在靠它拉新,而且不止一处。
 CROSS_PLATFORM_BOOST: dict[int, float] = {3: 1.6, 2: 1.3}   # 平台数 → 倍数(<2 不加)
-
-#: **平台代码 → 中文名**(单一出处)。用户口径(2026-10-17):「**应该发的平台用中文不要用英文**」——
-#: 建议里写 `tieba+wechat` 没人看得懂。⚠️ 任何往**人看的地方**拼平台名的,都必须过这张表
-#: (库里/字段里仍存代码,那是数据)。
-PLATFORM_CN: dict[str, str] = {
-    "wechat": "公众号", "weibo": "微博", "zhihu": "知乎", "tieba": "贴吧",
-    "xiaohongshu": "小红书", "kuaishou": "快手", "douyin": "抖音", "bilibili": "B站",
-    "douyin-kouling": "抖音口令", "douyin-lead": "抖音线索", "xunlei": "迅雷",
-    "baidu": "百度", "quark": "夸克", "goofish": "闲鱼", "xianyu": "闲鱼",
-    "library": "资源库",
-}
-
-
-def plat_cn(code: str) -> str:
-    """平台代码 → 中文名(`tieba+wechat` → `贴吧+公众号`);不认识的**原样留着**。"""
-    raw = str(code or "").strip()
-    if not raw:
-        return ""
-    return "+".join(PLATFORM_CN.get(p, p) for p in raw.split("+") if p)
-
 
 def _cross_platform_evidence(db: Session, user_id: int, hotspots: list[dict],
                              days: int = 14) -> None:
@@ -531,70 +476,6 @@ def _cross_platform_evidence(db: Session, user_id: int, hotspots: list[dict],
         h["cross_boost"] = boost
         if boost != 1.0:
             h["effective_growth"] = float(h.get("effective_growth") or h.get("growth") or 0) * boost
-
-
-def _evidence_tag(h: dict) -> str:
-    """把这条热点**靠哪几档证据顶上来**摊开(`[证据 榜单×1.5 跨平台×1.6 …]`)。
-
-    ⚠️ **只列触发过的档** —— 这正是它的用处:一眼看出哪一档在起作用、哪一档**从没触发过**。
-    没触发的档要么是数据源没接上、要么是阈值定得太高,两种都值得看一眼
-    (本仓反复出现的"废弃链只摘了一半"就是这类:功能在、但永远不生效)。
-
-    返回空串 = **一档都没触发** —— 这条信息本身也重要(说明这条完全靠原生热度上来的)。
-    """
-    tiers: list[tuple[str, float]] = []
-    # 榜单共振:微博/百度各算一档(与 `_resonance` 的加权一一对应)
-    if h.get("baidu"):
-        tiers.append(("百度榜", 1.5))
-    if h.get("weibo"):
-        tiers.append(("微博榜", 1.2))
-    lib = h.get("library")
-    if lib:
-        tiers.append(("资源库已有链" if lib.get("my_link") else "资源库待搬",
-                      float(h.get("library_boost") or 1.0)))
-    plats = h.get("platforms_found") or []
-    if len(plats) >= 2:
-        tiers.append((f"跨平台({len(plats)}个)", float(h.get("cross_boost") or 1.0)))
-    cw = float(h.get("category_weight") or 1.0)
-    if abs(cw - 1.0) > 1e-9:
-        tiers.append(("品类权重", cw))
-    if not tiers:
-        return ""
-    body = " ".join(f"{n}×{v:g}" for n, v in tiers)
-    return f" [证据 {body}]"
-
-
-def _evidence_tally(hotspots: list[dict]) -> str:
-    """本轮**各档证据各触发了几次**(给运维看的体检行)。
-
-    形如:`📊 证据触发:百度榜2 微博榜5 资源库3 跨平台1 品类权重0`。
-    ⚠️ **恒为 0 的那几档要显眼** —— 那是"接了但没生效"的信号,不是"今天恰好没有"。
-    """
-    cnt = {"百度榜": 0, "微博榜": 0, "资源库": 0, "跨平台同现": 0, "品类权重": 0}
-    for h in hotspots:
-        if h.get("baidu"):
-            cnt["百度榜"] += 1
-        if h.get("weibo"):
-            cnt["微博榜"] += 1
-        if h.get("library"):
-            cnt["资源库"] += 1
-        if len(h.get("platforms_found") or []) >= 2:
-            cnt["跨平台同现"] += 1
-        if abs(float(h.get("category_weight") or 1.0) - 1.0) > 1e-9:
-            cnt["品类权重"] += 1
-    parts = [f"{k}{v}" for k, v in cnt.items()]
-    dead = [k for k, v in cnt.items() if v == 0]
-    tail = (f" ⚠️未触发:{'、'.join(dead)}(没数据或阈值太高,值得看一眼)"
-            if len(dead) == len(cnt) else "")
-    return f"📊 证据触发({len(hotspots)} 条热点):" + " ".join(parts) + tail
-
-
-def _cross_platform_tag(h: dict) -> str:
-    """人读标记:`🌍跨平台资源同现(微博+知乎+贴吧)` / 空串(不足 2 个平台不加)。"""
-    plats = h.get("platforms_found") or []
-    if len(plats) < 2:
-        return ""
-    return f" 🌍跨平台资源同现({plat_cn('+'.join(plats))})"
 
 
 def _window_factor(db: Session, user_id: int, hotspots: list[dict],
@@ -667,24 +548,6 @@ def _opportunity(db: Session, user_id: int, hotspots: list[dict],
     hotspots.sort(key=lambda x: x["opportunity"], reverse=True)
 
 
-def _window_tag(h: dict) -> str:
-    """人读窗口标记:⏳窗口充足(12h) / 空串(无窗口数据)。"""
-    if not h.get("window_tag"):
-        return ""
-    return f" ⏳{h['window_tag']}(~{h.get('window_hours', '?')}h)"
-
-
-def _safe_author(name: str, settings: Settings | None = None) -> str:
-    """自营号名在建议输出文本中显示为「内部资源」(防推送外泄自营身份)。
-
-    落库 plan 仍存真名(运营者自己的数据分析需要);此函数只用于组装对外的
-    展示行——push_feishu 目前为 False,开飞书后也不漏(2026-09-29 防御性脱敏)。
-    """
-    settings = settings or get_settings()
-    names = [n.strip() for n in (getattr(settings, "own_account_names", "") or "").split(",") if n.strip()]
-    return "内部资源" if str(name or "").strip() in names else str(name or "")
-
-
 def _supply_articles(db: Session, user_id: int, hours: int = 72) -> list[WechatArticle]:
     """资源候选:近 72h 对标资源文 + **资源库全历史高共振资源**(v2.4.0)。
 
@@ -751,40 +614,6 @@ def _proven_titles(db: Session, user_id: int, limit: int = 12) -> list[str]:
         if len(seen) >= limit:
             break
     return seen
-
-
-def _fit_line(h: dict) -> str:
-    """适配度一行(给运营的"为什么值得做";v2.3.0 用户命题:利用路径要可见)。"""
-    fit = h.get("fit")
-    if fit is None:
-        return ""
-    tag = {"strong": "🎯强适配", "mid": "🟡可做", "weak": "⚪弱"}.get(fit.level, "")
-    why = fit.reasons[0] if fit.reasons else ""
-    win = {"longtail": " · 长尾常青", "instant": " · 抢时效"}.get(fit.window, "")
-    return f"   {tag} {why}{win}\n"
-
-
-def _plan_text(p: dict) -> str:
-    """LLM 建议字段 → 教学式文本(≤500,入库 plan 列与飞书卡通用)。
-
-    2026-09-30 方法论化(用户要求):从"罗列四件套"升级为
-    「为什么能做→做什么→给谁→时机→三步走」——每条建议自带可照做的利用路径,
-    而不是只报"哪个热点高就去发"。
-    """
-    seg: list[str] = []
-    if p.get("why_doable"):
-        seg.append("【为什么能做】" + str(p["why_doable"]))
-    res = "【做什么】" + (str(p.get("resource")) or "?")
-    if p.get("title"):
-        res += " | 标题:" + str(p["title"])
-    seg.append(res)
-    seg.append("【给谁】" + (str(p.get("audience")) or "?")
-               + (f" | 钩子:{p.get('hook')}" if p.get("hook") else ""))
-    if p.get("timing"):
-        seg.append("【时机】" + str(p["timing"]))
-    if p.get("steps"):
-        seg.append("【三步走】" + str(p["steps"]))
-    return "\n".join(seg)[:500]
 
 
 def _json_cut_points(text: str) -> list[int]:
@@ -893,7 +722,7 @@ def _llm_plan(settings: Settings, hotspots: list[dict],
         return line
 
     hs = [_hline(i, h) for i, h in enumerate(hotspots, 1)]
-    sup = [f"{a.id}. {a.title}" for a in supply[:60]]
+    sup = [f"{a.id}. {a.title}" for a in supply[:hotspot_selection.MODEL_SUPPLY_LIMIT]]
     proven_block = "\n".join(f"- {t}" for t in proven) if proven else "- (暂无历史数据)"
     try:
         resp = requests.post(
@@ -993,24 +822,6 @@ def _llm_plan(settings: Settings, hotspots: list[dict],
     return {"matches": matches, "plans": plans}
 
 
-_RISK_HIGH = ("全集", "影视", "电影", "电视剧", "网剧", "4k", "蓝光", "付费课程", "网课", "破解")
-_RISK_LOW = ("真题", "课件", "模板", "壁纸", "笔记", "汇总", "攻略", "素材", "赛程", "题库")
-
-
-def resource_risk(title: str) -> tuple[str, str]:
-    """资源侵权风险粗筛:版权方清扫(霸王茶姬事件实测)主要打影视/课程类。
-
-    返回 (等级, 说明):high=高危短命(发布投入产出比低,慎投时效),
-    low=低危长尾(自制整理类安全),mid=介于其间。纯词表粗筛,供时效决策参考。
-    """
-    n = _norm(title)
-    if any(m in n for m in _RISK_HIGH):
-        return "high", "影视/课程类,版权清扫高危"
-    if any(m in n for m in _RISK_LOW):
-        return "low", "整理/自制类,长尾安全"
-    return "mid", ""
-
-
 def supplier_scores(db: Session, user_id: int, days: int = 30) -> list[dict]:
     """供应商评分:近 N 天 产出资源数 × 盘链被全网转载次数(越多=需求被反复验证)。
 
@@ -1034,79 +845,57 @@ def supplier_scores(db: Session, user_id: int, days: int = 30) -> list[dict]:
              "score": int(ar or 0) * 2 + int(rp or 0) * 3} for a, ar, rp in rows]
 
 
-def burst_plan(db: Session, user_id: int, topics: list[str],
-               settings: Settings | None = None) -> str | None:
-    """爆发话题的即时拉新方案(douhot_window 检出 burst 时调用);每话题 24h 一次。
+def _model_choices(db: Session, uid: int, settings: Settings, pool: list[dict],
+                   supply: list[WechatArticle], *, burst: bool = False) -> list[Decision]:
+    if not pool or not settings.deepseek_api_key:
+        return []
+    offered = supply[:hotspot_selection.MODEL_SUPPLY_LIMIT]
+    response = _llm_plan(settings, pool, offered, _proven_titles(db, uid))
+    choices = hotspot_selection.model_decisions(pool, offered, response, burst=burst)
+    matches = sum(isinstance(c, Match) for c in choices)
+    logger.info("选题 LLM:送进 %d 条热点，匹配 %d，计划 %d", len(pool), matches, len(choices) - matches)
+    return choices
 
-    与定时 Agent 的区别:不定点、不求全——爆发话题本身就是最高优先级热点,
-    立刻给「发什么货 + 标题 + 人群 + 转存钩子」,顺带匹配近 72h 是否已有现成资源。
-    """
-    settings = settings or get_settings()
-    if not getattr(settings, "hotspot_agent_enabled", True) or not topics:
-        return None
-    mem_key = f"hotspot_agent_burst_{user_id}"
-    mem_row = db.get(SystemConfig, mem_key)
-    now = datetime.now()
-    memory: dict[str, str] = {}
-    try:
-        raw = json.loads(mem_row.value) if mem_row and mem_row.value else {}
-    except ValueError:
-        raw = {}
-    memory = {_norm(str(k)): str(v) for k, v in raw.items()}
-    topics = [t for t in topics
-              if not (memory.get(_norm(t))
-                      and (now - datetime.fromisoformat(memory[_norm(t)])).total_seconds() < 86400)]
-    if not topics:
-        return None
-    hotspots = [{"keyword": t, "growth": 0} for t in topics[: max(1, int(getattr(settings, "hotspot_agent_llm_top", 3) or 3))]]
-    # 爆发话题同样做多平台共振验证(爆发=最需要确认是全网级需求的时刻)
-    _resonance(db, user_id, hotspots)
-    by_topic = {h["keyword"]: h for h in hotspots}
-    proven = _proven_titles(db, user_id)
-    llm = _llm_plan(settings, hotspots, _supply_articles(db, user_id), proven)
-    lines: list[str] = []
-    #: ★ 2026-11-24:`my_pan_urls` 里可能有**已判死**的链(夸克1号整号被封)。
-    #: 死链要比源链**更不该给** —— 源链是别人的、至少还能打开;死链是我们自己的、一定打不开。
+
+def _stage_suggestions(db: Session, uid: int, decisions: list[Decision], memory_row: SystemConfig,
+                       memory: dict[str, str], *, burst: bool) -> list[tuple[Decision, HotspotSuggestion]]:
+    """同一批结果驱动建议、冷却和通知。一次读取死链快照，避免写入和展示不一致。"""
     from app.services.resource_library import dead_links
 
-    _dead = dead_links(db, user_id)
-    for t in topics:
-        h = by_topic.get(t, {})
-        m = (llm.get("matches") or {}).get(t) or {}
-        aid = m.get("article_id")
-        if isinstance(aid, int):
-            art = db.get(WechatArticle, aid)
-            if art:
-                my = next((x.strip() for x in (art.my_pan_urls or "").splitlines()
-                           if x.strip() and not _dead.is_dead(x.strip())), "")
-                src = next((x.strip() for x in (art.pan_urls or "").splitlines() if x.strip()), "")
-                link = my or src
-                lines.append(f"⚡《{t}》爆发{_resonance_tag(h)}{_library_tag(h)}{_cross_platform_tag(h)} → 已有现成资源:「{art.title[:40]}」"
-                             + (f" → 点这:{link}" if link else ""))
-                db.add(HotspotSuggestion(user_id=user_id, keyword=t, growth=0, kind="match",
-                                         resource_title=art.title[:255],
-                                         link=link, plan=m.get("why") or "爆发语义匹配",
-                                         platforms=str(h.get("platforms") or "douyin")))
-                continue
-        p = (llm.get("plans") or {}).get(t)
-        if p:
-            plan_text = _plan_text(p)
-            lines.append(f"⚡《{t}》爆发{_resonance_tag(h)}{_library_tag(h)}{_cross_platform_tag(h)} → {plan_text}")
-            db.add(HotspotSuggestion(user_id=user_id, keyword=t, growth=0, kind="llm",
-                                     plan=plan_text[:500],
-                                     platforms=str(h.get("platforms") or "douyin")))
-    if not lines:
+    dead = dead_links(db, uid)
+    rows = [hotspot_output.suggestion(uid, d, dead.is_dead, burst=burst) for d in decisions]
+    now = datetime.now()
+    memory.update({_norm(row.keyword): now.isoformat(timespec="seconds") for row in rows})
+    suggestion_repository.stage_round(db, rows, memory_row, json.dumps(memory, ensure_ascii=False), now)
+    return list(zip(decisions, rows, strict=True))
+
+
+def burst_plan(db: Session, user_id: int, topics: list[str],
+               settings: Settings | None = None) -> str | None:
+    """爆发话题即时选题。只有模型处理且确实落库的热点占用独立的 24 小时冷却。"""
+    settings = settings or get_settings()
+    limit = max(0, settings.hotspot_agent_llm_top)
+    if not settings.hotspot_agent_enabled or not topics or not limit or not settings.deepseek_api_key:
         return None
-    for t in topics:
-        memory[_norm(t)] = now.isoformat(timespec="seconds")
-    val = json.dumps(memory, ensure_ascii=False)
-    if mem_row is None:
-        db.add(SystemConfig(key=mem_key, value=val, updated_at=now))
-    else:
-        mem_row.value = val
-        mem_row.updated_at = now
-    db.commit()
-    return "\n".join(lines)[:1800]
+    try:
+        row = suggestion_repository.agent_memory(db, user_id, burst=True)
+        memory = hotspot_selection.active_memory(row.value, datetime.now())
+        pool = hotspot_selection.candidates({"keyword": t, "growth": 0} for t in topics)
+        fresh = [h for h in pool if _norm(h["keyword"]) not in memory][:limit]
+        if not fresh:
+            return None
+        _resonance(db, user_id, fresh)
+        decisions = _model_choices(db, user_id, settings, fresh, _supply_articles(db, user_id), burst=True)
+        if not decisions:
+            return None
+        pairs = _stage_suggestions(db, user_id, decisions, row, memory, burst=True)
+        detail = "\n".join(hotspot_output.burst_line(d, r) for d, r in pairs)[:1800]
+        db.commit()
+        return detail
+    except SQLAlchemyError:
+        db.rollback()
+        # 调用方 douhot_window_tick 按用户统计失败，不能把写入失败记成空轮。
+        raise
 
 
 def _auto_watch_keywords(db: Session, user_id: int, plan_by_kw: dict[str, dict],
@@ -1133,15 +922,15 @@ def _auto_watch_keywords(db: Session, user_id: int, plan_by_kw: dict[str, dict],
         except ValueError:
             used = 0
     added: list[str] = []
-    for kw, info in plan_by_kw.items():
+    for info in plan_by_kw.values():
         if len(added) + used >= cap:
             break
         for kw2 in info.get("keywords") or []:
-            k = str(kw2).strip()
+            k = str(kw2).strip()[:128]
             if not k or k in existing or k in added:
                 continue
             db.add(DouhotWatch(user_id=user_id, section="douhot", list_type="word",
-                               keyword=k[:128]))
+                               keyword=k))
             added.append(k)
             break   # 每个选题只加第一个词
     if added:
@@ -1250,25 +1039,6 @@ def _name_like(name: str) -> bool:
     return t.lower() not in _NOT_NAME_WORDS
 
 
-#: **敏感话题兜底词表** —— 时政 / 民族 / 历史(2026-10-18)。
-#: 起因:部署后 14:10 那轮 LLM **真的吐了**《**高市早苗向靖国神社献祭品**》的方案(还想做
-#: 「历史资料包」)—— 这类内容**平台合规与账号风险不可控**,而且与「网盘拉新」无关。
-#: ⚠️ **词表只兜最明显的一类,语义判断交给提示词**(见 `_llm_plan` 的 system prompt:
-#:   「时政/军事/民族/宗教/灾难/涉法一律不做」)—— 词表永远不完整,别指望它挡全部。
-#: ⚠️ 这里**故意只收不会误伤的词**(不收「总统/首相/战争/地震」这种 —— `死亡搁浅`
-#:   `战争雷霆` 都是真游戏资源,拿它们当判据会误杀正经选题)。
-_SENSITIVE_WORDS = (
-    "靖国神社", "侵华", "抗日", "慰安妇", "台独", "港独", "疆独", "藏独",
-    "法轮", "六四", "涉台", "涉疆", "涉藏", "涉港",
-)
-
-
-def _sensitive(text: str) -> bool:
-    """这条热点/方案是否**碰到敏感话题**?(窄表兜底,语义判断靠提示词)"""
-    t = str(text or "")
-    return any(w in t for w in _SENSITIVE_WORDS)
-
-
 def _library_candidates(db: Session, user_id: int, settings: Settings | None = None,
                         stats: dict | None = None) -> list[dict]:
     """**资源侧**候选:最近拿到、**已有我方链**的资源 —— 最可执行的选题来源(2026-10-17)。
@@ -1292,7 +1062,9 @@ def _library_candidates(db: Session, user_id: int, settings: Settings | None = N
     from app.services.resource_library import resource_key
 
     days = int(getattr(settings, "hotspot_agent_library_days", 3) or 3)
-    cap = int(getattr(settings, "hotspot_agent_library_top", 4) or 4)
+    cap = max(0, int(getattr(settings, "hotspot_agent_library_top", 4)))
+    if not cap:
+        return []
     since = datetime.now() - timedelta(days=days)
     rows = db.execute(
         select(DiscoveredPanLink.title, DiscoveredPanLink.our_url)
@@ -1358,8 +1130,6 @@ def _evidence_plans(db: Session, user_id: int, hotspots: list[dict],
     比不给更消耗注意力。
     """
     from app.services.resource_library import resource_key
-
-
 
     out: dict[str, dict] = {}
     fit_min = float(getattr(settings, "hotspot_agent_probe_fit", EVIDENCE_PLAN_MIN_FIT)
@@ -1432,377 +1202,126 @@ def _evidence_plans(db: Session, user_id: int, hotspots: list[dict],
     return out
 
 
-def run_hotspot_agent(db: Session, user_id: int, settings: Settings | None = None) -> dict:
-    """跑一轮热点选题建议;返回统计。站内通知,24h 内同热点不重复推。"""
-    settings = settings or get_settings()
-    if not getattr(settings, "hotspot_agent_enabled", True):
-        return {"status": "disabled"}
-    min_growth = float(getattr(settings, "hotspot_min_growth", 50) or 50)
-    hotspots = _hotspots(db, user_id, min_growth)
-    # v2.2.0:多平台热榜候选并入(全部进入 Agent 选题;与 douhot 同词去重,保留涨幅版)
-    _seen = {_norm(h["keyword"]) for h in hotspots}
+def _backup_candidates(db: Session, uid: int) -> list[dict]:
+    """冷清时先尝试微博、百度新上榜，再降低涨幅门槛。过滤后再取前五条。"""
+    newcomers: dict[str, dict] = {}
+    for model, platform in ((WeiboHotItem, "weibo"), (BaiduHotItem, "baidu")):
+        for key, item in _platform_newcomers(db, uid, model).items():
+            entry = newcomers.setdefault(key, {"keyword": item["title"], "platforms": set()})
+            entry["platforms"].add(platform)
+    pool = hotspot_selection.candidates(
+        {"keyword": item["keyword"], "growth": 0.0, "platforms": "+".join(sorted(item["platforms"]))}
+        for item in newcomers.values())
+    if not pool:
+        pool = hotspot_selection.candidates(_hotspots(db, uid, 15))
+    return pool[:5]
+
+
+def _candidate_pool(db: Session, uid: int, settings: Settings) -> tuple[list[dict], dict, dict]:
+    """合并来源，监控词优先。线索和资源库单独降级，保留本轮各来源的统计。"""
     pool_stats: dict = {}
-    for _c in _platform_hot_candidates(db, user_id, stats=pool_stats):
-        _k = _norm(_c["keyword"])
-        if _k and _k not in _seen:
-            hotspots.append(_c)
-            _seen.add(_k)
-    # **抖音推广线索进池**(2026-10-10,用户口径「接,按率和新鲜度」):
-    # 「**同行正在推这个资源**」—— 与 bili-pan 同权重(0.60),热度按**转发率**(见 `_lead_candidates`)。
     lead_stats: dict = {}
-    if getattr(settings, "hotspot_lead_enabled", True):
+    combined = _hotspots(db, uid, float(settings.hotspot_min_growth))
+    combined.extend(_platform_hot_candidates(db, uid, stats=pool_stats))
+    if settings.hotspot_lead_enabled:
         try:
-            for _c in _lead_candidates(db, user_id, stats=lead_stats):
-                _k = _norm(_c["keyword"])
-                if _k and _k not in _seen:
-                    hotspots.append(_c)
-                    _seen.add(_k)
-        except Exception:  # noqa: BLE001 - 线索链出问题不该拖垮整轮选题
-            logger.exception("抖音线索进池失败,本轮跳过(其余来源照常)")
+            combined.extend(_lead_candidates(db, uid, stats=lead_stats))
+        except Exception:  # 可选来源异常不影响其他候选
+            logger.exception("抖音线索进池失败，本轮跳过")
             lead_stats["lead_state"] = "异常"
-    #: ★★ **资源侧进池**(2026-10-17,用户口径「agent需要分析的在具体点」)——
-    #: 只喂热榜词时,LLM 拿到的素材**全是热度**;那批热词一旦是垃圾(实测 20:40 那轮:
-    #: 「好好看的吖」「一天一个宝藏网站/~33723bUPNs」),它只能判「不值得做」⇒ 选题 0。
-    #: 而**我们库里已有链的资源**才是真能直接发的东西 ⇒ 作为一档独立候选进池。
-    #: ⚠️ 放在 `if not hotspots` **之前**:安静的日子(没有新热点)也应当有资源侧建议。
-    if bool(getattr(settings, "hotspot_agent_library_enabled", True)):
-        _lib_stats: dict = {}
+    if settings.hotspot_agent_library_enabled and settings.hotspot_agent_library_top > 0:
         try:
-            for _c in _library_candidates(db, user_id, settings, stats=_lib_stats):
-                _k = _norm(_c["keyword"])
-                if _k and _k not in _seen:
-                    hotspots.append(_c)
-                    _seen.add(_k)
-            if _lib_stats.get("library"):
-                logger.info("资源侧候选进池:%s", _lib_stats["library"])
-        except Exception:  # noqa: BLE001 - 这一档失败不该拖垮整轮选题
-            logger.exception("资源侧候选进池失败(其余来源照常)")
+            stats: dict = {}
+            combined.extend(_library_candidates(db, uid, settings, stats=stats))
+            if stats.get("library"):
+                logger.info("资源侧候选进池:%s", stats["library"])
+        except Exception:  # 可选来源异常不影响其他候选
+            logger.exception("资源侧候选进池失败，本轮跳过")
+    pool = hotspot_selection.candidates(combined) or _backup_candidates(db, uid)
+    return pool, pool_stats, lead_stats
 
-    #: ★ **敏感话题一律不做**(2026-10-18):**词表兜底** + 提示词规则 + 输出端复查,三道。
-    #: 起因:部署后 14:10 那轮 LLM 真的给《高市早苗向靖国神社献祭品》出了方案。
-    #: ⚠️ 这里只挡**窄表**里那几类(见 `_SENSITIVE_WORDS` 的注释),语义靠提示词。
-    _n0 = len(hotspots)
-    hotspots = [h for h in hotspots if not _sensitive(str(h.get("keyword") or ""))]
-    if len(hotspots) < _n0:
-        logger.info("敏感话题剔除 %d 条(时政/民族/历史类一律不做)", _n0 - len(hotspots))
 
-    if not hotspots:
-        # 晨间/冷却期兜底(2026-09-30):涨幅>=50% 的口径在热点冷却时段会空手——
-        # 一级:微博/百度"新上榜"(上升信号最干净的代理);二级:douhot 降阈值取正增长词。
-        # 弱信号也交给 LLM 判可做性,好过定点空手(可做性判断本就是 LLM 的活)。
-        from app.db.models import BaiduHotItem, WeiboHotItem
-
-        newcom: dict[str, dict] = {}
-        for model, plat in ((WeiboHotItem, "weibo"), (BaiduHotItem, "baidu")):
-            for norm, it in _platform_newcomers(db, user_id, model).items():
-                newcom.setdefault(norm, {"title": it["title"], "plats": set()})
-                newcom[norm]["plats"].add(plat)
-        hotspots = [{"keyword": v["title"], "growth": 0.0,
-                     "platforms": "+".join(sorted(v["plats"]))}
-                    for v in newcom.values()][:5]
-        if not hotspots:
-            rows2 = db.execute(
-                select(DouhotWatchSnap.keyword, func.max(DouhotWatchSnap.trend_growth))
-                .where(DouhotWatchSnap.user_id == user_id,
-                       DouhotWatchSnap.section == "douhot",
-                       DouhotWatchSnap.captured_at >= datetime.now() - timedelta(hours=24))
-                .group_by(DouhotWatchSnap.keyword)
-                .having(func.max(DouhotWatchSnap.trend_growth) >= 15)
-                .order_by(func.max(DouhotWatchSnap.trend_growth).desc())
-                .limit(5)).all()
-            hotspots = [{"keyword": str(kw), "growth": float(g or 0)} for kw, g in rows2]
-            if not hotspots:
-                return {"status": "no_hotspots"}
-    # v2.3.0 网盘拉新适配度(用户命题):监控热点的唯一目的是拉新——
-    # 先把"不能资料化"的热点(纯新闻围观/无文件交付物)挡在 LLM 之前,
-    # 省 token、降噪,且每条进 LLM 的候选都自带"为什么值得做"的可解释理由。
-    from app.services.niche_fit import assess_many
-
-    # 只拦自动发现型的弱适配热点;用户自选监控词(douhot,已表达跟随意向)直通,
-    # fit 仍会计算——仅用于机会分权重与卡片展示("为什么值得做")
-    # 用户口径(2026-10-01):"能拉新的都不要放过"——weak 不再直接挡,改为
-    # **降权进备选**(机会分乘 0.3 下限已体现),仍交给 LLM 判;挡掉只针对"完全无从下手"
-    # (适配度 < 0.1 且无平台分——纯围观类,如股票行情,进 LLM 也是浪费 token)
-    _scored = assess_many(hotspots)
-    hotspots = [h for h in _scored
-                if not h.get("auto") or h["fit"].score >= 0.1]
-    if not hotspots:
-        return {"status": "no_doable_hotspots"}  # 有热点但都不适配网盘拉新
-
-    # 多平台共振:微博/百度新上榜交叉验证,共振热点加权上浮(输入去单一化)
-    _resonance(db, user_id, hotspots)
-    # **资源库证据**(2026-10-04):库里有没有这个资源、我方有没有现成的链。
-    # 与"榜单共振"同一套加权,但依据不同 —— 榜单是"大家在讨论",这里是"**已经有人在发**"。
-    _library_evidence(db, user_id, hotspots)
-    # **跨平台资源同现**(2026-10-05):同一个资源在几个平台被贴过 —— 目前能拿到的**最硬**的需求证据。
-    # 榜单是"大家在讨论",这一档是"**有人已经在不止一处靠它拉新**"。
-    _cross_platform_evidence(db, user_id, hotspots)
-
-    mem_key = f"hotspot_agent_last_{user_id}"
-    mem_row = db.get(SystemConfig, mem_key)
-    now = datetime.now()
-    memory: dict[str, str] = {}
-    try:
-        raw = json.loads(mem_row.value) if mem_row and mem_row.value else {}
-    except ValueError:
-        raw = {}
-    for k, v in raw.items():
-        try:
-            if (now - datetime.fromisoformat(str(v))).total_seconds() < 86400:
-                memory[_norm(k)] = str(v)
-        except (ValueError, TypeError):
-            continue
-    fresh = [h for h in hotspots if _norm(h["keyword"]) not in memory]
-    if not fresh:
-        return {"status": "all_duplicated", "hotspots": len(hotspots)}
-
-    supply = _supply_articles(db, user_id)
-    # 机会分排序(v5):需求(共振分级)×竞争稀疏度×窗口,确定性公式取代纯涨幅排序
-    _opportunity(db, user_id, fresh, supply)
-
-    top_n = max(1, int(getattr(settings, "hotspot_agent_top_n", 8) or 8))
-    #: ⚠️ **资源侧候选要优先占位**(2026-10-17):它们的涨幅恒为 0,而 `_opportunity` 是**热度驱动**
-    #: 的 ⇒ 不保底占位就永远被挤出 top_n,LLM 还是收不到它们(那正是「只喂热词」的老样子)。
-    _lib_keep = max(0, int(getattr(settings, "hotspot_agent_library_top", 4) or 0))
-    _lib_part = [h for h in fresh if h.get("from_library")][:_lib_keep]
-    if _lib_part:
-        fresh = (_lib_part + [h for h in fresh if not h.get("from_library")])[:top_n]
-    else:
-        fresh = fresh[:top_n]
-
-    # 第一层:标题子串精确匹配(零成本,字面命中绝不漏)
-    matched: list[tuple[dict, WechatArticle, str]] = []
+def _choose_suggestions(db: Session, uid: int, settings: Settings, fresh: list[dict],
+                        supply: list[WechatArticle]) -> list[Decision]:
+    """先按标题匹配，再做一次模型判断。保底只考虑还没有结果的热点。"""
+    decisions: list[Decision] = []
     rest: list[dict] = []
     for h in fresh:
-        _kw0 = str(h.get("keyword") or "")
-        #: ⚠️ **垃圾/敏感关键词不做「字面命中」**(2026-10-18):实测「打开」字面命中了某篇供给
-        #: 文章 ⇒ 卡上出现一行「现成资源:《打开》」。⇒ 它仍可进 `rest` 交给 LLM 判,
-        #: 但**不许**凭字面就给「已有现成资源」的结论。
-        #: ⚠️ 三道闸都要过(**含 `_name_like`**:「打开」不在泛词表里、也不像链接,
-        #:   只有"像不像名字"那道能挡住它 —— 实测就是这么漏出去的)。
-        if (_too_generic(_kw0) or _not_a_resource_name(_kw0)
-                or not _name_like(_kw0) or _sensitive(_kw0)):
-            rest.append(h)
-            continue
-        art = _match_supply(h["keyword"], supply)
-        if art:
-            matched.append((h, art, "标题字面命中"))
+        kw = h["keyword"]
+        can_match = _name_like(kw) and not _too_generic(kw) and not _not_a_resource_name(kw)
+        article = _match_supply(kw, supply) if can_match else None
+        if article and not _sensitive(article.title):
+            decisions.append(Match(h, article, "标题字面命中"))
         else:
             rest.append(h)
-
-    # 第二层:LLM 语义匹配 + 拉新选题(一次调用;没配 key 自动跳过)
-    llm_plans: dict[str, dict] = {}
-    llm_matches: dict[str, tuple[WechatArticle, str]] = {}
-    llm_top = max(0, int(getattr(settings, "hotspot_agent_llm_top", 3) or 3))
-    llm_hotspots = rest[:llm_top]
-    if llm_hotspots:
-        proven = _proven_titles(db, user_id)
-        llm_out = _llm_plan(settings, llm_hotspots, supply, proven)
-        by_id = {a.id: a for a in supply}
-        for h in llm_hotspots:
-            m = (llm_out.get("matches") or {}).get(h["keyword"]) or {}
-            aid = m.get("article_id")
-            if isinstance(aid, int) and aid in by_id:
-                art = by_id[aid]
-                matched.append((h, art, m.get("why") or "语义匹配"))
-                llm_matches[h["keyword"]] = (art, m.get("why") or "")
-            else:
-                plan = (llm_out.get("plans") or {}).get(h["keyword"])
-                if plan:
-                    llm_plans[h["keyword"]] = plan
-
-    #: ★★ **证据型选题**(2026-10-17,用户口径「分析在具体点,现在已经有足够的数据支持了」)
-    #: —— **不依赖 LLM**:库里已有链 / 跨平台同现 / 品类缺口,都能直接给出可执行建议。
-    #: ⚠️ 放在 `if not matched and not llm_plans` **之前**,否则"现成资源 0 + LLM 未配"时
-    #:    整轮直接 `no_suggestions` —— 那正是远程 14:10 那轮「选题0」的样子。
-    #: ⚠️ LLM 的计划**优先**(它更会写文案),证据型只补空位(`setdefault`)。
-    #: ★ **输出端复查**(2026-10-18):提示词里写死了「时政/军事/民族/宗教/灾难/涉法一律不做」,
-    #: 但模型**偶尔会忽略**(实测 14:10 那轮就给了《高市早苗向靖国神社献祭品》)⇒ 再筛一次。
-    if llm_plans or llm_matches:
-        _bad = [k for k in list(llm_plans) if _sensitive(k) or _sensitive(str(llm_plans[k]))]
-        for _k in _bad:
-            llm_plans.pop(_k, None)
-        _badm = [k for k in list(llm_matches) if _sensitive(k)]
-        for _k in _badm:
-            llm_matches.pop(_k, None)
-        if _bad or _badm:
-            logger.info("敏感话题方案被拦下 %d 条(输出端复查)", len(_bad) + len(_badm))
-
-    #: ★ **把 LLM 那一跳的**输入/输出**喊出来**(2026-10-17):远程 14:10 那轮「选题 0」时,
-    #: 日志里**一个字都没有** —— 分不清"没送进去 / 送了模型没给 / 给了但被丢"。
-    #: 这三种的修法完全不同(选热点 / 改提示词 / 查解析),不能长得一样。
-    if llm_hotspots:
-        logger.info("选题 LLM:送进 %d 条热点(例:%s)⇒ 匹配 %d / 计划 %d",
-                    len(llm_hotspots),
-                    "、".join(str(x.get("keyword"))[:12] for x in llm_hotspots[:3]) or "-",
-                    len(llm_matches), len(llm_plans))
-
-    #: ★★ **保底决策**(2026-10-17 用户口径「**是否有加上保底了决策**」):LLM 是**主决策**
-    #: (它不满意就空手,是对的),但**整轮一条选题都没有**不可接受 —— 客户/运营看到的就是
-    #: 「选题 0」。⇒ **只有 LLM 没给计划时**,才从现有证据里挑最多 N 条、给出具体动作,
-    #: 并在文案里**明确标注「保底判断」**(`kind=fallback`) —— **绝不冒充 LLM 的判断**
-    #: (结算/回看按 `kind` 分得开 `fallback` 与 `llm`)。
-    if not llm_plans and bool(getattr(settings, "hotspot_agent_fallback_plans", True)):
+    limit = max(0, settings.hotspot_agent_llm_top)
+    decisions.extend(_model_choices(db, uid, settings, rest[:limit], supply))
+    if any(isinstance(d, Plan) for d in decisions) or not settings.hotspot_agent_fallback_plans:
+        return decisions
+    chosen = {d.hotspot["keyword"] for d in decisions}
+    remaining = [h for h in rest if h["keyword"] not in chosen]
+    if remaining and settings.hotspot_agent_fallback_max > 0:
         try:
-            _fb = _evidence_plans(db, user_id, fresh, settings)
-            _cap = max(1, int(getattr(settings, "hotspot_agent_fallback_max", 2) or 2))
-            for _kw, _plan in list(_fb.items())[:_cap]:
-                _p = dict(_plan)
-                _p["kind"] = "fallback"
-                _p["_cls"] = "保底·" + str(_p.get("_cls") or "")
-                _p["why_doable"] = ("**保底判断**(本轮 LLM 没给建议):"
-                                    + str(_p.get("why_doable") or ""))
-                llm_plans[_kw] = _p
-            if llm_plans:
-                logger.info("选题 LLM 没给建议 ⇒ **保底 %d 条**(只在有证据的热点上)", len(llm_plans))
-        except Exception:  # noqa: BLE001 - 保底失败不该让整轮崩
-            logger.exception("保底选题生成失败(本轮可能空手)")
+            evidence = _evidence_plans(db, uid, remaining, settings)
+            decisions.extend(hotspot_selection.fallback_plans(remaining, evidence, settings.hotspot_agent_fallback_max))
+        except Exception:  # 保底生成失败不丢弃已匹配结果
+            logger.exception("保底选题生成失败")
+    return decisions
 
-    if not matched and not llm_plans:
+
+def _run_round(db: Session, uid: int, settings: Settings) -> dict:
+    from app.services.niche_fit import assess_many
+
+    pool, pool_stats, lead_stats = _candidate_pool(db, uid, settings)
+    if not pool:
+        return {"status": "no_hotspots"}
+    scored = [h for h in assess_many(pool) if not h.get("auto") or h["fit"].score >= 0.1]
+    if not scored:
+        return {"status": "no_doable_hotspots"}
+    row = suggestion_repository.agent_memory(db, uid, burst=False)
+    memory = hotspot_selection.active_memory(row.value, datetime.now())
+    fresh = [h for h in scored if _norm(h["keyword"]) not in memory]
+    if not fresh:
+        return {"status": "all_duplicated", "hotspots": len(scored)}
+
+    # 冷却中的词不占用有限的资源库检索名额。
+    _resonance(db, uid, fresh)
+    _library_evidence(db, uid, fresh)
+    _cross_platform_evidence(db, uid, fresh)
+    supply = _supply_articles(db, uid)
+    _opportunity(db, uid, fresh, supply)
+    fresh = hotspot_selection.shortlist(fresh, max(1, settings.hotspot_agent_top_n),
+                                        max(0, settings.hotspot_agent_library_top))
+    decisions = _choose_suggestions(db, uid, settings, fresh, supply)
+    if not decisions:
         return {"status": "no_suggestions", "hotspots": len(fresh)}
-
-    # 落库:建议进 hotspot_suggestions(回看 + 未来效果回填)。
-    # flush 取 id:推送行带 [#id],运营一键标记「已发」构成预测→结算闭环。
-    by_kw = {h["keyword"]: h for h in fresh}
-    plan_by_kw = dict(llm_plans)
-    #: ★ 2026-11-24:死链不当作"已有现成资源"——落库与推送两处都用这一份快照。
-    from app.services.resource_library import dead_links
-
-    _dead = dead_links(db, user_id)
-    #: ★★ **品类兜底落库**(2026-11-30):热点候选的 `category` 常为空 ——
-    #: 远程实测 **511/550 条已结算建议是「未分类」** ⇒ `category_weight` 的
-    #: 「哪类真赚」永远调不动(样本全堆在一个假类目里)。
-    #: 判据走 `category_topics.niche_of`(与卡片赛道分组**同一把尺子**),
-    #: 认不出给 `其他` —— 认不出 ≠ 出错,别硬塞进某个类目。
-    from app.services.category_topics import niche_of
-
-    def _cat_of(h: dict, *texts: str) -> str:
-        got = str(h.get("category") or "").strip()
-        if got:
-            return got[:16]
-        blob = " ".join(str(t or "") for t in texts if t)
-        return niche_of(blob)[:16]
-
-    row_ids: dict[str, int] = {}
-    for h, art, why in matched:
-        row = HotspotSuggestion(
-            user_id=user_id, keyword=h["keyword"], growth=h["growth"], kind="match",
-            resource_title=art.title[:255],
-            link=next((x.strip() for x in (art.my_pan_urls or "").splitlines()
-                       if x.strip() and not _dead.is_dead(x.strip())), "")
-            or art.pan_urls or "",
-            plan=f"{why}·匹配自 {art.author}", platforms=str(h.get("platforms") or "douyin"),
-            category=_cat_of(h, h["keyword"], art.title),
-            opportunity=float(h.get("opportunity") or 0))
-        db.add(row)
-        db.flush()
-        row_ids[h["keyword"]] = row.id
-    for kw, plan in plan_by_kw.items():
-        h = by_kw.get(kw, {"growth": 0, "platforms": "douyin"})
-        row = HotspotSuggestion(
-            user_id=user_id, keyword=kw, growth=h.get("growth", 0),
-            #: ⚠️ `kind` 不能写死成 `llm`(2026-10-17):证据型选题(`evidence`/`probe`)
-            #: 不是 LLM 产的,结算回看时**必须分得开是谁给的建议**(否则"LLM 的效果"被污染)。
-            kind=str(plan.get("kind") or "llm"),
-            resource_title="", link="", plan=_plan_text(plan),
-            platforms=str(h.get("platforms") or "douyin"),
-            category=_cat_of(h, kw, plan.get("why_doable") or _plan_text(plan)),
-            opportunity=float(h.get("opportunity") or 0))
-        db.add(row)
-        db.flush()
-        row_ids[kw] = row.id
-
-    # 输出行,按机会分分组:优先发货(top push_top)在前,备选落库可回看。
-    # 注意力是稀缺资源:全推等于没推,推送额度用确定性公式取舍。
-    push_top = max(1, int(getattr(settings, "hotspot_agent_push_top", 3) or 3))
-    entries: list[tuple[float, str, str]] = []   # (opportunity, 展示行, 复制块或空)
-    #: ★ 2026-11-24:同 `burst_plan` —— 死链不当作"已有现成资源"给出去
-    #: (快照上面已取,`_dead` 在本函数内共用)。
-    for h, art, why in matched:
-        my = next((x.strip() for x in (art.my_pan_urls or "").splitlines()
-                   if x.strip() and not _dead.is_dead(x.strip())), "")
-        src = next((x.strip() for x in (art.pan_urls or "").splitlines() if x.strip()), "")
-        link = my or src
-        level, why_risk = resource_risk(art.title)
-        risk_tag = f" ⚠️{why_risk},慎投时效" if level == "high" else ""
-        comp = h.get("competition")
-        comp_tag = f" 竞争{round(1 / comp - 1)}家" if comp is not None and comp < 1 else " 竞争空白"
-        line = (f"🔥[# {row_ids.get(h['keyword'], '?')}]《{h['keyword']}》{_heat_text(h)}"
-                f"{_resonance_tag(h)}{_window_tag(h)}{_evidence_tag(h)}{comp_tag} → 已有现成资源:"
-                f"「{art.title[:40]}」({_safe_author(art.author, settings)})"
-                + (f" [{why}]" if why and why != "标题字面命中" else "")
-                + risk_tag
-                + (f" → 点这:{link}" if link else ""))
-        entries.append((float(h.get("opportunity") or 0), line,
-                        f"【{art.title}】\n{link}" if link else ""))
-    for kw, plan in plan_by_kw.items():
-        h = by_kw.get(kw, {})
-        entries.append((float(h.get("opportunity") or 0),
-            f"💡[# {row_ids[kw]}] {kw}{_lead_tag(h)}{_resonance_tag(h)}{_window_tag(h)}{_evidence_tag(h)}"
-            f"\n{_fit_line(h)}{_plan_text(plan)}",
-                        ""))
-    entries.sort(key=lambda x: -x[0])
-    # **证据体检行**(2026-10-05):把"这一轮各档证据各触发几次"摊开 ——
-    # ⚠️ 恒为 0 的那几档是"接了但没生效"的信号(数据源没接上 / 阈值太高),不是"今天恰好没有"。
+    plans = {d.hotspot["keyword"]: d.fields for d in decisions if isinstance(d, Plan)}
+    matched = len(decisions) - len(plans)
     tally = _evidence_tally(fresh)
-    lines = ["🎯 优先发货(机会分 top):", tally]
-    #: ★ **证据型选题的构成**(2026-10-17):只报「N 条拉新选题」看不出它们**靠什么证据**产出来的
-    #: —— 而调参要看的正是这个(库里链多 ⇒ 资源库在起作用;缺口多 ⇒ 该去搬/去搜)。
-    _cls: dict[str, int] = {}
-    for _p in plan_by_kw.values():
-        _c = str((_p or {}).get("_cls") or "")
-        if _c:
-            _cls[_c] = _cls.get(_c, 0) + 1
-    if _cls:
-        lines.append("🧩 证据型选题:" + "、".join(
-            f"{k} {v}" for k, v in sorted(_cls.items(), key=lambda kv: -kv[1])))
-    lines.extend(e[1] for e in entries[:push_top])
-    if len(entries) > push_top:
-        lines.append("📋 备选(已落库,机会分靠后):")
-        lines.extend(e[1] for e in entries[push_top:])
-    copy_blocks = [e[2] for e in entries[:push_top] if e[2]]
-    if copy_blocks:
-        lines.append("──── 复制即用 ────")
-        lines.extend(copy_blocks)
-    watched = _auto_watch_keywords(db, user_id, plan_by_kw)
-    if watched:
-        lines.append("📡 已自动把资源词加入热度监控:" + "、".join(watched)
-                     + "(明天这条建议会附上真实需求曲线)")
-
-    for h in fresh:
-        memory[_norm(h["keyword"])] = now.isoformat(timespec="seconds")
-    row = db.get(SystemConfig, mem_key)
-    val = json.dumps(memory, ensure_ascii=False)
-    if row is None:
-        db.add(SystemConfig(key=mem_key, value=val, updated_at=now))
-    else:
-        row.value = val
-        row.updated_at = now
+    watched = _auto_watch_keywords(db, uid, plans) if any(p.get("keywords") for p in plans.values()) else []
+    pairs = _stage_suggestions(db, uid, decisions, row, memory, burst=False)
+    detail = hotspot_output.digest(pairs, settings, tally, plans, watched)
     db.commit()
-
     alert_service.notify_incident(
-        db=db, user_id=user_id, kind="agent",
-        title=f"🤖 热点选题建议:{len(matched)} 条现成资源 / {len(plan_by_kw)} 条拉新选题",
-        detail="近 24h 监控词热度达标,可执行动作:\n" + "\n".join(lines)[:2000]
-        + "\n💡 做完之后什么都不用做——系统会自动识别发文并结算这条建议带了多少拉新",
-        settings=settings, push_feishu=False)
-    _ev_n = sum(1 for _p in plan_by_kw.values() if (_p or {}).get("_cls"))
-    return {"status": "ok", "hotspots": len(fresh), "matched": len(matched),
-            #: ⚠️ `llm` 这个键**现在含证据型选题**(名字是历史包袱,不要据此判断"LLM 产了几条");
-            #: 真正分开的计数用 `plans` / `evidence`(2026-10-17)。
-            "llm": len(plan_by_kw), "plans": len(plan_by_kw), "evidence": _ev_n,
-            "notified": len(matched) + len(plan_by_kw),
-            # 把"各档证据各触发几次"带出去 —— 调用方写进运行记录,链路体检就能读到
-            # (不用等推送;而且**恒为 0 的档**一眼可见,那是"接了但没生效"的信号)
-            "evidence_tally": tally,
-            # 热榜候选池的**内容年龄**体检(2026-10-10):剔了几条超龄的 / 几条时间未知 /
-            # 几条资源型豁免 —— 与 evidence_tally 同一个理由:**别让"闸门没生效"看起来像
-            # "今天恰好没有旧内容"**。
-            "pool_age": pool_stats,
-            # 抖音线索进池的体检(2026-10-10):近 N 小时有几条线索、进池几条、最高扩散率。
-            # 同一个理由:**「0 条」与「没接上」必须能分开看** —— `lead_state=ok 且 lead_total=0`
-            # 是"这几天确实没线索",`lead_state=关闭/异常` 才是链的问题。
-            "lead_pool": lead_stats}
+        db=db, user_id=uid, kind="agent", title=f"🤖 热点选题建议:{matched} 条现成资源 / {len(plans)} 条拉新选题",
+        detail=detail, settings=settings, push_feishu=False)
+    # llm 历史上包含保底计划。保留该口径，evidence 单独列出保底数量。
+    return {"status": "ok", "hotspots": len(fresh), "matched": matched, "llm": len(plans),
+            "plans": len(plans), "evidence": sum(bool(p.get("_cls")) for p in plans.values()),
+            "notified": len(decisions), "evidence_tally": tally, "pool_age": pool_stats, "lead_pool": lead_stats}
+
+
+def run_hotspot_agent(db: Session, user_id: int, settings: Settings | None = None) -> dict:
+    """单用户定时选题。写入失败回滚本轮，交由调度入口记录失败。"""
+    settings = settings or get_settings()
+    if not settings.hotspot_agent_enabled:
+        return {"status": "disabled"}
+    try:
+        return _run_round(db, user_id, settings)
+    except SQLAlchemyError:
+        db.rollback()
+        logger.exception("热点选题数据库操作失败 user=%s", user_id)
+        return {"status": "failed", "reason": "热点选题数据库操作失败"}
 
 
 def hotspot_agent_job(settings: Settings | None = None) -> JobResult:
@@ -1854,9 +1373,8 @@ def _auto_transfer(session: Session, user_id: int, pan_url: str, settings: Setti
         except Exception:  # noqa: BLE001 - 查库失败就当没有,别挡转存
             logger.debug("选题三盘互通查询失败,按没有处理", exc_info=True)
 
-    from app.services.quark_transfer import QuarkTransfer
-
     from app.services import pan_accounts as _A
+    from app.services.quark_transfer import QuarkTransfer
 
     ck = _A.cookie_for(session, "quark", user_id=user_id)
     if not ck:

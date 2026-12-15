@@ -1,4 +1,4 @@
-"""按用户读取建议。结算查询只加载归因所需字段，避免读取文章正文和发布文案。"""
+"""按用户读写建议。结算查询只加载归因所需字段，避免读取文章正文和发布文案。"""
 from __future__ import annotations
 
 from collections.abc import Iterator
@@ -8,7 +8,13 @@ from typing import NamedTuple
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, load_only
 
-from app.db.models import HotspotSuggestion, WechatArticle, WechatPanLink
+from app.db.models import (
+    DouhotWatchSnap,
+    HotspotSuggestion,
+    SystemConfig,
+    WechatArticle,
+    WechatPanLink,
+)
 
 _CHUNK = 400
 
@@ -29,6 +35,33 @@ class Reference(NamedTuple):
     author: str
     created_at: datetime
     linked_at: datetime
+
+
+def growth_candidates(db: Session, uid: int, since: datetime, min_growth: float) -> list[dict]:
+    """同词取窗口内最高涨幅。先按涨幅排序，供服务层归一化去重及补位。"""
+    snap = DouhotWatchSnap
+    peak = func.max(snap.trend_growth)
+    stmt = (select(snap.keyword, peak, func.max(snap.rank_now), func.max(snap.score))
+            .where(snap.user_id == uid, snap.section == "douhot", snap.captured_at >= since)
+            .group_by(snap.keyword).having(peak >= min_growth).order_by(peak.desc(), snap.keyword))
+    return [{"keyword": str(kw or ""), "growth": float(growth or 0),
+             "rank": int(rank or 0), "score": float(score or 0)}
+            for kw, growth, rank, score in db.execute(stmt)]
+
+
+def agent_memory(db: Session, uid: int, *, burst: bool) -> SystemConfig:
+    """空记录暂留内存，确实有建议时才随建议一起入库。"""
+    key = f"hotspot_agent_{'burst' if burst else 'last'}_{uid}"
+    return db.get(SystemConfig, key) or SystemConfig(key=key, value="{}")
+
+
+def stage_round(db: Session, rows: list[HotspotSuggestion], memory: SystemConfig,
+                value: str, now: datetime) -> None:
+    """一次 flush 取得各自的建议编号，事务交由调用方统一提交。"""
+    memory.value = value
+    memory.updated_at = now
+    db.add_all([*rows, memory])
+    db.flush()
 
 
 def find_for_user(db: Session, uid: int, sid: int) -> HotspotSuggestion | None:
