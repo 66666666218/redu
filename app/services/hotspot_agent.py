@@ -30,7 +30,6 @@ LLM 只负责选题发散,不参与排序——可解释、可回测、可调权
 """
 from __future__ import annotations
 
-import json
 import re
 from datetime import datetime, timedelta
 
@@ -44,7 +43,6 @@ from app.db.models import (
     BaiduHotItem,
     DouhotWatchSnap,
     HotspotSuggestion,
-    SystemConfig,
     WechatArticle,
     WechatPanLink,
     WeiboHotItem,
@@ -57,6 +55,7 @@ from app.services.hotspot_selection import Decision, Match, Plan
 from app.services.hotspot_selection import normalize as _norm
 from app.services.hotspot_selection import sensitive as _sensitive
 from app.services.job_result import JobResult
+from app.services.suggestion_batch import auto_watch_keywords, stage_suggestions
 
 # 旧 API 与脚本仍可使用原导入路径。
 from app.services.suggestion_settlement import (
@@ -69,6 +68,7 @@ from config.settings import Settings, get_settings
 
 # 向已有调用方保留原导入路径，展示实现统一由 hotspot_output 维护。
 __all__ = [
+    "HotspotSuggestion",
     "burst_plan", "generate_draft", "hotspot_agent_job", "hotspot_agent_tick_all_users", "loads_llm_json",
     "plat_cn", "resource_risk", "run_hotspot_agent", "settle_suggestions", "settle_suggestions_all_users",
     "supplier_scores",
@@ -676,19 +676,6 @@ def _model_choices(db: Session, uid: int, settings: Settings, pool: list[dict],
     return choices
 
 
-def _stage_suggestions(db: Session, uid: int, decisions: list[Decision], memory_row: SystemConfig,
-                       memory: dict[str, str], *, burst: bool) -> list[tuple[Decision, HotspotSuggestion]]:
-    """同一批结果驱动建议、冷却和通知。一次读取死链快照，避免写入和展示不一致。"""
-    from app.services.resource_library import dead_links
-
-    dead = dead_links(db, uid)
-    rows = [hotspot_output.suggestion(uid, d, dead.is_dead, burst=burst) for d in decisions]
-    now = datetime.now()
-    memory.update({_norm(row.keyword): now.isoformat(timespec="seconds") for row in rows})
-    suggestion_repository.stage_round(db, rows, memory_row, json.dumps(memory, ensure_ascii=False), now)
-    return list(zip(decisions, rows, strict=True))
-
-
 def burst_plan(db: Session, user_id: int, topics: list[str],
                settings: Settings | None = None, *, notify: bool = False) -> str | None:
     """爆发话题即时选题。调度调用时同时写入站内通知，直接调用保留只生成方案的行为。"""
@@ -697,8 +684,8 @@ def burst_plan(db: Session, user_id: int, topics: list[str],
     if not settings.hotspot_agent_enabled or not topics or not limit or not settings.deepseek_api_key:
         return None
     try:
-        row = suggestion_repository.agent_memory(db, user_id, burst=True)
-        memory = hotspot_selection.active_memory(row.value, datetime.now())
+        value = suggestion_repository.agent_memory(db, user_id, burst=True)
+        memory = hotspot_selection.active_memory(value, datetime.now())
         pool = hotspot_selection.candidates({"keyword": t, "growth": 0} for t in topics)
         fresh = [h for h in pool if _norm(h["keyword"]) not in memory][:limit]
         if not fresh:
@@ -707,7 +694,10 @@ def burst_plan(db: Session, user_id: int, topics: list[str],
         decisions = _model_choices(db, user_id, settings, fresh, _supply_articles(db, user_id), burst=True)
         if not decisions:
             return None
-        pairs = _stage_suggestions(db, user_id, decisions, row, memory, burst=True)
+        pairs = stage_suggestions(db, user_id, decisions, burst=True)
+        if not pairs:
+            db.commit()  # 并发轮次已写完这些词，结束锁定读
+            return None
         detail = "\n".join(hotspot_output.burst_line(d, r) for d, r in pairs)[:1800]
         if notify:
             title = f"⚡ 爆发话题拉新方案:{pairs[0][1].keyword[:24]}"
@@ -716,55 +706,10 @@ def burst_plan(db: Session, user_id: int, topics: list[str],
             suggestion_repository.stage_agent_notice(db, user_id, title, detail)
         db.commit()
         return detail
-    except SQLAlchemyError:
+    except Exception:
         db.rollback()
         # 调用方 douhot_window_tick 按用户统计失败，不能把写入失败记成空轮。
         raise
-
-
-def _auto_watch_keywords(db: Session, user_id: int, plan_by_kw: dict[str, dict],
-                         cap: int = 3) -> list[str]:
-    """把 LLM 选题的资源搜索词自动加入抖音热度监控(外部需求传感器)。
-
-    为什么是它:个人转化数据有「小样本+幸存者偏差」的局限,能预测拉新的主力是
-    **外部需求曲线**——资源词进监控后,第二天就有该词的真实热度,下一轮建议的
-    排序即有外部数据支撑(个人夸克后台只做类型校准,非阻塞)。
-    每日最多加 cap 个防污染;已在监控列表的词跳过。
-    """
-    from app.db.models import DouhotWatch
-
-    existing = {w.keyword for w in db.scalars(select(DouhotWatch).where(
-        DouhotWatch.user_id == user_id, DouhotWatch.section == "douhot")).all()}
-    day_key = f"hotspot_agent_watchday_{user_id}"
-    row = db.get(SystemConfig, day_key)
-    today = datetime.now().date().isoformat()
-    used = 0
-    if row and row.value:
-        try:
-            d, n = str(row.value).split("|", 1)
-            used = int(n) if d == today else 0
-        except ValueError:
-            used = 0
-    added: list[str] = []
-    for info in plan_by_kw.values():
-        if len(added) + used >= cap:
-            break
-        for kw2 in info.get("keywords") or []:
-            k = str(kw2).strip()[:128]
-            if not k or k in existing or k in added:
-                continue
-            db.add(DouhotWatch(user_id=user_id, section="douhot", list_type="word",
-                               keyword=k))
-            added.append(k)
-            break   # 每个选题只加第一个词
-    if added:
-        val = f"{today}|{len(added) + used}"
-        if row is None:
-            db.add(SystemConfig(key=day_key, value=val, updated_at=datetime.now()))
-        else:
-            row.value = val
-            row.updated_at = datetime.now()
-    return added
 
 
 def _too_generic(kw: str) -> bool:
@@ -1102,8 +1047,8 @@ def _run_round(db: Session, uid: int, settings: Settings) -> dict:
     scored = [h for h in assess_many(pool) if not h.get("auto") or h["fit"].score >= 0.1]
     if not scored:
         return {"status": "no_doable_hotspots"}
-    row = suggestion_repository.agent_memory(db, uid, burst=False)
-    memory = hotspot_selection.active_memory(row.value, datetime.now())
+    value = suggestion_repository.agent_memory(db, uid, burst=False)
+    memory = hotspot_selection.active_memory(value, datetime.now())
     fresh = [h for h in scored if _norm(h["keyword"]) not in memory]
     if not fresh:
         return {"status": "all_duplicated", "hotspots": len(scored)}
@@ -1119,11 +1064,14 @@ def _run_round(db: Session, uid: int, settings: Settings) -> dict:
     decisions = _choose_suggestions(db, uid, settings, fresh, supply)
     if not decisions:
         return {"status": "no_suggestions", "hotspots": len(fresh)}
-    plans = {d.hotspot["keyword"]: d.fields for d in decisions if isinstance(d, Plan)}
-    matched = len(decisions) - len(plans)
+    pairs = stage_suggestions(db, uid, decisions, burst=False)
+    if not pairs:
+        db.commit()  # 释放冷却行，不产生空通知
+        return {"status": "all_duplicated", "hotspots": len(fresh)}
+    plans = {d.hotspot["keyword"]: d.fields for d, _ in pairs if isinstance(d, Plan)}
+    matched = len(pairs) - len(plans)
     tally = _evidence_tally(fresh)
-    watched = _auto_watch_keywords(db, uid, plans) if any(p.get("keywords") for p in plans.values()) else []
-    pairs = _stage_suggestions(db, uid, decisions, row, memory, burst=False)
+    watched = auto_watch_keywords(db, uid, plans)
     detail = hotspot_output.digest(pairs, settings, tally, plans, watched)
     title = f"🤖 热点选题建议:{matched} 条现成资源 / {len(plans)} 条拉新选题"
     suggestion_repository.stage_agent_notice(db, uid, title, detail)
@@ -1131,7 +1079,7 @@ def _run_round(db: Session, uid: int, settings: Settings) -> dict:
     # llm 历史上包含保底计划。保留该口径，evidence 单独列出保底数量。
     return {"status": "ok", "hotspots": len(fresh), "matched": matched, "llm": len(plans),
             "plans": len(plans), "evidence": sum(bool(p.get("_cls")) for p in plans.values()),
-            "notified": len(decisions), "evidence_tally": tally, "pool_age": pool_stats, "lead_pool": lead_stats}
+            "notified": len(pairs), "evidence_tally": tally, "pool_age": pool_stats, "lead_pool": lead_stats}
 
 
 def run_hotspot_agent(db: Session, user_id: int, settings: Settings | None = None) -> dict:
@@ -1145,6 +1093,9 @@ def run_hotspot_agent(db: Session, user_id: int, settings: Settings | None = Non
         db.rollback()
         logger.exception("热点选题数据库操作失败 user=%s", user_id)
         return {"status": "failed", "reason": "热点选题数据库操作失败"}
+    except Exception:
+        db.rollback()
+        raise
 
 
 def hotspot_agent_job(settings: Settings | None = None) -> JobResult:

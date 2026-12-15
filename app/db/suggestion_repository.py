@@ -8,8 +8,10 @@ from typing import NamedTuple
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, load_only
 
+from app.db.config_repository import lock_config, read_value
 from app.db.models import (
     AlertRecord,
+    DouhotWatch,
     DouhotWatchSnap,
     HotspotSuggestion,
     SystemConfig,
@@ -50,10 +52,33 @@ def growth_candidates(db: Session, uid: int, since: datetime, min_growth: float)
             for kw, growth, rank, score in db.execute(stmt)]
 
 
-def agent_memory(db: Session, uid: int, *, burst: bool) -> SystemConfig:
-    """空记录暂留内存，确实有建议时才随建议一起入库。"""
-    key = f"hotspot_agent_{'burst' if burst else 'last'}_{uid}"
-    return db.get(SystemConfig, key) or SystemConfig(key=key, value="{}")
+def _memory_key(uid: int, burst: bool) -> str:
+    return f"hotspot_agent_{'burst' if burst else 'last'}_{uid}"
+
+
+def agent_memory(db: Session, uid: int, *, burst: bool) -> str | None:
+    """初筛只读，不存在时不创建空记录。"""
+    return read_value(db, _memory_key(uid, burst))
+
+
+def lock_agent_memory(db: Session, uid: int, *, burst: bool) -> SystemConfig:
+    return lock_config(db, _memory_key(uid, burst), "{}")
+
+
+def lock_watch_budget(db: Session, uid: int) -> SystemConfig:
+    return lock_config(db, f"hotspot_agent_watchday_{uid}")
+
+
+def watched_keywords(db: Session, uid: int) -> set[str]:
+    """读取同一账号最新监控词，避开模型调用前建立的 MySQL 一致性快照。"""
+    watch = DouhotWatch
+    stmt = select(watch.keyword).where(watch.user_id == uid, watch.section == "douhot")
+    return set(db.scalars(stmt.with_for_update()))
+
+
+def stage_watches(db: Session, uid: int, keywords: list[str], budget: SystemConfig, value: str) -> None:
+    budget.value = value
+    db.add_all(DouhotWatch(user_id=uid, section="douhot", list_type="word", keyword=kw) for kw in keywords)
 
 
 def stage_round(db: Session, rows: list[HotspotSuggestion], memory: SystemConfig,
@@ -61,7 +86,7 @@ def stage_round(db: Session, rows: list[HotspotSuggestion], memory: SystemConfig
     """一次 flush 取得各自的建议编号，事务交由调用方统一提交。"""
     memory.value = value
     memory.updated_at = now
-    db.add_all([*rows, memory])
+    db.add_all(rows)
     db.flush()
 
 
