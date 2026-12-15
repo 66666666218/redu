@@ -115,13 +115,15 @@ class TestAudit:
         assert r["never"] == ["wechat_collect_tick"]
 
     def test_还没到第一次触发点的不算漏跑(self, session) -> None:
-        """⚠️ 误报的代价是"重复劳动":每周一 10:15 的作业在周三被报"从没跑过"是假问题。"""
-        sched = _Sched([_Job("chain_ordering", CronTrigger(day_of_week="1", hour=10, minute=15))])
-        session.add(JobHeartbeat(job_id="chain_ordering",
-                                 first_seen_at=NOW - timedelta(minutes=30)))
+        """固定周二 10:15 前后两个时点，避免运行测试的当天恰好跨过触发时间。"""
+        sched = _Sched([_Job("chain_ordering", CronTrigger(day_of_week="tue", hour=10, minute=15))])
+        scheduled = datetime(2026, 12, 15, 10, 15)
+        session.add(JobHeartbeat(job_id="chain_ordering", first_seen_at=scheduled - timedelta(minutes=30)))
         session.commit()
-        r = jl.audit(session, scheduler=sched, now=NOW)
-        assert r["never"] == [] and r["not_yet"] == ["chain_ordering"]
+        before = jl.audit(session, scheduler=sched, now=scheduled - timedelta(seconds=1))
+        assert before["never"] == [] and before["not_yet"] == ["chain_ordering"]
+        due = jl.audit(session, scheduler=sched, now=scheduled)
+        assert due["never"] == ["chain_ordering"] and due["not_yet"] == []
 
 
 class TestHealthSection:

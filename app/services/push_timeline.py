@@ -23,8 +23,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.models import SystemConfig
+from app.services.job_result import JobResult
 from app.utils import get_logger
-from config.settings import get_settings
+from config.settings import Settings, get_settings
 
 logger = get_logger(__name__)
 
@@ -67,7 +68,7 @@ def _posix_dow(when: datetime) -> int:
     return (when.weekday() + 1) % 7
 
 
-def _run(kind: str, settings) -> int:
+def _run(kind: str, settings: Settings | None) -> int | JobResult:
     """执行一次推送。runner 一律懒加载——这些模块多数反向依赖调度器,顶部 import 会成环。"""
     if kind == "daily":
         from app.services.feishu import run_feishu_daily
@@ -82,17 +83,17 @@ def _run(kind: str, settings) -> int:
 
         return run_feishu_wechat_analysis(settings)
     if kind == "agent":
-        from app.services.hotspot_agent import hotspot_agent_tick_all_users
+        from app.services.hotspot_agent import hotspot_agent_job
 
-        return hotspot_agent_tick_all_users(settings)
+        return hotspot_agent_job(settings)
     if kind == "insight":
         from app.services.feishu import run_feishu_insight_digest
 
         return run_feishu_insight_digest(settings)
     if kind == "review":
-        from app.services.weekly_review import run_weekly_review_all_users
+        from app.services.weekly_review import weekly_review_job
 
-        return run_weekly_review_all_users()
+        return weekly_review_job(settings)
     if kind == "weekly":
         from app.services.tenant import run_weekly_summary
 
@@ -224,7 +225,13 @@ def tick(settings=None, db: Session | None = None, when: datetime | None = None)
         for moment in minutes_since(last, now):
             for kind in due_kinds(moment, cfg):
                 try:
-                    _run(kind, settings)
+                    outcome = JobResult.from_return(_run(kind, settings))
+                    if outcome.ok is False:
+                        failed.append(kind)
+                        logger.warning("推送时段失败 %s %s", kind, outcome.error)
+                        continue
+                    if outcome.ok is None:
+                        continue
                     ran.append(kind)
                     logger.info("推送时段触发:%s(%s) @%s", kind,
                                 cfg["kinds"][kind]["label"], moment.strftime("%H:%M"))

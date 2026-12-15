@@ -233,7 +233,7 @@ def test_agent_learn_job_runs_for_all_users(monkeypatch, session) -> None:
     monkeypatch.setattr(appdb, "get_session_local", lambda: test_engine)
     called: list[int] = []
     monkeypatch.setattr(agent_learning, "backtest_and_learn",
-                        lambda db, uid, settings: called.append(uid))
+                        lambda db, uid, settings: called.append(uid) or {"backtested": 0})
 
-    scheduler._agent_learn_all()  # 修复前此处 NameError: name 'select' is not defined
+    assert scheduler._agent_learn_all().ok is None
     assert set(called) == wanted

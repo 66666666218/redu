@@ -38,6 +38,11 @@ def list_enabled_users(db: Session) -> list[User]:
     return db.scalars(select(User).where(User.enabled.is_(True))).all()
 
 
+def enabled_user_ids(db: Session) -> list[int]:
+    """一次取完用户 ID，后续单用户回滚不会导致逐行重读。"""
+    return list(db.scalars(select(User.id).where(User.enabled.is_(True)).order_by(User.id)))
+
+
 # ---- 微博(热搜)----
 def weibo_items(db: Session, user_id: int, limit: int | None = None, desc: bool = True) -> list[WeiboHotItem]:
     """某用户微博热搜条目(可按时间倒序取最近 limit 条)。"""

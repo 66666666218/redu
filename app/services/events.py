@@ -17,9 +17,11 @@ from datetime import datetime, timedelta
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from config.settings import get_settings
+from config.settings import Settings, get_settings
 from app.db.models import (BaiduHotItem, DouhotWord, EventMembership, HotspotEvent,
                            WeiboHotItem, XianyuItem)
+from app.services.job_result import JobResult
+from app.services.user_jobs import run_user_job
 from app.utils import get_logger
 
 logger = get_logger(__name__)
@@ -292,19 +294,7 @@ def list_events(db: Session, user_id: int, limit: int = 50,
     return out
 
 
-def event_assign_all_users(settings=None) -> None:
-    """调度入口:为所有用户各跑一轮归属。"""
-    from app.db import get_session_local
-    from app.db.models import User
-
+def event_assign_all_users(settings: Settings | None = None) -> JobResult:
+    """空用户列表只记调度活性，失败不会阻塞后续用户。"""
     settings = settings or get_settings()
-    db = get_session_local()()
-    try:
-        for (uid,) in db.execute(select(User.id).where(User.enabled.is_(True)).order_by(User.id)).all():
-            try:
-                assign_tick(db, uid, settings)
-            except Exception:  # noqa: BLE001 - 单用户失败不影响其余
-                db.rollback()
-                logger.exception("事件归属失败 user=%s", uid)
-    finally:
-        db.close()
+    return run_user_job("事件归属", lambda db, uid: JobResult.from_return(assign_tick(db, uid, settings)))

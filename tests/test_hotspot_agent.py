@@ -934,7 +934,7 @@ def test_agent_records_a_run_so_health_can_see_it() -> None:
 
     from app.services import hotspot_agent as ha
 
-    tick_src = inspect.getsource(ha.hotspot_agent_tick_all_users)
+    tick_src = inspect.getsource(ha.hotspot_agent_job)
     assert "_record_run" in tick_src, "tick 必须记运行记录"
     assert '"hotspot_agent"' in tick_src, "运行记录的 kind 要对(体检按它查)"
     assert "evidence_tally" in tick_src, "证据统计要写进 detail,否则体检读不到"

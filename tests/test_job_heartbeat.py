@@ -317,3 +317,82 @@ def test_business_failure_keeps_last_success(patch_db, engine, result: dict) -> 
     row = _beat_of(engine, "push_timeline")
     assert row.run_count == 3 and row.error_count == 1
     assert row.last_ok_at is not None and not row.last_error
+
+
+@pytest.fixture
+def job_users(patch_db, monkeypatch: pytest.MonkeyPatch):
+    factory = sessionmaker(bind=patch_db, autoflush=False, expire_on_commit=False)
+    monkeypatch.setattr("app.db.get_session_local", lambda: factory)
+    with factory() as db:
+        db.add_all(models.User(id=uid, username=f"u{uid}", password_hash="x", enabled=uid < 3) for uid in (1, 2, 3))
+        db.commit()
+    return factory
+
+
+def test_event_failure_rolls_back_and_continues(job_users, monkeypatch: pytest.MonkeyPatch, engine) -> None:
+    called = []
+
+    def assign(db, uid: int, settings) -> dict:
+        called.append(uid)
+        db.add(models.SystemConfig(key=f"event_cursor_{uid}", value="x"))
+        db.flush()
+        if uid == 1:
+            raise RuntimeError("模拟用户异常")
+        db.commit()
+        return {"created": 1}
+
+    monkeypatch.setattr("app.services.events.assign_tick", assign)
+    sch._safe(sch._event_assign, "event_assign")()
+    assert called == [1, 2]
+    beat = _beat_of(engine, "event_assign")
+    assert beat.error_count == 1 and "1/2" in beat.last_error and beat.last_ok_at is None
+    with job_users() as db:
+        assert db.get(models.SystemConfig, "event_cursor_1") is None
+        assert db.get(models.SystemConfig, "event_cursor_2") is not None
+        for user in db.scalars(select(models.User)):
+            user.enabled = False
+        db.commit()
+    sch._safe(sch._event_assign, "event_assign")()
+    idle = _beat_of(engine, "event_assign")
+    assert idle.run_count == 2 and idle.error_count == 1 and idle.last_error == beat.last_error
+
+
+def test_learning_partial_and_idle(job_users, monkeypatch: pytest.MonkeyPatch, engine) -> None:
+    monkeypatch.setattr("app.services.agent_learning.backtest_and_learn", lambda db, uid, settings:
+                        {"backtested": 2, "attributed": 0 if uid == 1 else 1})
+    sch._safe(sch._agent_learn_all, "agent_learning")()
+    assert "无归因" in _beat_of(engine, "agent_learning").last_error
+    with job_users() as db:
+        assert list(db.scalars(select(models.RunRecord.status).order_by(models.RunRecord.user_id))) == ["partial", "success"]
+    monkeypatch.setattr("app.services.agent_learning.backtest_and_learn", lambda *a: {"backtested": 0})
+    assert sch._agent_learn_all().ok is None
+
+
+def test_suspicious_settlement_keeps_count(job_users, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.services import hotspot_agent as ha
+
+    monkeypatch.setattr(ha, "settle_suggestions", lambda db, uid:
+                        {"settled": 5, "label_health": {"suspicious": uid == 1}})
+    result = ha.suggestion_settlement_job()
+    assert result.ok is False and "1/2" in result.error and result.count == 10
+    assert ha.settle_suggestions_all_users() == 10
+
+
+def test_weekly_send_partial_keeps_success_count(job_users, monkeypatch: pytest.MonkeyPatch, settings) -> None:
+    from app.services import weekly_review as review
+
+    monkeypatch.setattr("app.services.feishu_client.webhook_for", lambda *_: "mock")
+    monkeypatch.setattr("app.services.feishu_client.FeishuClient.send", lambda self, text: text == "2")
+    monkeypatch.setattr(review, "build_weekly_review", lambda db, uid: str(uid))
+    result = review.weekly_review_job(settings)
+    assert result.ok is False and "未送达" in result.error and result.count == 1
+    assert review.run_weekly_review_all_users(settings) == 1
+
+
+def test_member_failure_reaches_heartbeat(patch_db, monkeypatch: pytest.MonkeyPatch, engine) -> None:
+    def fail() -> None:
+        raise RuntimeError("模拟续费失败")
+
+    monkeypatch.setattr("app.services.members.renewal_tick", fail)
+    sch._safe(sch._member_renewal, "member_renewal")()
+    assert _beat_of(engine, "member_renewal").error_count == 1

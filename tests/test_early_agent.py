@@ -262,7 +262,8 @@ def test_push_failure_reverts_new_stage_for_retry(session, st, monkeypatch) -> N
             return False
 
     monkeypatch.setattr(feishu_client, "FeishuClient", _Failing)
-    assert early_agent.agent_tick(session, 1, settings=st) == 0  # 未送达
+    result = early_agent._agent_tick_result(session, 1, st)
+    assert result.ok is False and result.count == 0  # 未送达
     assert session.scalar(select(AgentStage)) is None  # 新建行已回退删除
 
     # 恢复推送:同数据再跑一轮应重新 escalated 首推(而非被旧"爆发"记忆静默)
@@ -310,11 +311,11 @@ def test_tick_all_users_skips_disabled(session, st, monkeypatch) -> None:
 
     def _record(db, uid, settings):
         seen.append(uid)
-        return 0
+        return early_agent.JobResult(None)
 
     import app.db as db_mod
     monkeypatch.setattr(db_mod, "get_session_local", lambda: lambda: session)
-    monkeypatch.setattr(early_agent, "agent_tick", _record)
+    monkeypatch.setattr(early_agent, "_agent_tick_result", _record)
     stub = type("S", (), {"agent_enabled": True})()
     assert early_agent.agent_tick_all_users(settings=stub) == 0
     assert seen == [1]  # user2 已禁用 → 不进入枚举

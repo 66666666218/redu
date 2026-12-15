@@ -254,13 +254,15 @@ def test_wechat_collect_tick_handles_wechat_section(monkeypatch, session) -> Non
     _patch_session(monkeypatch, session)
     _add_user(session, 7)
     from app.services import wechat_monitor
-    monkeypatch.setattr(wechat_monitor, "run_wechat_listen", lambda db, uid, settings=None: None)
+    monkeypatch.setattr(wechat_monitor, "run_wechat_listen", lambda db, uid, **kw: {"status": "success"})
+    monkeypatch.setattr(wechat_monitor, "run_full_sync_if_pending", lambda *a: {"status": "disabled"})
+    monkeypatch.setattr("app.services.focus_alert.run_focus_alert", lambda *a: None)
 
     scheduler.collect_tick(settings=_role_all())
     row = svc.get_or_create(session, 7, "wechat")
     assert row.last_run_at is None  # collect_tick 已跳过 wechat,未标记
 
-    scheduler.wechat_collect_tick()
+    assert scheduler.wechat_collect_tick()["ok"] == 1
     assert svc.get_or_create(session, 7, "wechat").last_run_at is not None  # 专用 tick 处理并标记
 
 
@@ -558,3 +560,44 @@ def test_claim_force_rejects_fresh_read_same_slot(session) -> None:
         assert not svc.claim_schedule(other, refreshed, now + timedelta(seconds=1), force=True)
         assert not svc.claim_schedule(other, refreshed, now + timedelta(minutes=28), force=True)
     assert svc.claim_schedule(session, row, now + timedelta(hours=2), force=True)
+
+
+@pytest.mark.parametrize(("sync", "listen", "expected"), [
+    ({"status": "disabled"}, {"status": "skipped"}, None),
+    ({"status": "not_pending"}, {"status": "partial"}, False),
+    ({"status": "aborted"}, {"status": "success"}, False),
+    ({"status": "done", "failed": 2}, {"status": "success"}, False),
+    ({"status": "disabled"}, {"status": "success"}, True),
+])
+def test_wechat_business_result(session, monkeypatch: pytest.MonkeyPatch, sync: dict,
+                                listen: dict, expected: bool | None) -> None:
+    _patch_session(monkeypatch, session)
+    _add_user(session, 7)
+    monkeypatch.setattr("app.services.wechat_monitor.run_full_sync_if_pending", lambda *a: sync)
+    monkeypatch.setattr("app.services.wechat_monitor.run_wechat_listen", lambda *a, **kw: listen)
+    monkeypatch.setattr("app.services.focus_alert.run_focus_alert", lambda *a: None)
+    result = scheduler.wechat_collect_tick(settings=_role_all())
+    assert scheduler.JobResult.from_return(result).ok is expected
+
+
+def test_collect_tick_interprets_runner_return(session, monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_session(monkeypatch, session)
+    _add_user(session, 7)
+    session.add(UserCookie(user_id=7, platform="weibo", cookie="x"))
+    session.commit()
+    monkeypatch.setattr(scheduler, "_runners", lambda: {
+        "baidu": lambda *a: {"status": "skipped"}, "weibo": lambda *a: {"status": "failed"}})
+    result = scheduler.collect_tick(settings=_role_all())
+    assert result == {"due": 1, "ok": 0, "failed": 1, "skipped": 1}
+
+
+def test_window_failure_and_idle(session, monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_session(monkeypatch, session)
+    for uid in (1, 2):
+        _add_user(session, uid)
+    monkeypatch.setattr("app.services.douhot_window.collect_windows", lambda db, uid, **kw:
+                        {"status": "failed" if uid == 1 else "skipped", "ok": 0})
+    result = scheduler.douhot_window_tick(settings=_role_all())
+    assert result["failed"] == 1 and result["skipped"] == 1 and result["users"] == 0
+    monkeypatch.setattr("app.services.douhot_window.collect_windows", lambda *a, **kw: {"status": "skipped"})
+    assert scheduler.JobResult.from_return(scheduler.douhot_window_tick(settings=_role_all())).ok is None

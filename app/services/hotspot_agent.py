@@ -42,6 +42,8 @@ from config.settings import Settings, get_settings
 from app.db.models import (WechatPanLink, BaiduHotItem, DouhotWatchSnap, HotspotSuggestion,
                            SystemConfig, WechatArticle, WeiboHotItem)
 from app.services import alert_service
+from app.services.job_result import JobResult
+from app.services.user_jobs import run_user_job
 from app.utils import get_logger
 
 logger = get_logger(__name__)
@@ -1798,36 +1800,32 @@ def run_hotspot_agent(db: Session, user_id: int, settings: Settings | None = Non
             "lead_pool": lead_stats}
 
 
-def hotspot_agent_tick_all_users(settings: Settings | None = None) -> int:
-    """计划任务入口:对全部启用用户各跑一轮。"""
-    settings = settings or get_settings()
-    from app.db.database import get_session_local
-    from app.db.models import User
+def hotspot_agent_job(settings: Settings | None = None) -> JobResult:
+    from app.services.tenant_base import _record_run
 
-    db = get_session_local()()
-    total = 0
-    try:
-        for (uid,) in db.execute(select(User.id).where(User.enabled.is_(True))).all():
-            try:
-                out = run_hotspot_agent(db, uid, settings)
-                if out.get("status") == "ok":
-                    total += 1
-                    # ⚠️ **记运行记录**(2026-10-05 补):这个作业此前**一行记录都不留**,
-                    # 于是链路体检看不见它、也看不见"哪档证据从没触发过"。
-                    # 把证据触发统计写进 detail ⇒ 随手跑一次体检就能看出哪档死了。
-                    from app.services.tenant_base import _record_run
-                    _record_run(db, uid, "hotspot_agent", "success",
-                                f"热点{out.get('hotspots', 0)} 现成资源{out.get('matched', 0)} "
-                                f"选题{out.get('plans', out.get('llm', 0))}"
-                                f"(保底{out.get('evidence', 0)}) "
-                                f"| {out.get('evidence_tally', '')}")
-                db.commit()
-            except Exception:  # noqa: BLE001 - 单用户失败不影响其余
-                db.rollback()
-                logger.exception("热点选题 Agent 失败 user=%s", uid)
-    finally:
-        db.close()
-    return total
+    settings = settings or get_settings()
+
+    def run(db: Session, uid: int) -> JobResult:
+        out = run_hotspot_agent(db, uid, settings)
+        if out.get("status") == "ok":
+            _record_run(db, uid, "hotspot_agent", "success",
+                        f"热点{out.get('hotspots', 0)} 现成资源{out.get('matched', 0)} "
+                        f"选题{out.get('plans', out.get('llm', 0))}"
+                        f"(保底{out.get('evidence', 0)}) | {out.get('evidence_tally', '')}")
+            db.commit()
+            return JobResult(True, count=1)
+        result = JobResult.from_return(out)
+        if result.ok is False:
+            db.rollback()
+            return result
+        db.commit()
+        return JobResult(None)
+
+    return run_user_job("热点选题 Agent", run)
+
+
+def hotspot_agent_tick_all_users(settings: Settings | None = None) -> int:
+    return hotspot_agent_job(settings).count
 
 
 # ---------------------------------------------------------------- 建议结算(v5, 2026-09-29)
@@ -2097,44 +2095,40 @@ def settle_suggestions(db: Session, user_id: int) -> dict:
             "by_kind": by_kind, "label_health": label_health}
 
 
-def settle_suggestions_all_users(settings: Settings | None = None) -> int:
-    """计划任务入口:对全部启用用户各结算一轮。"""
-    from app.db.database import get_session_local
-    from app.db.models import User
+def suggestion_settlement_job(settings: Settings | None = None) -> JobResult:
     from app.services.tenant_base import _record_run
 
-    db = get_session_local()()
-    total = 0
-    try:
-        for (uid,) in db.execute(select(User.id).where(User.enabled.is_(True))).all():
-            try:
-                out = settle_suggestions(db, uid)
-                if out.get("settled"):
-                    total += out["settled"]
-                #: ★ 体检结果必须进运行记录:全 0 若是归因坏了,只写日志没人看得见
-                #: (本仓母题:只写不读等于没有)。`partial` 让它在 runs 里一眼可见。
-                h = out.get("label_health") or {}
-                bk = out.get("by_kind") or {}
-                _record_run(
-                    db, uid, "suggestion_settle",
-                    "partial" if h.get("suspicious") else "success",
-                    f"acted带链={out.get('acted_with_link')} 自动归因={out.get('auto_acted')} "
-                    f"结算={h.get('settled')} 零扩散={h.get('zero')} "
-                    f"近7天全网链={h.get('links_7d')} "
-                    #: ★ 2026-11-30:两类建议的**尺子不同**,数字必须分栏写。
-                    #: llm/fallback 无 link ⇒ 结构性不进 repost 结算,不是"效果 0"。
-                    f"| match {bk.get('match', {}).get('acted', 0)}发/"
-                    f"{bk.get('match', {}).get('settled', 0)}结算 "
-                    f"· llm {bk.get('llm', {}).get('acted', 0)}发/无链不计 "
-                    f"· fallback {bk.get('fallback', {}).get('acted', 0)}发/无链不计"
-                    + (" ⚠️全零疑似归因失真,先查旧文章/基线" if h.get("suspicious") else ""))
-                db.commit()
-            except Exception:  # noqa: BLE001 - 单用户失败不影响其余
-                db.rollback()
-                logger.exception("建议结算失败 user=%s", uid)
-    finally:
-        db.close()
-    return total
+    def settle(db: Session, uid: int) -> JobResult:
+        out = settle_suggestions(db, uid)
+        result = JobResult.from_return(out)
+        if not result.ok:
+            return result
+        h = out.get("label_health") or {}
+        bk = out.get("by_kind") or {}
+        _record_run(
+            db, uid, "suggestion_settle",
+            "partial" if h.get("suspicious") else "success",
+            f"acted带链={out.get('acted_with_link')} 自动归因={out.get('auto_acted')} "
+            f"结算={h.get('settled')} 零扩散={h.get('zero')} "
+            f"近7天全网链={h.get('links_7d')} "
+            #: ★ 2026-11-30:两类建议的**尺子不同**,数字必须分栏写。
+            #: llm/fallback 无 link ⇒ 结构性不进 repost 结算,不是"效果 0"。
+            f"| match {bk.get('match', {}).get('acted', 0)}发/"
+            f"{bk.get('match', {}).get('settled', 0)}结算 "
+            f"· llm {bk.get('llm', {}).get('acted', 0)}发/无链不计 "
+            f"· fallback {bk.get('fallback', {}).get('acted', 0)}发/无链不计"
+            + (" ⚠️全零疑似归因失真,先查旧文章/基线" if h.get("suspicious") else ""))
+        db.commit()
+        count = int(out.get("settled") or 0)
+        if h.get("suspicious"):
+            return JobResult(False, "全零疑似归因失真", count)
+        return JobResult(True if count or out.get("auto_acted") else None, count=count)
+
+    return run_user_job("建议结算", settle)
+
+
+def settle_suggestions_all_users(settings: Settings | None = None) -> int:
+    return suggestion_settlement_job(settings).count
 
 
 def _auto_transfer(session, user_id: int, pan_url: str, settings, title: str = "") -> str:

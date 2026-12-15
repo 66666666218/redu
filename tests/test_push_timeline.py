@@ -172,3 +172,12 @@ def test_kinds_carry_role_through_save(session) -> None:
     cfg = pt.save(session, {"kinds": {"daily": {"times": ["07:30"]}}})
     assert cfg["kinds"]["daily"]["role"] == "hotspot"
     assert cfg["kinds"]["analysis"]["role"] == "wechat"
+
+
+@pytest.mark.parametrize("ok", [None, False, True])
+def test_weekly_job_propagates_result(session, monkeypatch: pytest.MonkeyPatch, ok: bool | None) -> None:
+    monkeypatch.setattr("app.services.weekly_review.weekly_review_job", lambda st: pt.JobResult(ok))
+    result = pt.tick(db=session, when=datetime(2026, 10, 5, 16, 30))
+    assert result["failed"] == (["review"] if ok is False else [])
+    assert result["ran"] == (["review"] if ok else [])
+    assert pt.JobResult.from_return(result).ok is ok

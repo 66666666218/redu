@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import create_engine, select
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.db.database import Base
 from app.db.models import GroupMember, User
@@ -92,4 +92,20 @@ def test_renewal_tick_lists_due_and_overdue(session, monkeypatch):
     assert "没到期的" not in text
     # 第二次跑:冷却门(24h)拦住,不重复推
     out2 = svc.renewal_tick(settings=_settings(), db=session)
+    assert out2["status"] == "skipped" and not out2["notified"]
     assert len(_FakeFeishu.sent) == 1
+
+
+def test_failed_renewal_rolls_back_and_can_retry(session: Session, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.services.job_result import JobResult
+
+    session.add(GroupMember(user_id=1, nickname="超期", joined_at=datetime.now() - timedelta(days=32)))
+    session.commit()
+    outcomes = iter([False, True])
+    monkeypatch.setattr("app.services.feishu_client.FeishuClient.send", lambda *_: next(outcomes))
+    first = svc.renewal_tick(settings=_settings(), db=session)
+    assert not first["notified"] and JobResult.from_return(first).ok is False
+    second = svc.renewal_tick(settings=_settings(), db=session)
+    assert second["notified"] and second["due"] == 0 and JobResult.from_return(second).ok is True
+    third = svc.renewal_tick(settings=_settings(), db=session)
+    assert not third["notified"] and JobResult.from_return(third).ok is None

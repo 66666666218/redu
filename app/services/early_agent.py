@@ -29,6 +29,8 @@ from config.settings import Settings, get_settings
 from app.db import repository
 from app.db.models import AgentPush, AgentStage, BaiduHotItem, WeiboHotItem
 from app.services.feishu import _col_set_row
+from app.services.job_result import JobResult
+from app.services.user_jobs import run_user_job
 from app.utils import get_logger
 
 logger = get_logger(__name__)
@@ -238,13 +240,7 @@ def _stage_of(score: int, parts: list[str], settings: Settings) -> str:
     return "观察"
 
 
-def agent_tick(db: Session, user_id: int, settings: Settings | None = None) -> int:
-    """Agent 主循环:评分 → 生命周期决策(仅阶段跃迁推送)→ 行动建议。返回推送条数。"""
-    settings = settings or get_settings()
-    if not settings.agent_enabled:
-        return 0
-    from app.services.feishu_client import FeishuClient, webhook_for
-
+def _stage_changes(db: Session, user_id: int, settings: Settings) -> list[dict]:
     signals = detect_signals(db, user_id, settings)
     tracked = {(s.board, s.norm): s for s in db.scalars(select(AgentStage).where(
         AgentStage.user_id == user_id)).all()}
@@ -303,9 +299,13 @@ def agent_tick(db: Session, user_id: int, settings: Settings | None = None) -> i
             if merged is not None:
                 merged.stage, merged.score, merged.updated_at = st.stage, st.score, now
         db.commit()
-    if not to_push:
-        return 0
+    return to_push
 
+
+def _send_cards(to_push: list[dict], settings: Settings) -> tuple[int, int]:
+    from app.services.feishu_client import FeishuClient, webhook_for
+
+    attempted = 0
     client_cache: dict[str, FeishuClient] = {}
 
     def _client(webhook: str) -> FeishuClient:
@@ -331,27 +331,31 @@ def agent_tick(db: Session, user_id: int, settings: Settings | None = None) -> i
                 "header": {"template": "red", "title": {"tag": "plain_text", "content": title}},
                 "elements": elements}
 
+    groups: dict[str, list[dict]] = {}
+    for item in to_push:
+        section = "" if len(item.get("boards", [])) >= 2 else item["board"]
+        groups.setdefault(section, []).append(item)
     pushed = 0
-    multi = [s for s in to_push if len(s.get("boards", [s["board"]])) >= 2]
-    single = [s for s in to_push if s not in multi]
-    if multi:
-        if _client(settings.feishu_webhook).send_card(
-                _card(multi, f"🧠 苗头 Agent · 跨板块({len(multi)})")):
-            pushed += len(multi)
-            for s in multi:
-                s["_sent"] = True
-    by_sec: dict[str, list[dict]] = {}
-    for s in single:
-        by_sec.setdefault(s["board"], []).append(s)
-    for sec, items in by_sec.items():
-        webhook = webhook_for(settings, sec)
+    for section, items in groups.items():
+        webhook = webhook_for(settings, section) if section else settings.feishu_webhook
         if not webhook:
             continue
-        if _client(webhook).send_card(_card(items, f"🧠 苗头 Agent · {SECTION_LABELS.get(sec, sec)}({len(items)})")):
+        attempted += len(items)
+        label = SECTION_LABELS.get(section, section) if section else "跨板块"
+        try:
+            sent = _client(webhook).send_card(_card(items, f"🧠 苗头 Agent · {label}({len(items)})"))
+        except Exception:
+            logger.exception("苗头卡片推送失败 板块=%s", label)
+            continue
+        if sent:
             pushed += len(items)
-            for s in items:
-                s["_sent"] = True
+            for item in items:
+                item["_sent"] = True
 
+    return pushed, attempted
+
+
+def _restore_unsent(db: Session, to_push: list[dict]) -> None:
     # 推送补偿:阶段跃迁已在上面提交,若某条没送达飞书(send_card 失败/该板块无 webhook),
     # 下一轮 upgraded(新阶段>回退前旧阶段)=False 会永久沉默。回退未送达项的阶段记忆,
     # 让下一轮重新判为"待提醒":新建行直接删除(下轮重新 escalated),老行还原 old_stage。
@@ -370,6 +374,9 @@ def agent_tick(db: Session, user_id: int, settings: Settings | None = None) -> i
     if reverted:
         db.commit()
 
+
+
+def _save_pushes(db: Session, user_id: int, to_push: list[dict]) -> bool:
     # ★ 推送样本落库(2026-11-28):学习要的是「**推送那一刻**这个词带了哪些信号」。
     #   只写 `AgentStage.parts` 不够 —— 它是原地升级的,下一轮就被覆盖;实测这正是
     #   `agent_learning` 每个信号只能攒到 1~4 条、权重自 10-14 冻结的根因。
@@ -387,28 +394,36 @@ def agent_tick(db: Session, user_id: int, settings: Settings | None = None) -> i
     except Exception:  # noqa: BLE001 - 样本落库失败不能影响**已经送达**的推送
         db.rollback()
         logger.warning("Agent 推送样本落库失败(本轮学习样本缺失)", exc_info=True)
-    return pushed
+        return False
+    return True
+
+
+def _agent_tick_result(db: Session, user_id: int, settings: Settings) -> JobResult:
+    if not settings.agent_enabled:
+        return JobResult(None)
+    changes = _stage_changes(db, user_id, settings)
+    if not changes:
+        return JobResult(None)
+    pushed, attempted = _send_cards(changes, settings)
+    _restore_unsent(db, changes)
+    if pushed and not _save_pushes(db, user_id, changes):
+        return JobResult(False, "推送样本保存失败", pushed)
+    if attempted > pushed:
+        return JobResult(False, "苗头卡片未全部送达", pushed)
+    return JobResult(True if pushed else None, count=pushed)
+
+
+def agent_tick(db: Session, user_id: int, settings: Settings | None = None) -> int:
+    """保留手工调用与采集内联调用的推送条数。"""
+    return _agent_tick_result(db, user_id, settings or get_settings()).count
+
+
+def early_agent_job(settings: Settings | None = None) -> JobResult:
+    settings = settings or get_settings()
+    if not settings.agent_enabled:
+        return JobResult(None)
+    return run_user_job("苗头 Agent", lambda db, uid: _agent_tick_result(db, uid, settings))
 
 
 def agent_tick_all_users(settings: Settings | None = None) -> int:
-    """调度入口:所有用户各跑一轮苗头 Agent。"""
-    from app.db import get_session_local
-    from app.db.models import User
-
-    settings = settings or get_settings()
-    if not settings.agent_enabled:
-        return 0
-    db = get_session_local()()
-    pushed = 0
-    try:
-        for uid in db.scalars(
-            select(User.id).where(User.enabled.is_(True)).order_by(User.id)
-        ).all():
-            try:
-                pushed += agent_tick(db, uid, settings)
-            except Exception:  # noqa: BLE001
-                db.rollback()
-                logger.exception("苗头 Agent 失败 user=%s", uid)
-    finally:
-        db.close()
-    return pushed
+    return early_agent_job(settings).count

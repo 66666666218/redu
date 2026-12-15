@@ -21,7 +21,10 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.db.models import HotspotSuggestion, WechatArticle
+from app.services.job_result import JobResult
+from app.services.user_jobs import run_user_job
 from app.utils import get_logger
+from config.settings import Settings, get_settings
 
 logger = get_logger(__name__)
 
@@ -143,27 +146,23 @@ def build_weekly_review(session: Session, user_id: int, days: int = 7) -> str:
     return nl.join(lines)
 
 
-def run_weekly_review_all_users(settings=None) -> int:
-    """每周一 10:00 入口:给每个启用用户生成周报推总群。返回成功条数。"""
-    from config.settings import get_settings
-    from app.db import get_session_local
-    from app.db.models import User
+def weekly_review_job(settings: Settings | None = None) -> JobResult:
+    """生成周报并汇总每位用户的送达结果。"""
     from app.services.feishu_client import FeishuClient, webhook_for
 
     st = settings or get_settings()
     hook = webhook_for(st, "")
     if not hook:
-        return 0
-    db = get_session_local()()
-    sent = 0
-    try:
-        for (uid,) in db.execute(select(User.id).where(User.enabled.is_(True))).all():
-            try:
-                text = build_weekly_review(db, uid)
-                if FeishuClient(hook, st.feishu_secret).send(text[:3000]):
-                    sent += 1
-            except Exception:  # noqa: BLE001 - 单用户失败不影响其余
-                logger.exception("选题复盘周报失败 user=%s", uid)
-    finally:
-        db.close()
-    return sent
+        return JobResult(None)
+
+    def send(db: Session, uid: int) -> JobResult:
+        text = build_weekly_review(db, uid)
+        if FeishuClient(hook, st.feishu_secret).send(text[:3000]):
+            return JobResult(True, count=1)
+        return JobResult(False, "周报未送达")
+
+    return run_user_job("选题复盘周报", send)
+
+
+def run_weekly_review_all_users(settings: Settings | None = None) -> int:
+    return weekly_review_job(settings).count

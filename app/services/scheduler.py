@@ -15,10 +15,12 @@ from datetime import datetime
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
+from sqlalchemy.orm import Session
 
 from config.settings import Settings, get_settings
 from app.services import schedule_service
 from app.services.job_result import JobResult
+from app.services.user_jobs import run_user_job
 from app.services.role_scope import (KIND_SECTION, SECTION_ROLE, kind_allowed,
                                      section_allowed)
 from app.utils import get_logger
@@ -93,7 +95,15 @@ def collect_tick(settings: Settings | None = None, now: datetime | None = None) 
                 skipped += 1
                 continue
             try:
-                runner(db, row.user_id, settings)
+                outcome = JobResult.from_return(runner(db, row.user_id, settings))
+                if outcome.ok is None:
+                    skipped += 1
+                    continue
+                if not outcome.ok:
+                    failed += 1
+                    db.rollback()
+                    logger.warning("定时采集失败 用户=%s 板块=%s %s", row.user_id, row.section, outcome.error)
+                    continue
                 ok += 1
                 # 采集成功后触发飞书实时提醒(新增/飙升话题立即推送到群里)。
                 # 异步、失败不影响本轮采集结果。
@@ -247,15 +257,20 @@ def douhot_window_tick(settings: Settings | None = None) -> dict:
 
     settings = settings or get_settings()
     db = get_session_local()()
-    users_ok = pushed = 0
+    users_ok = pushed = failed = skipped = 0
     try:
         for uid in db.scalars(
             select(User.id).where(User.enabled.is_(True)).order_by(User.id)
         ).all():
             try:
                 out = collect_windows(db, uid, settings=settings)
-                if out.get("status") == "success" and out.get("ok"):
-                    users_ok += 1
+                outcome = JobResult.from_return(out)
+                if outcome.ok is None:
+                    skipped += 1
+                elif not outcome.ok or not out.get("ok"):
+                    failed += 1
+                    db.rollback()
+                else:
                     pushed += run_feishu(db, uid, settings)
                     # 爆发 → 即时联动拉新方案(不必等 09:10/14:10/20:40 的定时 Agent,见 push_timeline):
                     # 多窗口对比检出 burst 的话题,立刻给「发什么货/标题/人群/转存钩子」,
@@ -275,14 +290,16 @@ def douhot_window_tick(settings: Settings | None = None) -> dict:
                                 title=f"⚡ 爆发话题拉新方案:{topics[0][:24]}"
                                       + (f" 等{len(topics)}个" if len(topics) > 1 else ""),
                                 detail=plan, settings=settings, push_feishu=False)
+                    users_ok += 1
             except Exception:  # noqa: BLE001 - 单用户失败不影响其余
+                failed += 1
                 db.rollback()
                 logger.exception("抖音多窗口对比失败 user=%s", uid)
     finally:
         db.close()
     if users_ok or pushed:
         logger.info("抖音多窗口对比完成:用户=%s 推送=%s", users_ok, pushed)
-    return {"users": users_ok, "pushed": pushed}
+    return {"users": users_ok, "pushed": pushed, "due": users_ok + failed, "failed": failed, "skipped": skipped}
 
 
 def wechat_collect_tick(settings: Settings | None = None) -> dict:
@@ -315,14 +332,20 @@ def wechat_collect_tick(settings: Settings | None = None) -> dict:
             try:
                 # renewal 换出可用 Cookie 后的会话初期窗口:全量补采停更文章
                 from app.services.wechat_monitor import run_full_sync_if_pending
-                run_full_sync_if_pending(db, row.user_id, settings)
-                # 不限数量:每轮监控全部对标号(用户决策:发现时效优先;
-                # 微信读书客户端内置 2s 限速,32 号约 100s/轮,由 max_instances=1 串行防重叠)
-                run_wechat_listen(db, row.user_id, settings=settings,
-                                  batch_index=None, batch_size=None)
-                from app.services.focus_alert import run_focus_alert
-                run_focus_alert(db, row.user_id, settings)  # 公众号新文参与共振/反复检测
-                ok += 1
+                sync = JobResult.from_return(run_full_sync_if_pending(db, row.user_id, settings))
+                listened = JobResult.from_return(run_wechat_listen(
+                    db, row.user_id, settings=settings, batch_index=None, batch_size=None))
+                if listened.ok:
+                    from app.services.focus_alert import run_focus_alert
+                    run_focus_alert(db, row.user_id, settings)
+                if sync.ok is False or listened.ok is False:
+                    failed += 1
+                    db.rollback()
+                    logger.warning("公众号采集失败 用户=%s %s", row.user_id, sync.error or listened.error)
+                elif listened.ok is None and sync.ok is None:
+                    skipped += 1
+                else:
+                    ok += 1
             except Exception as exc:  # noqa: BLE001 - 单用户失败不影响其余
                 failed += 1
                 db.rollback()
@@ -331,61 +354,40 @@ def wechat_collect_tick(settings: Settings | None = None) -> dict:
         db.close()
     if ok or failed:
         logger.info("公众号监听 tick 完成:成功=%s 失败=%s", ok, failed)
-    return {"ok": ok, "failed": failed, "skipped": skipped}
+    return {"due": ok + failed, "ok": ok, "failed": failed, "skipped": skipped}
 
 
-def _event_assign() -> None:
-    """事件归属(全用户):Hotspot → Event 聚类。"""
-    from app.services import events as events_svc
+def _event_assign() -> JobResult:
+    from app.services.events import event_assign_all_users
 
-    events_svc.event_assign_all_users()
-
-
-def _member_renewal() -> None:
-    """会员续费检查(全用户):到期该收/超期该踢 → 飞书提醒运营者。"""
-    from app.db import get_session_local
-    from app.services import members as members_svc
-
-    db = get_session_local()()
-    try:
-        members_svc.renewal_tick(db=db)
-    except Exception:  # noqa: BLE001
-        db.rollback()
-        logger.exception("会员续费检查失败")
-    finally:
-        db.close()
+    return event_assign_all_users()
 
 
-def _agent_learn_all() -> None:
-    """苗头回测+权重自适应(全用户)。"""
-    from sqlalchemy import select
+def _member_renewal() -> JobResult:
+    from app.services.members import renewal_tick
 
-    from app.db import get_session_local
+    return JobResult.from_return(renewal_tick())
+
+
+def _agent_learn_all() -> JobResult:
     from app.services.agent_learning import backtest_and_learn
-    from config.settings import get_settings as _gs
+    from app.services.tenant_base import _record_run
 
-    settings = _gs()
-    db = get_session_local()()
-    try:
-        from app.db.models import User
-        from app.services.tenant_base import _record_run
-        for uid in db.scalars(select(User.id).where(User.enabled.is_(True))).all():
-            try:
-                out = backtest_and_learn(db, uid, settings)
-                # ★ 学习有没有真的在动必须能从 runs 里看出来(2026-11-30):
-                # 只写 logger 的话,"样本有了但归因 0 ⇒ 权重冻结"与"没样本"长得一样。
-                no_attr = bool(out.get("backtested")) and not out.get("attributed")
-                _record_run(
-                    db, uid, "agent_learn", "partial" if no_attr else "success",
+    settings = get_settings()
+
+    def learn(db: Session, uid: int) -> JobResult:
+        out = backtest_and_learn(db, uid, settings)
+        no_attr = bool(out.get("backtested")) and not out.get("attributed")
+        _record_run(db, uid, "agent_learn", "partial" if no_attr else "success",
                     f"回测={out.get('backtested')} 命中={out.get('hits')} "
                     f"归因={out.get('attributed')} 标签(结算/热度)={out.get('labels')}"
-                    + (" ⚠️有样本无归因 ⇒ 权重不会动,查 agent_pushes.signals" if no_attr else ""))
-                db.commit()
-            except Exception:  # noqa: BLE001
-                db.rollback()
-                logger.exception("Agent 回测失败 user=%s", uid)
-    finally:
-        db.close()
+                    + (" ⚠️有样本无归因，检查 agent_pushes.signals" if no_attr else ""))
+        db.commit()
+        if no_attr:
+            return JobResult(False, "有样本无归因")
+        return JobResult(True if out.get("backtested") else None)
+
+    return run_user_job("Agent 回测", learn)
 
 
 def _role_allows(job_role: str) -> bool:
@@ -490,8 +492,8 @@ def build_jobs(scheduler: BackgroundScheduler) -> None:
     from app.db.maintenance import cleanup_old_data
 
     _add_job(scheduler, cleanup_old_data, CronTrigger(hour=3, minute=10), "data_cleanup", "both")
-    from app.services.early_agent import agent_tick_all_users
-    from app.services.hotspot_agent import settle_suggestions_all_users
+    from app.services.early_agent import early_agent_job
+    from app.services.hotspot_agent import suggestion_settlement_job
     from app.services.wechat_monitor import (candidate_discover_tick, candidate_import_tick,
                                               keyword_article_all_users,
                                               pan_cookie_keepalive_tick, weread_refresh_tick)
@@ -589,7 +591,7 @@ def build_jobs(scheduler: BackgroundScheduler) -> None:
         # 事件归属:每 15 分钟把近 24h 快照归并为事件(跨平台共振/生命周期的基础层)
         (_event_assign, "6,21,36,51 * * * *", {"minute": "6,21,36,51"}, "event_assign", "hotspot"),
         (_agent_learn_all, "4 6 * * *", {"minute": 4, "hour": 6}, "agent_learning", "hotspot"),
-        (agent_tick_all_users, "8,38 * * * *", {"minute": "8,38"}, "early_agent_tick", "hotspot"),
+        (early_agent_job, "8,38 * * * *", {"minute": "8,38"}, "early_agent_tick", "hotspot"),
         (douhot_window_tick, _get_settings().douhot_window_cron, {"minute": "*/20"}, "douhot_window_tick", "hotspot"),
         # wr_skey 短效且轮换:主动换新则永不过期;失败即时推飞书。
         # 计划读 settings.weread_refresh_cron(默认对齐 5 个监听定点前 10 分钟)。
@@ -601,7 +603,7 @@ def build_jobs(scheduler: BackgroundScheduler) -> None:
         (weread_refresh_tick, _get_settings().weread_refresh_cron, {"minute": 50, "hour": "*/6"}, "weread_refresh", "wechat"),
         # 选题 Agent 已并入推送时段表(默认 09:10/14:10/20:40)
         # 建议结算:每日 22:04，按引用资源的其他作者去重
-        (settle_suggestions_all_users, "4 22 * * *", {"minute": 4, "hour": 22}, "suggestion_settle", "hotspot"),
+        (suggestion_settlement_job, "4 22 * * *", {"minute": 4, "hour": 22}, "suggestion_settle", "hotspot"),
         # 搜狗验证码红线约 30~50 次/天:每 4 小时一轮 × 每轮最多 5 词 = 30 次/天(安全区)
         (keyword_article_all_users, "40 */4 * * *", {"minute": 40}, "keyword_article", "wechat"),
         (candidate_discover_tick, _get_settings().candidate_discover_cron, {"minute": 20, "hour": 8}, "wechat_candidates", "wechat"),

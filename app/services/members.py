@@ -111,15 +111,49 @@ def delete_member(db: Session, user_id: int, member_id: int) -> bool:
     return True
 
 
+def _renewal_digest(due_list: list[GroupMember], overdue_list: list[GroupMember], now: datetime) -> str:
+    lines: list[str] = []
+    if due_list:
+        lines.append("📞 今日该收续费(到期 24h 内):")
+        for m in due_list:
+            days_in = (now - m.joined_at).days
+            lines.append(f"  · {m.nickname}"
+                         + (f"({m.wechat_id})" if m.wechat_id else "")
+                         + f"  群[{m.group_name or '默认'}] 入群第 {days_in} 天,已到期")
+    if overdue_list:
+        lines.append("❌ 超 24h 未续费,该踢出群聊:")
+        for m in overdue_list:
+            days_in = (now - m.joined_at).days
+            lines.append(f"  · {m.nickname}"
+                         + (f"({m.wechat_id})" if m.wechat_id else "")
+                         + f"  群[{m.group_name or '默认'}] 入群第 {days_in} 天,超期未续")
+    lines.append("(私信/踢群请手动处理;续费后在平台「会员」页点续费刷新周期)")
+    return "\n".join(lines)
+
+
+def _send_renewal(db: Session, settings: Settings, webhook: str, uid: int,
+                  detail: str, message: str) -> bool | None:
+    from app.services.alert_service import feishu_alert_gate
+    from app.services.feishu_client import FeishuClient
+
+    # 外层保存点跨越发送。SQLite 在首次写入为保存点时可能随 RELEASE 提前落库。
+    with db.begin_nested() as gate:
+        if not feishu_alert_gate(db, uid, "member_renewal", "daily_renewal_digest", 24, detail):
+            return None
+        if not FeishuClient(webhook, settings.feishu_secret).send(message):
+            gate.rollback()
+            return False
+    db.commit()
+    return True
+
+
 def renewal_tick(settings: Settings | None = None, db: Session | None = None) -> dict:
     """每日检查:到期成员 → 飞书推运营者"该私信收续费";超 24h → "该踢出群聊"。
 
     每成员每天最多提醒一次(feishu_alert_gate 冷却);返回 {due: n, overdue: n}。
     """
     settings = settings or get_settings()
-    from app.services.alert_service import feishu_alert_gate
     from app.services.feishu import webhook_for
-    from app.services.feishu_client import FeishuClient
 
     wh = webhook_for(settings, "wechat") or settings.feishu_webhook
     own_session = db is None
@@ -128,6 +162,7 @@ def renewal_tick(settings: Settings | None = None, db: Session | None = None) ->
         db = get_session_local()()
     due_list: list[GroupMember] = []
     overdue_list: list[GroupMember] = []
+    failed = 0
     try:
         now = datetime.now()
         rows = db.scalars(select(GroupMember).where(GroupMember.status == "active")
@@ -139,43 +174,31 @@ def renewal_tick(settings: Settings | None = None, db: Session | None = None) ->
             try:
                 st = member_state(m, now)
             except Exception:  # noqa: BLE001
+                failed += 1
                 logger.exception("会员状态计算失败,已跳过 member_id=%s user_id=%s", m.id, m.user_id)
                 continue
             if st["state"] == "due":
                 due_list.append(m)
             elif st["state"] == "overdue":
                 overdue_list.append(m)
+        result = {"due": len(due_list), "overdue": len(overdue_list), "notified": False,
+                  "failed": failed, "status": "partial" if failed else "skipped"}
         if not (due_list or overdue_list) or not wh:
-            return {"due": len(due_list), "overdue": len(overdue_list), "notified": False}
+            return result
 
-        lines: list[str] = []
-        if due_list:
-            lines.append("📞 今日该收续费(到期 24h 内):")
-            for m in due_list:
-                days_in = (now - m.joined_at).days
-                lines.append(f"  · {m.nickname}"
-                             + (f"({m.wechat_id})" if m.wechat_id else "")
-                             + f"  群[{m.group_name or '默认'}] 入群第 {days_in} 天,已到期")
-        if overdue_list:
-            lines.append("❌ 超 24h 未续费,该踢出群聊:")
-            for m in overdue_list:
-                days_in = (now - m.joined_at).days
-                lines.append(f"  · {m.nickname}"
-                             + (f"({m.wechat_id})" if m.wechat_id else "")
-                             + f"  群[{m.group_name or '默认'}] 入群第 {days_in} 天,超期未续")
-        lines.append("(私信/踢群请手动处理;续费后在平台「会员」页点续费刷新周期)")
-
-        # 每日一条汇总(以"有到期成员"为门,24h 冷却防重复)
-        if feishu_alert_gate(db, due_list[0].user_id if due_list else overdue_list[0].user_id,
-                             "member_renewal", "daily_renewal_digest", 24,
-                             f"due={len(due_list)} overdue={len(overdue_list)}"):
-            sent = FeishuClient(wh, settings.feishu_secret).send("\n".join(lines))
-            if sent:
-                db.commit()
-                logger.info("会员续费提醒已推送:due=%s overdue=%s", len(due_list), len(overdue_list))
-            else:
-                db.rollback()
-        return {"due": len(due_list), "overdue": len(overdue_list), "notified": True}
+        owner = (due_list or overdue_list)[0].user_id
+        sent = _send_renewal(db, settings, wh, owner,
+                             f"due={len(due_list)} overdue={len(overdue_list)}",
+                             _renewal_digest(due_list, overdue_list, now))
+        if sent:
+            result.update(notified=True, status="partial" if failed else "success")
+            logger.info("会员续费提醒已推送:due=%s overdue=%s", len(due_list), len(overdue_list))
+        elif sent is False:
+            result.update(status="failed", reason="续费通知未送达", failed=failed + 1)
+        return result
+    except Exception:
+        db.rollback()
+        raise
     finally:
         if own_session:
             db.close()
