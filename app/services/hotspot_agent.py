@@ -49,7 +49,7 @@ from app.db.models import (
     WechatPanLink,
     WeiboHotItem,
 )
-from app.services import alert_service, hotspot_output, hotspot_selection
+from app.services import hotspot_output, hotspot_selection
 from app.services.hotspot_output import plat_cn, resource_risk
 from app.services.hotspot_selection import Decision, Match, Plan
 from app.services.hotspot_selection import normalize as _norm
@@ -871,8 +871,8 @@ def _stage_suggestions(db: Session, uid: int, decisions: list[Decision], memory_
 
 
 def burst_plan(db: Session, user_id: int, topics: list[str],
-               settings: Settings | None = None) -> str | None:
-    """爆发话题即时选题。只有模型处理且确实落库的热点占用独立的 24 小时冷却。"""
+               settings: Settings | None = None, *, notify: bool = False) -> str | None:
+    """爆发话题即时选题。调度调用时同时写入站内通知，直接调用保留只生成方案的行为。"""
     settings = settings or get_settings()
     limit = max(0, settings.hotspot_agent_llm_top)
     if not settings.hotspot_agent_enabled or not topics or not limit or not settings.deepseek_api_key:
@@ -890,6 +890,11 @@ def burst_plan(db: Session, user_id: int, topics: list[str],
             return None
         pairs = _stage_suggestions(db, user_id, decisions, row, memory, burst=True)
         detail = "\n".join(hotspot_output.burst_line(d, r) for d, r in pairs)[:1800]
+        if notify:
+            title = f"⚡ 爆发话题拉新方案:{pairs[0][1].keyword[:24]}"
+            if len(pairs) > 1:
+                title += f" 等{len(pairs)}个"
+            suggestion_repository.stage_agent_notice(db, user_id, title, detail)
         db.commit()
         return detail
     except SQLAlchemyError:
@@ -1301,10 +1306,9 @@ def _run_round(db: Session, uid: int, settings: Settings) -> dict:
     watched = _auto_watch_keywords(db, uid, plans) if any(p.get("keywords") for p in plans.values()) else []
     pairs = _stage_suggestions(db, uid, decisions, row, memory, burst=False)
     detail = hotspot_output.digest(pairs, settings, tally, plans, watched)
+    title = f"🤖 热点选题建议:{matched} 条现成资源 / {len(plans)} 条拉新选题"
+    suggestion_repository.stage_agent_notice(db, uid, title, detail)
     db.commit()
-    alert_service.notify_incident(
-        db=db, user_id=uid, kind="agent", title=f"🤖 热点选题建议:{matched} 条现成资源 / {len(plans)} 条拉新选题",
-        detail=detail, settings=settings, push_feishu=False)
     # llm 历史上包含保底计划。保留该口径，evidence 单独列出保底数量。
     return {"status": "ok", "hotspots": len(fresh), "matched": matched, "llm": len(plans),
             "plans": len(plans), "evidence": sum(bool(p.get("_cls")) for p in plans.values()),

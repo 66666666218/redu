@@ -6,9 +6,9 @@ import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
-from app.db.models import (BaiduHotItem, Base, DouhotWatchSnap, HotspotSuggestion,
+from app.db.models import (AlertRecord, BaiduHotItem, Base, DouhotWatchSnap, HotspotSuggestion,
                            SystemConfig, User, WechatArticle, WeiboHotItem)
-from app.services import alert_service, hotspot_agent
+from app.services import hotspot_agent
 
 
 @pytest.fixture
@@ -23,10 +23,13 @@ def session():
 @pytest.fixture
 def agent_env(session, monkeypatch):
     session.add(User(id=1, email="op@test.com", username="op", password_hash="x"))
-    alerts: list[tuple] = []
-    monkeypatch.setattr(alert_service, "notify_incident",
-                        lambda db, user_id, kind, title, detail, settings=None, **kw:
-                        alerts.append((title, detail, kw.get("push_feishu", True))) or False)
+    monkeypatch.setattr("app.services.feishu_client.FeishuClient.send",
+                        lambda *a, **kw: pytest.fail("选题只走站内通知"))
+
+    def alerts() -> list[AlertRecord]:
+        return list(session.scalars(select(AlertRecord).where(
+            AlertRecord.user_id == 1, AlertRecord.section == "incident_agent").order_by(AlertRecord.id)))
+
     return alerts
 
 
@@ -78,21 +81,20 @@ def test_hotspot_matches_supply_and_notifies(session, monkeypatch, agent_env) ->
     """热点词涨幅达标且标题字面命中资源文 → 建议跟发并附复制即用块;建议落表;24h 去重。"""
     _snap(session, "Switch模拟器", growth=180)
     _supply(session, 11, "Switch模拟器最新版整合包(附安装教程)")
-    alerts = agent_env
 
     out = _run(session, monkeypatch, dajiala_key="")
     assert out["matched"] == 1 and out["status"] == "ok"
-    title, detail, feishu = alerts[0]
+    notice, = agent_env()
+    title, detail = notice.keyword, notice.reason
     assert "1 条现成资源" in title and "Switch模拟器" in detail
     assert "pan.quark.cn/s/x1" in detail and "复制即用" in detail
-    assert feishu is False
     row = session.scalars(select(HotspotSuggestion)).one()
     assert row.keyword == "Switch模拟器" and row.kind == "match"
     assert "Switch模拟器" in row.resource_title
 
     again = _run(session, monkeypatch, dajiala_key="")
     assert again["status"] == "all_duplicated"
-    assert len(alerts) == 1
+    assert len(agent_env()) == 1
 
 
 def test_hotspot_low_growth_ignored(session, monkeypatch, agent_env) -> None:
@@ -112,8 +114,8 @@ def test_hotspot_llm_semantic_match(session, monkeypatch, agent_env) -> None:
     assert out["matched"] == 1
     row = session.scalars(select(HotspotSuggestion)).one()
     assert row.kind == "match" and "足球赛程表" in row.resource_title
-    title, detail, _ = agent_env[0]
-    assert "赛程表正是世界杯期间的即时刚需" in detail   # 匹配理由透传给运营
+    notice, = agent_env()
+    assert "赛程表正是世界杯期间的即时刚需" in notice.reason   # 匹配理由透传给运营
 
 
 def test_hotspot_llm_suggests_for_unmatched(session, monkeypatch, agent_env) -> None:
@@ -127,14 +129,14 @@ def test_hotspot_llm_suggests_for_unmatched(session, monkeypatch, agent_env) -> 
         {"hotspot": "考公资料", "resource": "国省考历年真题+冲刺笔记",
          "title": "考公真题免费自取", "audience": "应届考公人", "hook": "打印刷题"}]},
         ensure_ascii=False)
-    alerts = agent_env
 
     out = _run(session, monkeypatch, llm_json=llm, deepseek_api_key="sk-x")
     assert out["matched"] == 0 and out["llm"] == 2
     rows = session.scalars(select(HotspotSuggestion)).all()
     assert {r.keyword for r in rows} == {"剪映模板", "考公资料"}
     assert all(r.kind == "llm" for r in rows)
-    title, detail, _ = alerts[0]
+    notice, = agent_env()
+    title, detail = notice.keyword, notice.reason
     assert "剪映爆款模板合集" in detail and "2 条拉新选题" in title
 
 
@@ -164,11 +166,10 @@ def test_resonance_tag_and_platforms(session, monkeypatch, agent_env) -> None:
     _weibo(session, "王楚钦 男单夺冠", rank=1)
     _baidu(session, "王楚钦男单夺冠", rank=2)
     _supply(session, 31, "王楚钦比赛视频合集(持续更新)")
-    alerts = agent_env
 
     out = _run(session, monkeypatch, dajiala_key="")
     assert out["matched"] == 1 and out["status"] == "ok"
-    _, detail, _ = alerts[0]
+    detail = agent_env()[0].reason
     assert "共振" in detail and "微博榜第1名" in detail and "百度榜第2名" in detail
     row = session.scalars(select(HotspotSuggestion)).one()
     assert row.platforms == "douyin+weibo+baidu"
@@ -185,11 +186,10 @@ def test_resonance_boost_reorders(session, monkeypatch, agent_env) -> None:
     _baidu(session, "共振热点全网刷屏", rank=3)
     _supply(session, 41, "单平台热点资源包")
     _supply(session, 42, "共振热点资源包")
-    alerts = agent_env
 
     out = _run(session, monkeypatch, dajiala_key="")
     assert out["matched"] == 2
-    _, detail, _ = alerts[0]
+    detail = agent_env()[0].reason
     assert detail.index("共振热点") < detail.index("单平台热点")   # 百度共振加权后上浮
     rows = {r.keyword: r.platforms for r in session.scalars(select(HotspotSuggestion)).all()}
     assert rows["共振热点"] == "douyin+baidu" and rows["单平台热点"] == "douyin"
@@ -202,11 +202,10 @@ def test_opportunity_prefers_blue_ocean(session, monkeypatch, agent_env) -> None
     for i in range(41, 46):     # 红海:5 家已供货 → 稀疏度 1/6
         _supply(session, i, f"红海热点资源包{i}")
     _supply(session, 50, "蓝海热点资源包")   # 蓝海:1 家 → 稀疏度 1/2
-    alerts = agent_env
 
     out = _run(session, monkeypatch, dajiala_key="")
     assert out["matched"] == 2
-    _, detail, _ = alerts[0]
+    detail = agent_env()[0].reason
     # 机会分:蓝海 90×(1/2)=45 > 红海 150×(1/6)=25 → 蓝海排前(红海虽热但挤满供货)
     assert detail.index("蓝海热点") < detail.index("红海热点")
     assert "竞争" in detail
@@ -224,11 +223,10 @@ def test_window_factor_by_momentum(session, monkeypatch, agent_env) -> None:
                                     score=s, captured_at=now - dt.timedelta(hours=hrs)))
     session.commit()
     _supply(session, 61, "退烧热点资源包")
-    alerts = agent_env
 
     out = _run(session, monkeypatch, dajiala_key="")
     assert out["matched"] == 1
-    _, detail, _ = alerts[0]
+    detail = agent_env()[0].reason
     assert "窗口将关闭" in detail and "2h" in detail
     row = session.scalars(select(HotspotSuggestion)).one()
     assert row.opportunity > 0    # 窗口因子 0.3 已折进机会分
@@ -241,7 +239,7 @@ def test_resonance_requires_newcomer(session, monkeypatch, agent_env) -> None:
     _supply(session, 51, "老热点资源包")
     out = _run(session, monkeypatch, dajiala_key="")
     assert out["matched"] == 1
-    _, detail, _ = agent_env[0]
+    detail = agent_env()[0].reason
     assert "共振" not in detail
     row = session.scalars(select(HotspotSuggestion)).one()
     assert row.platforms == "douyin"
@@ -1021,7 +1019,7 @@ def test_evidence_tag_is_wired_into_both_entry_types(session, monkeypatch, agent
     _weibo(session, "播客入门")
     _supply(session, 61, "摄影构图教程")
     out = _run(session, monkeypatch, json.dumps({"plans": [{"hotspot": "播客入门", "resource": "录音指南"}]}))
-    detail = agent_env[0][1]
+    detail = agent_env()[0].reason
     assert out["evidence_tally"] in detail and "百度榜1 微博榜1" in out["evidence_tally"]
     rows = session.scalars(select(HotspotSuggestion)).all()
     assert {r.kind for r in rows} == {"match", "llm"}
@@ -1591,7 +1589,7 @@ def test_match_excludes_fallback_before_applying_cap(session, monkeypatch, agent
     rows = session.scalars(select(HotspotSuggestion)).all()
     assert out["notified"] == len(rows) == 2
     assert {(r.kind, r.keyword) for r in rows} == {("match", "摄影构图"), ("fallback", "播客入门")}
-    assert all(agent_env[0][1].count(f"[# {r.id}]") == 1 for r in rows)
+    assert all(agent_env()[0].reason.count(f"[# {r.id}]") == 1 for r in rows)
 
 
 def test_cooldown_only_for_persisted_suggestions(session, monkeypatch, agent_env) -> None:
@@ -1603,7 +1601,7 @@ def test_cooldown_only_for_persisted_suggestions(session, monkeypatch, agent_env
     assert set(json.loads(session.get(SystemConfig, "hotspot_agent_last_1").value)) == {"摄影构图"}
     _supply(session, 83, "播客入门指南")
     again = _run(session, monkeypatch, hotspot_agent_fallback_plans=False)
-    assert again["matched"] == 1 and "播客入门" in agent_env[1][1]
+    assert again["matched"] == 1 and "播客入门" in agent_env()[1].reason
     assert _run(session, monkeypatch)["status"] == "all_duplicated"
 
 
@@ -1626,7 +1624,7 @@ def test_all_candidate_paths_apply_same_filter(session, monkeypatch, agent_env, 
     seen = []
     monkeypatch.setattr(hotspot_agent, "_llm_plan", lambda s, hs, *a: seen.extend(hs) or {})
     out = _run(session, monkeypatch, deepseek_api_key="test")
-    assert not seen and out["status"] == "no_hotspots" and not agent_env
+    assert not seen and out["status"] == "no_hotspots" and not agent_env()
 
 
 def test_burst_only_cools_emitted_topics_and_retries_remainder(session, monkeypatch, agent_env) -> None:
@@ -1680,7 +1678,7 @@ def test_agent_write_failure_rolls_back_rows_and_memory(session, monkeypatch, ag
         out = _run(session, patch)
         assert out["status"] == "failed" and "数据库详情" not in str(out)
     assert session.scalar(select(HotspotSuggestion)) is None
-    assert session.get(SystemConfig, "hotspot_agent_last_1") is None and not agent_env
+    assert session.get(SystemConfig, "hotspot_agent_last_1") is None and not agent_env()
     assert _run(session, monkeypatch)["matched"] == 1
 
 
@@ -1707,7 +1705,7 @@ def test_agent_source_link_matches_notification_and_settlement_key(session, monk
     assert _run(session, monkeypatch)["matched"] == 1
     row = session.scalars(select(HotspotSuggestion)).one()
     assert row.link == "第一条可用链接"
-    detail = agent_env[0][1]
+    detail = agent_env()[0].reason
     assert row.link in detail and "已失效" not in detail and "第二条可用链接" not in detail
 
 
@@ -1729,3 +1727,58 @@ def test_agent_no_evidence_query_for_cooled_topics(session, monkeypatch, agent_e
     for name in ("_library_evidence", "_cross_platform_evidence", "_resonance", "_supply_articles"):
         monkeypatch.setattr(hotspot_agent, name, lambda *a: pytest.fail("冷却词不得再检索证据"))
     assert _run(session, monkeypatch)["status"] == "all_duplicated"
+
+
+def test_same_count_different_topics_each_get_inbox_notice(session, monkeypatch, agent_env) -> None:
+    for index, topic in enumerate(("摄影构图", "播客入门"), 90):
+        _snap(session, topic, 120)
+        _supply(session, index, topic + "速查指南")
+        assert _run(session, monkeypatch)["notified"] == 1
+    assert _run(session, monkeypatch)["status"] == "all_duplicated"
+    first, second = agent_env()
+    assert first.keyword == second.keyword
+    assert "摄影构图" in first.reason and "播客入门" in second.reason
+    assert "摄影构图" not in second.reason
+
+
+def test_notice_failure_rolls_back_watch_memory_and_suggestion(session, monkeypatch, agent_env) -> None:
+    from sqlalchemy import event
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from app.db.models import DouhotWatch
+
+    def fail(*args) -> None:
+        raise SQLAlchemyError("站内告警不可写")
+
+    _snap(session, "播客入门", 120)
+    llm = json.dumps({"plans": [{"hotspot": "播客入门", "resource": "播客入门教程", "keywords": ["录音教程"]}]})
+    event.listen(AlertRecord, "before_insert", fail)
+    try:
+        out = _run(session, monkeypatch, llm)
+    finally:
+        event.remove(AlertRecord, "before_insert", fail)
+    assert out["status"] == "failed" and not agent_env()
+    assert session.scalar(select(HotspotSuggestion)) is None
+    assert session.scalar(select(DouhotWatch)) is None
+    assert session.get(SystemConfig, "hotspot_agent_watchday_1") is None
+    assert session.get(SystemConfig, "hotspot_agent_last_1") is None
+    assert _run(session, monkeypatch, llm)["notified"] == 1
+    assert len(agent_env()) == 1
+
+
+def test_burst_scheduler_notice_uses_actual_topic_and_count(session, monkeypatch, agent_env) -> None:
+    from app.services import douhot_window, scheduler
+
+    session.commit()
+    monkeypatch.setattr("app.db.get_session_local", lambda: sessionmaker(bind=session.get_bind()))
+    monkeypatch.setattr(douhot_window, "collect_windows", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(douhot_window, "run_feishu", lambda *a, **kw: 0)
+    monkeypatch.setattr(douhot_window, "analytics", lambda *a, **kw: [
+        {"signal": "burst", "keyword": topic} for topic in ("无结果热点", "摄影构图")])
+    monkeypatch.setattr(hotspot_agent, "_llm_plan", lambda *a: {"plans": {"摄影构图": {"resource": "构图指南"}}})
+    settings = _agent_settings(deepseek_api_key="test")
+    for _ in range(2):
+        assert scheduler.douhot_window_tick(settings)["users"] == 1
+    notice, = agent_env()
+    assert "摄影构图" in notice.keyword and "无结果热点" not in notice.keyword and "等2个" not in notice.keyword
+    assert "构图指南" in notice.reason

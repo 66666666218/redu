@@ -9,6 +9,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, load_only
 
 from app.db.models import (
+    AlertRecord,
     DouhotWatchSnap,
     HotspotSuggestion,
     SystemConfig,
@@ -62,6 +63,11 @@ def stage_round(db: Session, rows: list[HotspotSuggestion], memory: SystemConfig
     memory.updated_at = now
     db.add_all([*rows, memory])
     db.flush()
+
+
+def stage_agent_notice(db: Session, uid: int, title: str, detail: str) -> None:
+    """站内选题通知由建议本身按词冷却，随同一批建议提交，不按标题重复限流。"""
+    db.add(AlertRecord(user_id=uid, section="incident_agent", keyword=title[:500], reason=detail))
 
 
 def find_for_user(db: Session, uid: int, sid: int) -> HotspotSuggestion | None:

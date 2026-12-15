@@ -281,15 +281,9 @@ def douhot_window_tick(settings: Settings | None = None) -> dict:
                               for r in burst_rows]
                     topics = [t for t in topics if t][:3]
                     if topics:
-                        from app.services import alert_service
                         from app.services.hotspot_agent import burst_plan
-                        plan = burst_plan(db, uid, topics, settings)
-                        if plan:
-                            alert_service.notify_incident(
-                                db=db, user_id=uid, kind="agent",
-                                title=f"⚡ 爆发话题拉新方案:{topics[0][:24]}"
-                                      + (f" 等{len(topics)}个" if len(topics) > 1 else ""),
-                                detail=plan, settings=settings, push_feishu=False)
+
+                        burst_plan(db, uid, topics, settings, notify=True)
                     users_ok += 1
             except Exception:  # noqa: BLE001 - 单用户失败不影响其余
                 failed += 1
