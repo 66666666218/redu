@@ -108,8 +108,30 @@ def test_换号包装的调用方仍然先查资源库() -> None:
         "必须把检查加回去或撤销豁免")
 
 
-def test_scheduler_registers_self_check() -> None:
-    """自检作业必须真的排进调度器(光有模块 = 没人调用)。"""
-    src = (SERVICES / "scheduler.py").read_text(encoding="utf-8")
-    assert "pan_self_check_tick" in src and '"pan_self_check"' in src, \
-        "scheduler.build_jobs 里没有注册网盘自检"
+def test_scheduler_registers_self_check(monkeypatch) -> None:
+    """验证实际的自检处理函数、角色和注册心跳，不依赖源码布局。"""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from apscheduler.schedulers.background import BackgroundScheduler
+
+    from app.services import pan_self_check, scheduler
+
+    callback = Mock(return_value=0)
+    beats: list[str] = []
+    monkeypatch.setattr(pan_self_check, "self_check_all_users", callback)
+    monkeypatch.setattr(scheduler, "_register_beat", beats.append)
+    monkeypatch.setattr(scheduler, "_beat", lambda *a, **kw: None)
+    for role in ("hotspot", "wechat"):
+        config = SimpleNamespace(scheduler_role=role)
+        monkeypatch.setattr(scheduler, "get_settings", lambda config=config: config)
+        sched = BackgroundScheduler(timezone="Asia/Shanghai")
+        scheduler.build_jobs(sched)
+        job = sched.get_job("pan_self_check")
+        if role == "wechat":
+            assert job is not None
+            job.func()
+        else:
+            assert job is None
+    callback.assert_called_once_with()
+    assert beats.count("pan_self_check") == 1
