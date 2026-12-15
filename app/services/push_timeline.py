@@ -18,17 +18,19 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.db.models import SystemConfig
+from app.db.config_repository import lock_config, read_value
+from app.services.job_cron import SCHEDULER_TIMEZONE
 from app.services.job_result import JobResult
 from app.utils import get_logger
 from config.settings import Settings, get_settings
 
 logger = get_logger(__name__)
 
+_ZONE = ZoneInfo(SCHEDULER_TIMEZONE)
 _KEY = "push_timeline"
 _LAST_TICK_KEY = "push_timeline_last_tick"   # 上次检查到的分钟(补跑用,见 minutes_since)
 _MAX_BACKFILL_MIN = 10                       # 补跑窗口上限(分钟)
@@ -122,11 +124,11 @@ def _merge(raw: dict | None) -> dict:
 
 def load(db: Session) -> dict:
     """读推送时段配置(缺省项用默认补齐)。"""
-    row = db.scalar(select(SystemConfig).where(SystemConfig.key == _KEY))
+    value = read_value(db, _KEY)
     raw = None
-    if row and row.value:
+    if value:
         try:
-            raw = json.loads(row.value)
+            raw = json.loads(value)
         except ValueError:
             logger.warning("push_timeline 配置不是合法 JSON,已回落默认值")
     return _merge(raw)
@@ -136,12 +138,12 @@ def save(db: Session, payload: dict | None) -> dict:
     """保存配置(先过 `_merge` 校验);返回落库后的完整配置供前端回显。"""
     cfg = _merge(payload)
     text = json.dumps(cfg, ensure_ascii=False)
-    row = db.scalar(select(SystemConfig).where(SystemConfig.key == _KEY))
-    if row is None:
-        db.add(SystemConfig(key=_KEY, value=text))
-    else:
-        row.value = text
-    db.commit()
+    try:
+        lock_config(db, _KEY).value = text
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     return cfg
 
 
@@ -160,29 +162,22 @@ def due_kinds(when: datetime, cfg: dict, role: str | None = None) -> list[str]:
             and (cur == "all" or spec.get("role", "both") in ("both", cur))]
 
 
-def _read_last_tick(session: Session, now: datetime) -> datetime:
-    """上次检查到的那一分钟。
+def _local_minute(when: datetime | None) -> datetime:
+    """时段表与调度器共用上海时间，保留旧库无偏移量的分钟格式。"""
+    moment = when or datetime.now(_ZONE)
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(_ZONE)
+    return moment.replace(tzinfo=None, second=0, microsecond=0)
 
-    没记录(首次部署/记录被清)时返回**上一分钟**而不是 `now`:后者会让
-    `minutes_since` 得到空集、连当前这一分钟都不检查,白白漏掉部署后的第一个时刻。
-    """
-    row = session.scalar(select(SystemConfig).where(SystemConfig.key == _LAST_TICK_KEY))
-    if row and row.value:
+
+def _last_minute(value: str, now: datetime) -> datetime:
+    """首次部署或游标损坏时只检查当前分钟。"""
+    if value:
         try:
-            return datetime.fromisoformat(row.value)
-        except ValueError:
-            logger.warning("push_timeline 的上次检查时间无法解析,按只查当前分钟处理")
+            return _local_minute(datetime.fromisoformat(value))
+        except (ValueError, OverflowError):
+            logger.warning("push_timeline 的上次检查时间无法解析，按只查当前分钟处理")
     return now - timedelta(minutes=1)
-
-
-def _write_last_tick(session: Session, when: datetime) -> None:
-    value = when.replace(second=0, microsecond=0).isoformat(sep=" ", timespec="seconds")
-    row = session.scalar(select(SystemConfig).where(SystemConfig.key == _LAST_TICK_KEY))
-    if row is None:
-        session.add(SystemConfig(key=_LAST_TICK_KEY, value=value))
-    else:
-        row.value = value
-    session.commit()
 
 
 def minutes_since(last: datetime, now: datetime, cap: int = _MAX_BACKFILL_MIN) -> list[datetime]:
@@ -201,45 +196,53 @@ def minutes_since(last: datetime, now: datetime, cap: int = _MAX_BACKFILL_MIN) -
     return out
 
 
-def tick(settings=None, db: Session | None = None, when: datetime | None = None) -> dict:
-    """每分钟唤醒一次:执行"自上次检查以来跨过的"所有推送时刻。返回 `{"ran", "failed"}`。
+def _claim_window(db: Session, now: datetime, role: str) -> list[tuple[datetime, str, str]]:
+    """串行领取分钟窗口。配置读取和排期计算成功后才推进游标。"""
+    tasks: list[tuple[datetime, str, str]] = []
+    try:
+        cursor = lock_config(db, _LAST_TICK_KEY)
+        last = _last_minute(cursor.value, now)
+        if last < now:
+            cfg = load(db)
+            for moment in minutes_since(last, now):
+                for kind in due_kinds(moment, cfg, role):
+                    tasks.append((moment, kind, cfg["kinds"][kind]["label"]))
+            cursor.value = now.isoformat(sep=" ", timespec="seconds")
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return tasks
 
-    **为什么不是"只看当前这一分钟"**:调度器偶尔会把一次 tick 拖到下一分钟才执行
-    (线程池繁忙、上一轮卡住),而推送时刻按分钟精确匹配——只看当前分钟的话,被跳过的
-    那一刻就**永久漏掉且毫无提示**,用户只会觉得"今天怎么没收到日报"。所以记下上次
-    检查到的分钟,把中间跨过的时刻一并补跑(窗口封顶,见 `minutes_since`)。
 
-    单类型失败不影响其余;失败**不重试**——这类都是"当期内容",晚一分钟再推一批
-    没有意义(下一轮的自然会补上),重试只会把同一条内容推两遍。
+def tick(settings: Settings | None = None, db: Session | None = None,
+         when: datetime | None = None) -> dict[str, list[str]]:
+    """每分钟领取一次，最多补查最近十分钟。传入的会话专用于本轮调度。
+
+    领取提交后才执行推送，单类失败不影响其余类型。提交后进程中断也不会自动重发。
     """
     from app.db import get_session_local
 
-    own = db is None
-    session = db or get_session_local()()
-    now = when or datetime.now()
+    now = _local_minute(when)
+    role = settings.scheduler_role if settings else _instance_role()
+    if db is None:
+        with get_session_local()() as session:
+            tasks = _claim_window(session, now, role)
+    else:
+        tasks = _claim_window(db, now, role)
+
     ran: list[str] = []
     failed: list[str] = []
-    try:
-        cfg = load(session)
-        last = _read_last_tick(session, now)
-        for moment in minutes_since(last, now):
-            for kind in due_kinds(moment, cfg):
-                try:
-                    outcome = JobResult.from_return(_run(kind, settings))
-                    if outcome.ok is False:
-                        failed.append(kind)
-                        logger.warning("推送时段失败 %s %s", kind, outcome.error)
-                        continue
-                    if outcome.ok is None:
-                        continue
-                    ran.append(kind)
-                    logger.info("推送时段触发:%s(%s) @%s", kind,
-                                cfg["kinds"][kind]["label"], moment.strftime("%H:%M"))
-                except Exception:  # noqa: BLE001 - 单类型失败不拖累其余
-                    failed.append(kind)
-                    logger.exception("推送时段执行失败:%s", kind)
-        _write_last_tick(session, now)
-    finally:
-        if own:
-            session.close()
+    for moment, kind, label in tasks:
+        try:
+            outcome = JobResult.from_return(_run(kind, settings))
+            if outcome.ok is False:
+                failed.append(kind)
+                logger.warning("推送时段失败 %s %s", kind, outcome.error)
+            elif outcome.ok:
+                ran.append(kind)
+                logger.info("推送时段触发 %s(%s) @%s", kind, label, moment.strftime("%H:%M"))
+        except Exception:
+            failed.append(kind)
+            logger.exception("推送时段执行失败 %s", kind)
     return {"ran": ran, "failed": failed}

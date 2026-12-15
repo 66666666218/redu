@@ -145,6 +145,10 @@ WeRSS(容器,成熟实现,含free_publish降级)
 | check_collect_failures / health_stalls | 30 分钟 | 失败聚合告警（含 ✅ 恢复确认）/ 停摆告警 |
 | cleanup_old_data | **3:10** | 数据保留治理(**按表分档**,见 `doc/operations.md` §数据保留;⚠️ 曾在 4:00,与 `wechat_collect_tick` 撞、争 SQLite 写锁,2026-10-03 错开) |
 
+### 推送时段领取（2026-12-15）
+
+`push_timeline` 按上海时间检查推送。使用 `system_config` 的 `push_timeline_last_tick` 串行领取同一数据库内的分钟窗口。SQLite 先执行写语句，MySQL 锁定配置行并读取当前值。首次只查当分钟，后续检查上次游标之后到当前分钟之间最近 10 分钟，重复或迟到的任务不回退游标。读取配置或提交失败时回滚，不调推送。提交后释放事务，再逐项发送。各实例仍按角色使用各自的数据库。
+
 ## 6. 关键工程约束（踩坑沉淀）
 
 1. **采集器会话资产**：微信读书/闲鱼/WeRSS 均"会话敏感"——禁并发同会话（互斥锁）、禁运行中直写其 SQLite（WAL）、换 Cookie 用 Network 请求头整串。
