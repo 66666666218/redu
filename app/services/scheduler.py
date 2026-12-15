@@ -493,7 +493,7 @@ def build_jobs(scheduler: BackgroundScheduler) -> None:
 
     _add_job(scheduler, cleanup_old_data, CronTrigger(hour=3, minute=10), "data_cleanup", "both")
     from app.services.early_agent import early_agent_job
-    from app.services.hotspot_agent import suggestion_settlement_job
+    from app.services.suggestion_settlement import suggestion_settlement_job
     from app.services.wechat_monitor import (candidate_discover_tick, candidate_import_tick,
                                               keyword_article_all_users,
                                               pan_cookie_keepalive_tick, weread_refresh_tick)

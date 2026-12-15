@@ -369,7 +369,7 @@ def test_learning_partial_and_idle(job_users, monkeypatch: pytest.MonkeyPatch, e
 
 
 def test_suspicious_settlement_keeps_count(job_users, monkeypatch: pytest.MonkeyPatch) -> None:
-    from app.services import hotspot_agent as ha
+    from app.services import suggestion_settlement as ha
 
     monkeypatch.setattr(ha, "settle_suggestions", lambda db, uid:
                         {"settled": 5, "label_health": {"suspicious": uid == 1}})
