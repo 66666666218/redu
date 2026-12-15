@@ -784,28 +784,35 @@
 
 | PUT 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
+| `revision` | string | 否 | 建议原样传回最近一次 GET 或 PUT 的版本。旧客户端省略该字段时沿用整表覆盖 |
 | `kinds` | array | 是 | 未列出的类型使用默认设置，空数组恢复整表默认值 |
 | `kinds[].key` | string | 是 | `daily`、`hotrank`、`analysis`、`agent`、`insight`、`review`、`weekly`，不可重复 |
 | `kinds[].times` | string[] | 否 | 缺省使用默认时刻。兼容 `7:30` 和两端空白，返回 `07:30` |
 | `kinds[].days` | int[] | 否 | 缺省使用默认星期。0 为周日，6 为周六，兼容单个数字的字符串 |
 | `kinds[].enabled` | bool | 否 | 默认 true，兼容 0、1 及字符串形式的 true、false、0、1 |
 
+2026-12-15 新增 `revision`。它由完整时段表生成，配置未变化时保持不变。服务端在写入事务中核对版本。新版页面在保存期间暂停其他时段修改，保存结果无法确认时，先刷新再编辑。
+
 非法时刻或星期逐项剔除，任一列表为空时停用该类。`role` 和 `label` 由服务端提供。PUT 请求示例为
 
 ```json
-{"kinds":[{"key":"daily","times":["7:30","07:30"],"days":[1,2,3,4,5],"enabled":true}]}
+{"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kinds":[{"key":"daily","times":["7:30","07:30"],"days":[1,2,3,4,5],"enabled":true}]}
 ```
 
-GET 和 PUT 的 200 响应格式相同，以下示例节选一项。
+GET 和 PUT 的 200 响应格式相同，以下示例节选一项，版本值仅为示意。
 
 ```json
-{"kinds":[{"key":"daily","label":"热点日报","role":"hotspot","times":["07:30"],"days":[1,2,3,4,5],"enabled":true}]}
+{"revision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","kinds":[{"key":"daily","label":"热点日报","role":"hotspot","times":["07:30"],"days":[1,2,3,4,5],"enabled":true}]}
 ```
 
-PUT 的数组类型、开关或推送类型错误时返回 400，保留原配置。读写异常返回 500。
+PUT 的数组类型、开关、推送类型或版本格式错误时返回 400。版本冲突返回 409，保留已保存的配置。读写异常返回 500。
 
 ```json
 {"detail":"daily 的 days 需为数组"}
+```
+
+```json
+{"detail":"推送时段已在其他页面更新，请刷新后重新修改"}
 ```
 
 ```json

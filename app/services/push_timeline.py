@@ -24,7 +24,12 @@ from sqlalchemy.orm import Session
 from app.db.config_repository import lock_config, read_value
 from app.services.job_cron import SCHEDULER_TIMEZONE
 from app.services.job_result import JobResult
-from app.services.timeline_config import PUSH_KINDS, merge_config
+from app.services.timeline_config import (
+    PUSH_KINDS,
+    TimelineConflictError,
+    merge_config,
+    timeline_revision,
+)
 from app.utils import get_logger
 from config.settings import Settings, get_settings
 
@@ -89,7 +94,10 @@ def _run(kind: str, settings: Settings | None) -> int | JobResult:
 
 def load(db: Session) -> dict:
     """读推送时段配置(缺省项用默认补齐)。"""
-    value = read_value(db, _KEY)
+    return _decode(read_value(db, _KEY))
+
+
+def _decode(value: str | None) -> dict:
     raw = None
     if value:
         try:
@@ -99,12 +107,15 @@ def load(db: Session) -> dict:
     return merge_config(raw)
 
 
-def save(db: Session, payload: dict | None) -> dict:
+def save(db: Session, payload: dict | None, *, revision: str | None = None) -> dict:
     """保存配置(先过 `merge_config` 校验);返回落库后的完整配置供前端回显。"""
     cfg = merge_config(payload)
     text = json.dumps(cfg, ensure_ascii=False)
     try:
-        lock_config(db, _KEY).value = text
+        row = lock_config(db, _KEY)
+        if revision is not None and timeline_revision(_decode(row.value)) != revision:
+            raise TimelineConflictError("推送时段已在其他页面更新，请刷新后重新修改")
+        row.value = text
         db.commit()
     except Exception:
         db.rollback()

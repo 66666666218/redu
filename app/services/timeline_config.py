@@ -1,6 +1,8 @@
 """推送时段的默认值、请求校验和旧配置兼容。"""
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 
 _TIME = re.compile(r"(?:[01]?[0-9]|2[0-3]):[0-5][0-9]")
@@ -25,6 +27,25 @@ PUSH_KINDS: dict[str, dict] = {
 
 class TimelineInputError(ValueError):
     """推送时段请求结构不正确，整表保持不变。"""
+
+
+class TimelineConflictError(RuntimeError):
+    """另一页面已保存不同的时段表。"""
+
+
+def timeline_revision(cfg: dict) -> str:
+    """对规范化后的完整时段表取摘要，兼容旧配置和未初始化的默认值。"""
+    canonical = json.dumps(cfg, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def expected_revision(body: dict) -> str | None:
+    if "revision" not in body:
+        return None  # 旧客户端整表写入
+    value = body["revision"]
+    if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
+        raise TimelineInputError("时段版本格式错误，请刷新后重试")
+    return value
 
 
 def _enabled(value: object) -> bool | None:

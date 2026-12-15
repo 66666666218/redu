@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from pathlib import Path
+from threading import Barrier
 from unittest.mock import Mock
 
 import pytest
@@ -16,7 +19,11 @@ from sqlalchemy.pool import StaticPool
 from app.api import dashboard
 from app.db.models import SystemConfig, User
 from app.services import push_timeline as pt
-from app.services.timeline_config import merge_config
+from app.services.timeline_config import (
+    TimelineConflictError,
+    merge_config,
+    timeline_revision,
+)
 
 URL = "/api/push-timeline"
 
@@ -97,5 +104,58 @@ def test_invalid_legacy_kinds_are_isolated() -> None:
             assert kinds["analysis"]["times"] == ["09:30"] and kinds["analysis"]["enabled"]
             assert kinds["weekly"]["enabled"]
             assert merge_config(["bad"]) == merge_config({"kinds": 1}) == merge_config(None)
+    finally:
+        engine.dispose()
+
+
+def test_stale_page_cannot_replace_a_newer_schedule(client: TestClient) -> None:
+    first = client.get(URL).json()
+    second = client.get(URL).json()
+    assert first["revision"] == second["revision"] and len(first["revision"]) == 64
+    first["kinds"][0]["times"] = ["8:00"]
+    saved = client.put(URL, json=first)
+    assert saved.status_code == 200 and saved.json()["revision"] != second["revision"]
+    second["kinds"][1]["enabled"] = False
+    conflict = client.put(URL, json=second)
+    assert conflict.status_code == 409 and "刷新" in conflict.json()["detail"]
+    latest = client.get(URL).json()
+    assert latest == saved.json()
+    latest["kinds"][1]["enabled"] = False
+    merged = client.put(URL, json=latest)
+    assert merged.status_code == 200
+    assert merged.json()["kinds"][0]["times"] == ["08:00"]
+    assert merged.json()["kinds"][1]["enabled"] is False
+    assert client.put(URL, json=merged.json()).json() == merged.json()
+
+
+@pytest.mark.parametrize("bad", [None, 1, "", "not-a-version"])
+def test_invalid_version_does_not_bypass_check(client: TestClient, bad: object) -> None:
+    current = client.get(URL).json()
+    assert client.put(URL, json={"kinds": [], "revision": bad}).status_code == 400
+    assert client.get(URL).json() == current
+
+
+def test_simultaneous_edits_with_the_same_revision(tmp_path: Path) -> None:
+    engine = create_engine(f"sqlite:///{tmp_path / 'config.db'}")
+    barrier = Barrier(2, timeout=10)
+
+    def edit(value: str) -> str | None:
+        with Session(engine) as db:
+            revision = timeline_revision(pt.load(db))
+            barrier.wait()
+            try:
+                pt.save(db, {"kinds": {"daily": {"times": [value]}}}, revision=revision)
+                return value
+            except TimelineConflictError:
+                assert not db.in_transaction()
+                return None
+
+    try:
+        SystemConfig.__table__.create(engine)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            winners = [v for v in pool.map(edit, ["08:10", "09:45"]) if v]
+        assert len(winners) == 1
+        with Session(engine) as check:
+            assert pt.load(check)["kinds"]["daily"]["times"] == winners
     finally:
         engine.dispose()
