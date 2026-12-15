@@ -213,6 +213,8 @@ export const api = {
   sourceHealth: () => req('GET', '/api/source-health'),
   // 热点建议(预测→下注→结算闭环,2026-09-29 v5)
   suggestions: (q = '') => req('GET', '/api/hotspot/suggestions' + (q ? '?' + q : '')),
+  /** @param {number} id 热点建议 ID */
+  suggestionDraft: (id) => req('POST', `/api/hotspot/suggestions/${id}/draft`),
   suggestionActed: (id, acted = true) => req('POST', `/api/hotspot/suggestions/${id}/acted`, { acted }),
   suggestionSettle: () => req('POST', '/api/hotspot/settle'),
   recruits: (limit = 12) => req('GET', '/api/hotspot/recruits' + `?limit=${limit}`),

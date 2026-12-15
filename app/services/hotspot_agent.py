@@ -36,9 +36,11 @@ from datetime import datetime, timedelta
 import re
 import requests
 from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from config.settings import Settings, get_settings
+from app.db import suggestion_repository
 from app.db.models import (WechatPanLink, BaiduHotItem, DouhotWatchSnap, HotspotSuggestion,
                            SystemConfig, WechatArticle, WeiboHotItem)
 from app.services import alert_service
@@ -1831,7 +1833,7 @@ def hotspot_agent_tick_all_users(settings: Settings | None = None) -> int:
     return hotspot_agent_job(settings).count
 
 
-def _auto_transfer(session, user_id: int, pan_url: str, settings, title: str = "") -> str:
+def _auto_transfer(session: Session, user_id: int, pan_url: str, settings: Settings, title: str = "") -> str:
     """把别人的原始链转存成**我方分享链**;任何失败都返回空串(文案照常生成,只是没我方链)。
 
     仅夸克(百度转存是另一套实现,按需再接)。触发频率低——`generate_draft` 按需调用,
@@ -1874,72 +1876,83 @@ def _auto_transfer(session, user_id: int, pan_url: str, settings, title: str = "
         return ""
 
 
-def generate_draft(session, user_id: int, suggestion_id: int, settings=None) -> dict:
-    """按建议生成可直接发布的公众号文案(v2.5.0 发布最后一公里,按需调用省成本)。
+def _draft_link(session: Session, user_id: int, topic: str, settings: Settings) -> str:
+    """仅复用有效的我方链接。没有现成链接时，才尝试转存有效的源链接。"""
+    from app.services.resource_library import dead_links, search_resources
 
-    输入取建议的教学字段(keyword/plan/link);若建议资源在资源库已有我方转存链,
-    自动带上(文案里可直接挂链)。结果落 HotspotSuggestion.draft 供复用。
-    返回 {"status", "titles", "content"};LLM 未配/失败返回 {"status": "failed"}。
-    """
-    from config.settings import get_settings
-
-    settings = settings or get_settings()
-    from app.services import llm_client
-
-    sug = session.get(HotspotSuggestion, suggestion_id)
-    if sug is None or sug.user_id != user_id:
-        return {"status": "not_found"}
-    if not getattr(settings, "deepseek_api_key", ""):
-        return {"status": "no_llm_key"}
-
-    # 我方链:建议自带 link 优先;否则按关键词去资源库找 —— 有我方转存链直接用;
-    # 只有别人的原始链时,**当场转存成我方链**再进文案(2026-10-01 用户要求:
-    # "有现成的网盘资源先保存到我自己的网盘里面然后再转存出推送")。
-    my_link, raw_link = "", ""
+    raw_link = ""
     try:
-        from app.services.resource_library import dead_links, search_resources
+        dead = dead_links(session, user_id)
+        for row in search_resources(session, user_id, topic, limit=3):
+            own = str(row.get("my_link") or "")
+            if own and not dead.is_dead(own):
+                return own
+            source = str(row.get("pan_url") or "")
+            if not raw_link and source and not dead.is_dead(source):
+                raw_link = source
+        return _auto_transfer(session, user_id, raw_link, settings, title=topic) if raw_link else ""
+    except SQLAlchemyError:
+        raise  # 数据库不可用时先停止，避免消耗模型额度后无法保存。
+    except Exception:  # noqa: BLE001 - 资源库或转存不可用时仍可生成不含链接的正文。
+        logger.debug("生成文案时未能获取资源链接", exc_info=True)
+        return ""
 
-        #: ★★ **死链不参与文案**(2026-12-01):同文件 1065 / 1664 两处早就加了这道闸,
-        #: 唯独这里漏了。后果是一整条链的错:文案里挂上一条打不开的 `my_link`;
-        #: 更坏的是下面那句 `_auto_transfer(raw_link)` —— 它会**照着一条源链去转存**,
-        #: 而源链若已判死,转存必然失败(盘满/分享过期),白烧一次额度。
-        _dead = dead_links(session, user_id)
-        for r in search_resources(session, user_id, sug.keyword, limit=3):
-            if not my_link and r.get("my_link") and not _dead.is_dead(str(r["my_link"])):
-                my_link = r["my_link"]
-            if not raw_link and r.get("pan_url") and not _dead.is_dead(str(r["pan_url"])):
-                raw_link = r["pan_url"]
-            if my_link and raw_link:
-                break
-    except Exception:  # noqa: BLE001 - 资源库查询失败不挡文案生成
-        logger.debug("文案生成查资源库失败", exc_info=True)
-    if not my_link and raw_link:
-        my_link = _auto_transfer(session, user_id, raw_link, settings,
-                                 title=sug.keyword or "")
 
-    out = llm_client.draft_article(
-        settings.deepseek_base_url, settings.deepseek_api_key, settings.deepseek_model,
-        hotspot=sug.keyword or "", resource=(sug.plan or "")[:400], my_link=my_link)
-    if not out:
-        return {"status": "failed"}
-    titles, content, keyword = out["titles"], out["content"], out.get("keyword", "")
-    # 合规前置(P2,2026-10-01):盗版影视/付费课程是唯一会"账号说没就没"的红线——
-    # resource_risk 词表原本只在选题侧用,这里在**文案落地后**再过一遍:
-    # 高危内容当场标警示,让运营决定要不要发/怎么改,而不是发出去被平台清了才知道。
-    risk_level, risk_why = resource_risk(" | ".join(titles) + " " + content[:400])
+def _format_draft(titles: list[str], content: str, keyword: str, my_link: str) -> tuple[str, str]:
+    """返回正文与保存文本。优先为公众号配置留出空间，避免长正文截断回复链接。"""
+    heading = " | ".join(titles)
+    risk_level, risk_why = resource_risk(heading + " " + content[:400])
     if risk_level == "high":
         content = (f"⚠️ 合规提醒:命中盗版高危信号({risk_why}),发布前请确认授权状态,"
                    "或改以「教程/清单」形式规避。\n\n") + content
-    # 公众号 SEO 模式(2026-10-01 依调研改,见 doc/pan-promotion-channels.md):
-    # **正文不挂链**——公众号带外链会影响微信收录与排名;链接与自动回复关键词另起一段
-    # 交给运营,由他在后台配「关键词回复」。老行为(文末直接附链接)已废。
-    block = [" | ".join(titles), "", content]
+    config = ""
     if keyword or my_link:
-        block += ["", "——— 公众号配置(正文里不要放链接)———"]
+        config = "\n\n——— 公众号配置(正文里不要放链接)———"
         if keyword:
-            block.append(f"① 自动回复关键词:{keyword}")
+            config += f"\n① 自动回复关键词:{keyword}"
         if my_link:
-            block.append("② 该关键词的回复内容:" + chr(10) + "📦 资源链接:" + chr(10) + my_link)
-    sug.draft = chr(10).join(block)[:8000]
-    session.commit()
-    return {"status": "ok", "titles": titles, "content": content, "my_link": my_link}
+            config += f"\n② 该关键词的回复内容:\n📦 资源链接:\n{my_link}"
+    body = f"{heading}\n\n{content}"
+    return content, body[:max(0, 8000 - len(config))] + config[:8000]
+
+
+def generate_draft(session: Session, user_id: int, suggestion_id: int, settings: Settings | None = None) -> dict:
+    """按用户生成建议文案。提交成功后才返回与列表相同的已保存文本。"""
+    from app.services import llm_client
+
+    try:
+        sug = suggestion_repository.find_for_user(session, user_id, suggestion_id)
+        if sug is None:
+            return {"status": "not_found"}
+        settings = settings or get_settings()
+        if not settings.deepseek_api_key:
+            return {"status": "no_llm_key"}
+        topic, resource = sug.keyword or "", (sug.plan or "")[:400]
+        my_link = _draft_link(session, user_id, topic, settings)
+    except SQLAlchemyError:
+        session.rollback()
+        logger.warning("文案生成前读取建议或资源失败，建议 ID %s", suggestion_id)
+        return {"status": "read_failed"}
+
+    try:
+        out = llm_client.draft_article(
+            settings.deepseek_base_url, settings.deepseek_api_key, settings.deepseek_model,
+            hotspot=topic, resource=resource, my_link=my_link)
+        if not out:
+            session.rollback()
+            return {"status": "failed"}
+        titles = out["titles"]
+        content, draft = _format_draft(titles, out["content"], out.get("keyword", ""), my_link)
+    except Exception as exc:  # noqa: BLE001 - 模型异常或响应格式错误都不应覆盖已有文案。
+        session.rollback()
+        logger.warning("建议 %s 文案生成失败，错误类型 %s", suggestion_id, type(exc).__name__)
+        return {"status": "failed"}
+
+    try:
+        sug.draft = draft
+        session.commit()
+    except SQLAlchemyError:
+        session.rollback()
+        logger.warning("文案保存失败，建议 ID %s", suggestion_id)
+        return {"status": "save_failed"}
+    return {"status": "ok", "titles": titles, "content": content, "my_link": my_link, "draft": draft}

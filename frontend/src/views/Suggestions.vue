@@ -2,6 +2,7 @@
 import { ref, computed, onMounted } from 'vue'
 import { api } from '../api'
 import { referenceLabel } from '../suggestionSettlement'
+import { useSuggestionDraft } from '../useSuggestionDraft'
 
 const items = ref([])
 const recruits = ref([])
@@ -29,20 +30,9 @@ const settlement = ref({ weeks: [], coefficients: {}, recorded_weeks: 0, note: '
 
 const shown = computed(() => onlyActed.value ? items.value.filter(x => x.acted) : items.value)
 
-// 文案生成(v2.5.0):按需生成,省 LLM 成本
-const drafting = ref(0)
-async function genDraft(s) {
-  drafting.value = s.id
-  try {
-    await api.post(`/api/hotspot/suggestions/${s.id}/draft`)
-    msg.value = '文案已生成'
-    await load()
-  } catch (e) {
-    msg.value = '生成失败:' + (e?.response?.data?.detail || e.message || e)
-  } finally {
-    drafting.value = 0
-  }
-}
+const { drafting, feedback, genDraft } = useSuggestionDraft(items, api)
+// 列表刷新与文案生成互斥，避免较早发出的列表请求覆盖刚保存的文案。
+const busy = computed(() => loading.value || settling.value || drafting.size > 0)
 
 async function load() {
   loading.value = true
@@ -51,6 +41,7 @@ async function load() {
     const [a, b, c] = await Promise.all([
       api.suggestions('limit=100'), api.recruits(), api.leadsSettlement(8)])
     items.value = a.list
+    feedback.clear()
     recruits.value = b.list
     settlement.value = c
   } catch (e) { msg.value = e.message }
@@ -67,7 +58,7 @@ async function toggleActed(row) {
 }
 
 async function settle() {
-  if (settling.value) return
+  if (busy.value) return
   settling.value = true
   msg.value = ''
   try {
@@ -136,7 +127,7 @@ onMounted(load)
       <ol style="line-height:1.9">
         <li><b>蹭热度做资料</b>:按建议里的「资源」栏,把热点配套资料整理成文件(课件/真题/模板/壁纸/清单),热点发酵期 24~48h 内动手。</li>
         <li><b>标题带热词</b>:标题里放建议的关键词(用户搜的就是它),再叠"免费领/打包/持续更新"钩子。</li>
-        <li><b>发对渠道</b>:公众号文末挂夸克转存链;同热点多号同发能触发「资源共振」加权。</li>
+        <li><b>配置关键词回复</b>。将正文和标题用于发文，按文案下方的公众号配置设置关键词回复，资源链接填在回复内容里。</li>
         <li><b>等系统归因</b>:发出去之后什么都不用做——监听会自动发现你的发文并结算;【已发】按钮只在系统没认出来时手动补标。</li>
         <li><b>看结算复盘</b>。待结算表示尚无结果，0 人表示暂未观察到其他作者引用。标有「旧口径」的历史值仅供回看。</li>
       </ol>
@@ -145,10 +136,10 @@ onMounted(load)
 
     <div style="margin:10px 0">
       <button @click="onlyActed = !onlyActed">{{ onlyActed ? '显示全部' : '只看已发' }}</button>
-      <button @click="settle" :disabled="settling || loading" style="margin-left:8px">
+      <button @click="settle" :disabled="busy" style="margin-left:8px">
         {{ settling ? '结算中…' : '手动结算一次' }}
       </button>
-      <button @click="load" style="margin-left:8px">刷新</button>
+      <button @click="load" :disabled="busy" style="margin-left:8px">刷新</button>
     </div>
 
     <table style="margin-top:8px">
@@ -170,10 +161,14 @@ onMounted(load)
             <div class="muted" v-if="s.plan" style="white-space:pre-wrap">{{ s.plan }}</div>
           </td>
           <td style="font-size:12px;max-width:220px">
-            <button v-if="!s.draft" @click="genDraft(s)" :disabled="drafting === s.id">
-              {{ drafting === s.id ? '生成中…' : '生成文案' }}
+            <button v-if="!s.draft" @click="genDraft(s.id)"
+                    :disabled="loading || settling || drafting.has(s.id) || feedback.get(s.id)?.needsRefresh">
+              {{ drafting.has(s.id) ? '生成中…' : '生成文案' }}
             </button>
-            <div v-else style="white-space:pre-wrap;max-height:160px;overflow:auto">{{ s.draft }}</div>
+            <div v-if="feedback.has(s.id)" role="status" :style="{ color: feedback.get(s.id).ok ? '#080' : '#c00' }">
+              {{ feedback.get(s.id).text }}
+            </div>
+            <div v-if="s.draft" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:160px;overflow:auto">{{ s.draft }}</div>
           </td>
           <td>
             <button :style="{ background: s.acted ? '#0a0' : '' }" @click="toggleActed(s)">

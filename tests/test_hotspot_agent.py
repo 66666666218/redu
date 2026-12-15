@@ -619,8 +619,6 @@ def test_generate_draft_with_library_link(session, monkeypatch) -> None:
     session.add(WechatPanLink(user_id=1, article_id=art.id, pan_url="https://pan.quark.cn/s/gold"))
     session.commit()
 
-    captured = {}
-
     class _Resp:
         status_code = 200
 
@@ -628,7 +626,6 @@ def test_generate_draft_with_library_link(session, monkeypatch) -> None:
             return {"choices": [{"message": {"content":
                 "标题甲|标题乙|标题丙" + chr(10) + chr(10) + "正文草稿内容"}}]}
 
-    monkeypatch.setattr(ha, "_draft_llm_check", None, raising=False)  # noqa: ARG005
     import app.services.llm_client as llm
     monkeypatch.setattr(llm.requests, "post", lambda *a, **k: _Resp())
     monkeypatch.setattr(llm, "_record_usage", lambda *a, **k: None)
@@ -641,6 +638,11 @@ def test_generate_draft_with_library_link(session, monkeypatch) -> None:
     # 链接挪到「公众号配置」区,由运营配到关键词自动回复里
     assert "mine1" not in out["content"]
     session.refresh(sug)
+    assert out["draft"] == sug.draft
+    from app.api.hotspot import list_suggestions
+
+    assert list_suggestions(user=User(id=1), db=session)["list"][0]["draft"] == out["draft"]
+    assert list_suggestions(user=User(id=99), db=session) == {"total": 0, "list": []}
     assert "标题甲" in sug.draft
     assert "mine1" in sug.draft               # 链接在配置区,不在正文
 
@@ -648,6 +650,104 @@ def test_generate_draft_with_library_link(session, monkeypatch) -> None:
     assert ha.generate_draft(session, 1, sug.id, settings=_agent_settings())["status"] == "no_llm_key"
     # 归属校验
     assert ha.generate_draft(session, 99, sug.id, settings=_agent_settings())["status"] == "not_found"
+
+
+def test_draft_list_bounds_and_filter(session) -> None:
+    from app.api.hotspot import list_suggestions
+
+    created = dt.datetime.fromisoformat("2026-12-15T08:00:00")
+    session.add_all(HotspotSuggestion(user_id=1, keyword=str(i), acted=i == 0, created_at=created)
+                    for i in range(202))
+    session.add(HotspotSuggestion(user_id=2, keyword="其他用户", draft="不可见", created_at=created))
+    session.commit()
+    user = User(id=1)
+    for limit in (0, -1):
+        assert list_suggestions(limit=limit, user=user, db=session) == {"total": 0, "list": []}
+    rows = list_suggestions(limit=202, user=user, db=session)
+    assert rows["total"] == len(rows["list"]) == 200
+    assert rows["list"][0]["keyword"] == "201"
+    assert all(row["draft"] == "" for row in rows["list"])
+    assert [row["keyword"] for row in list_suggestions(acted=True, user=user, db=session)["list"]] == ["0"]
+
+
+def test_draft_route_returns_stored_text_even_for_long_content(session, monkeypatch) -> None:
+    from app.api.hotspot import list_suggestions, suggestion_draft
+    from app.services import llm_client
+
+    session.add(HotspotSuggestion(id=17, user_id=1, keyword="赛程"))
+    session.commit()
+    user = User(id=1)
+    monkeypatch.setattr(hotspot_agent, "get_settings", lambda: _agent_settings(deepseek_api_key="test"))
+    monkeypatch.setattr(hotspot_agent, "_draft_link", lambda *args: "资源链接A")
+    monkeypatch.setattr(llm_client, "draft_article", lambda *args, **kwargs: {
+        "titles": ["日历", "本周赛事"], "content": "正文" * 4500, "keyword": "赛程"})
+    result = suggestion_draft(17, user, session)
+    session.expire_all()
+    saved = list_suggestions(user=user, db=session)["list"][0]["draft"]
+    assert result["draft"] == saved and len(saved) == 8000
+    assert saved.startswith("日历 | 本周赛事\n\n正文")
+    assert "自动回复关键词:赛程" in saved and saved.endswith("资源链接A")
+    assert "资源链接A" not in result["content"]
+
+
+@pytest.mark.parametrize(("failure", "code"), [("read", 503), ("empty", 502), ("model", 502), ("save", 503)])
+def test_draft_failure_preserves_saved_text(session, monkeypatch, failure: str, code: int) -> None:
+    from fastapi import HTTPException
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from app.api.hotspot import list_suggestions, suggestion_draft
+    from app.db import suggestion_repository
+    from app.services import llm_client
+
+    session.add(HotspotSuggestion(id=7, user_id=1, keyword="赛程", draft="上次保存的文案"))
+    session.commit()
+    user = User(id=1)
+    calls = []
+
+    def model(*args: object, **kwargs: object) -> dict | None:
+        calls.append(1)
+        if failure == "model":
+            raise TimeoutError("测试异常")
+        if failure == "empty":
+            return None
+        return {"titles": ["标题"], "content": "新正文"}
+
+    def database_error(*args: object) -> None:
+        session.flush()  # 确认即使 UPDATE 已发出也能回滚到旧文案。
+        raise SQLAlchemyError("测试异常")
+
+    monkeypatch.setattr(hotspot_agent, "get_settings", lambda: _agent_settings(deepseek_api_key="test"))
+    monkeypatch.setattr(hotspot_agent, "_draft_link", lambda *args: "")
+    monkeypatch.setattr(llm_client, "draft_article", model)
+    if failure == "read":
+        monkeypatch.setattr(suggestion_repository, "find_for_user", database_error)
+    if failure == "save":
+        monkeypatch.setattr(session, "commit", database_error)
+    with pytest.raises(HTTPException) as error:
+        suggestion_draft(7, user, session)
+    assert error.value.status_code == code
+    assert "测试异常" not in error.value.detail
+    assert calls == ([] if failure == "read" else [1])
+    assert not session.in_transaction()
+    assert list_suggestions(user=user, db=session)["list"][0]["draft"] == "上次保存的文案"
+
+
+def test_suggestions_list_failure_rolls_back(session, monkeypatch) -> None:
+    from fastapi import HTTPException
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from app.api.hotspot import list_suggestions
+    from app.db import suggestion_repository
+
+    def fail(*args: object) -> None:
+        session.begin()
+        raise SQLAlchemyError("测试异常")
+
+    monkeypatch.setattr(suggestion_repository, "recent_for_user", fail)
+    with pytest.raises(HTTPException) as error:
+        list_suggestions(user=User(id=1), db=session)
+    assert error.value.status_code == 503 and "测试异常" not in error.value.detail
+    assert not session.in_transaction()
 
 
 def test_platform_family_normalizes_multi_listing_ids() -> None:

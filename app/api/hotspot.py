@@ -11,7 +11,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user
-from app.db import get_db
+from app.db import get_db, suggestion_repository
 from app.db.models import HotspotSuggestion, PanRecruitWeekly, User
 from app.services import hotspot_agent, recruit_week
 
@@ -71,17 +71,19 @@ def mark_acted(sid: int, payload: ActedIn | None = None,
 
 
 @router.post("/api/hotspot/suggestions/{sid}/draft")
-def suggestion_draft(sid: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """按建议生成可发布文案(标题×3+正文;资源库有现成我方链会自动带上)。"""
-    from app.services import hotspot_agent as _ha
-
-    out = _ha.generate_draft(db, user.id, sid)
+def suggestion_draft(sid: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict:
+    """生成并保存建议文案，返回与回看列表一致的文本。"""
+    out = hotspot_agent.generate_draft(db, user.id, sid)
     if out.get("status") == "not_found":
         raise HTTPException(404, "建议不存在")
     if out.get("status") == "no_llm_key":
         raise HTTPException(400, "未配置 DEEPSEEK_API_KEY,无法生成文案")
     if out.get("status") == "failed":
         raise HTTPException(502, "AI 文案生成失败,请稍后重试")
+    if out.get("status") == "read_failed":
+        raise HTTPException(503, "建议读取失败，请稍后重试")
+    if out.get("status") == "save_failed":
+        raise HTTPException(503, "文案保存失败，请先刷新列表确认结果")
     return out
 
 
@@ -116,16 +118,17 @@ def hot_rank(per: int = 10, user: User = Depends(get_current_user), db: Session 
 
 @router.get("/api/hotspot/suggestions")
 def list_suggestions(limit: int = 50, acted: bool | None = None,
-                     user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """建议回看列表(按时间倒序;?acted=true 只看已发,供效果结算分析)。"""
-    q = select(HotspotSuggestion).where(HotspotSuggestion.user_id == user.id)
-    if acted is not None:
-        q = q.where(HotspotSuggestion.acted == acted)
-    rows = db.scalars(q.order_by(HotspotSuggestion.created_at.desc()).limit(min(limit, 200))).all()
+                     user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict:
+    """按时间倒序回看建议，含已保存的发布文案。"""
+    try:
+        rows = suggestion_repository.recent_for_user(db, user.id, max(0, min(limit, 200)), acted)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise HTTPException(503, "建议列表读取失败，请稍后重试") from exc
     return {"total": len(rows), "list": [{
         "id": r.id, "keyword": r.keyword, "kind": r.kind, "growth": r.growth,
         "platforms": r.platforms, "opportunity": r.opportunity,
-        "resource_title": r.resource_title, "link": r.link, "plan": r.plan,
+        "resource_title": r.resource_title, "link": r.link, "plan": r.plan, "draft": r.draft or "",
         "saves": r.saves, "saves_at": r.saves_at.isoformat() if r.saves_at else None,
         "acted": r.acted, "acted_at": r.acted_at.isoformat() if r.acted_at else None,
         "article_id": r.article_id,

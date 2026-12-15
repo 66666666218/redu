@@ -1,4 +1,4 @@
-"""结算读模型。只读取归因所需字段，避免加载文章正文或生成的长文案。"""
+"""按用户读取建议。结算查询只加载归因所需字段，避免读取文章正文和发布文案。"""
 from __future__ import annotations
 
 from collections.abc import Iterator
@@ -29,6 +29,19 @@ class Reference(NamedTuple):
     author: str
     created_at: datetime
     linked_at: datetime
+
+
+def find_for_user(db: Session, uid: int, sid: int) -> HotspotSuggestion | None:
+    s = HotspotSuggestion
+    return db.scalar(select(s).where(s.user_id == uid, s.id == sid))
+
+
+def recent_for_user(db: Session, uid: int, limit: int, acted: bool | None) -> list[HotspotSuggestion]:
+    s = HotspotSuggestion
+    stmt = select(s).where(s.user_id == uid)
+    if acted is not None:
+        stmt = stmt.where(s.acted == acted)
+    return list(db.scalars(stmt.order_by(s.created_at.desc(), s.id.desc()).limit(limit)))
 
 
 def suggestions(db: Session, uid: int, pending_since: datetime) -> list[HotspotSuggestion]:
