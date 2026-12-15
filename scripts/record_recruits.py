@@ -10,22 +10,21 @@
 
 同周重录 = 覆盖更新。
 """
-import sys
 import datetime as dt
+import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from sqlalchemy import select  # noqa: E402
-from sqlalchemy.orm import Session  # noqa: E402
+from sqlalchemy.orm import Session
 
-from app.db.database import get_session_local, init_db  # noqa: E402
-from app.db.models import PanRecruitWeekly  # noqa: E402
-from app.services.recruit_week import WeekConflict, record  # noqa: E402
+from app.db.database import get_session_local, init_db
+from app.db.recruit_repository import recent_rows
+from app.services.recruit_week import WeekConflict, record
+from app.utils.calendar_week import monday, parse_day
 
 
 def main(argv: list[str]) -> int:
-    init_db()
     note = ""
     if "--note" in argv:
         i = argv.index("--note")
@@ -34,22 +33,23 @@ def main(argv: list[str]) -> int:
     if not argv:
         print(__doc__)
         return 1
-    with get_session_local()() as db:
-        try:
+    try:
+        init_db()
+        with get_session_local()() as db:
             return _record_many(db, argv, note)
-        except Exception:
-            db.rollback()
-            print("周录保存或读取失败，请核对数据库状态", file=sys.stderr)
-            return 1
+    except Exception:  # noqa: BLE001 - CLI 统一报错，会话退出时回滚未提交的事务。
+        print("周录保存或读取失败，请核对数据库状态", file=sys.stderr)
+        return 1
 
 
 def _record_many(db: Session, argv: list[str], note: str) -> int:
-    hit, miss = [], []
+    hit: dict[dt.date, int] = {}
+    miss: list[str] = []
     for arg in argv:
         week_s, _, num = arg.partition("=")
         week_s, num = week_s.strip(), num.strip()
         try:
-            week = dt.datetime.strptime(week_s, "%Y-%m-%d")
+            week = parse_day(week_s)
         except ValueError:
             miss.append(f"{arg}(日期格式应为 YYYY-MM-DD)")
             continue
@@ -57,24 +57,28 @@ def _record_many(db: Session, argv: list[str], note: str) -> int:
             miss.append(f"{arg}(拉新数应为非负整数)")
             continue
         try:
-            row = record(db, 1, week.date(), int(num), note or None)
+            row = record(db, 1, week, int(num), note or None)
         except WeekConflict as exc:
             miss.append(str(exc))
             continue
-        hit.append(f"{row.week_start.date()} 起的那周 → 拉新 {num}")
+        hit[row.week_start.date()] = row.recruits
+    # 多取一行，避免第八条所在的周还有一行被截断而误算总量。
+    recent = recent_rows(db, 1, 9)
+    dates = [monday(r.week_start.date()) for r in recent]
+    lines = [f"  {r.week_start.date()} 拉新 {r.recruits} 人" + (f" | {r.note}" if r.note else "")
+             for r in recent[:8]]
+    total = sum(r.recruits for r in recent[:8])
     db.commit()
-    rows = db.scalars(select(PanRecruitWeekly).where(
-        PanRecruitWeekly.user_id == 1).order_by(
-        PanRecruitWeekly.week_start.desc()).limit(8)).all()
-    print("已记录:", "; ".join(hit) if hit else "(无)")
+    print("已记录:", "、".join(f"{week} 起的那周 → 拉新 {n}" for week, n in hit.items()) or "(无)")
     if miss:
         print("没录入(检查格式):", "; ".join(miss))
-    print("\n最近 8 周(总账):")
-    total = sum(r.recruits for r in rows)
-    for r in rows:
-        print(f"  {r.week_start.strftime('%Y-%m-%d')} 起: {r.recruits} 人"
-              + (f" | {r.note}" if r.note else ""))
-    print(f"  合计(近 {len(rows)} 周): {total}")
+    print("\n最近 8 条周录(总账)")
+    for line in lines:
+        print(line)
+    if len(dates) != len(set(dates)):
+        print("存在同周多条记录，请核对后再合计")
+    else:
+        print(f"  合计(近 {len(lines)} 周): {total}")
     return 1 if miss else 0
 
 

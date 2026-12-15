@@ -12,8 +12,10 @@ from sqlalchemy.orm import Session
 
 from app.auth import get_current_user
 from app.db import get_db, suggestion_repository
-from app.db.models import HotspotSuggestion, PanRecruitWeekly, User
+from app.db.models import HotspotSuggestion, User
+from app.db.recruit_repository import recent_rows
 from app.services import hotspot_agent, recruit_week
+from app.utils.calendar_week import parse_day
 
 router = APIRouter()
 
@@ -151,18 +153,18 @@ def settle(user: User = Depends(get_current_user), db: Session = Depends(get_db)
 
 @router.post("/api/hotspot/recruits")
 def upsert_recruit(payload: RecruitIn, user: User = Depends(get_current_user),
-                   db: Session = Depends(get_db)):
+                   db: Session = Depends(get_db)) -> dict:
     """录入/更新夸克官方拉新后台的周度拉新数(方案B 总账,人工周录)。
 
     给了 `channels` 就**以明细之和为准**(避免总数与明细对不上,后面没法对账)。
     """
     try:
-        week = datetime.strptime(payload.week_start, "%Y-%m-%d")
+        week = parse_day(payload.week_start)
     except ValueError as exc:
         raise HTTPException(400, "week_start 需为 YYYY-MM-DD") from exc
     chans = {str(k)[:16]: max(0, int(v)) for k, v in (payload.channels or {}).items()}
     try:
-        row = recruit_week.record(db, user.id, week.date(), payload.recruits, payload.note, chans)
+        row = recruit_week.record(db, user.id, week, payload.recruits, payload.note, chans)
         result = {"status": "ok", "id": row.id, "week_start": row.week_start.date().isoformat(),
                   "recruits": row.recruits, "channels": chans}
         db.commit()
@@ -170,6 +172,9 @@ def upsert_recruit(payload: RecruitIn, user: User = Depends(get_current_user),
     except recruit_week.WeekConflict as exc:
         db.rollback()
         raise HTTPException(409, str(exc)) from exc
+    except (ValueError, TypeError) as exc:
+        db.rollback()
+        raise HTTPException(409, "周录日期异常，请先核对历史数据") from exc
     except IntegrityError as exc:
         db.rollback()
         raise HTTPException(409, "周录发生冲突，请刷新后重试") from exc
@@ -180,12 +185,15 @@ def upsert_recruit(payload: RecruitIn, user: User = Depends(get_current_user),
 
 @router.get("/api/hotspot/recruits")
 def list_recruits(limit: int = 12, user: User = Depends(get_current_user),
-                  db: Session = Depends(get_db)):
+                  db: Session = Depends(get_db)) -> dict:
     """拉新周录列表(最近在前),供与建议侧信号对账。"""
-    rows = db.scalars(select(PanRecruitWeekly).where(
-        PanRecruitWeekly.user_id == user.id).order_by(
-        PanRecruitWeekly.week_start.desc()).limit(min(limit, 52))).all()
+    try:
+        rows = recent_rows(db, user.id, limit)
+    except (SQLAlchemyError, ValueError, TypeError) as exc:
+        db.rollback()
+        raise HTTPException(503, "周录读取失败，请检查数据库及历史日期") from exc
     return {"total": len(rows), "list": [{
+        "id": r.id,
         "week_start": r.week_start.strftime("%Y-%m-%d"), "recruits": r.recruits,
         "channels": _channels_json(r.channels),
         "note": r.note,
@@ -223,7 +231,7 @@ def hotspot_suppliers(days: int = 30, user: User = Depends(get_current_user),
 
 @router.get("/api/hotspot/leads/settlement")
 def leads_settlement(weeks: int = 8, user: User = Depends(get_current_user),
-                     db: Session = Depends(get_db)):
+                     db: Session = Depends(get_db)) -> dict:
     """**线索结算对账**:系统侧(线索数/转发量)与人工周录真值,按周并排。
 
     ⚠️ 两边**不同源**(转发量是别人视频的,周录是我们自己号的拉新)——
@@ -231,4 +239,8 @@ def leads_settlement(weeks: int = 8, user: User = Depends(get_current_user),
     """
     from app.services import lead_settlement
 
-    return lead_settlement.weekly_report(db, user.id, weeks=max(1, min(int(weeks), 26)))
+    try:
+        return lead_settlement.weekly_report(db, user.id, weeks=max(1, min(int(weeks), 26)))
+    except (SQLAlchemyError, ValueError, TypeError) as exc:
+        db.rollback()
+        raise HTTPException(503, "对账读取失败，请检查数据库及历史数据") from exc

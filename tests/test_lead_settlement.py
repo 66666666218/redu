@@ -13,7 +13,7 @@ os.environ.setdefault("DATABASE_URL", "sqlite://")
 
 import pytest
 from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.db.database import Base
 from app.db import models  # noqa: F401
@@ -253,3 +253,90 @@ def test_multiple_legacy_records_are_not_summed_or_overwritten(session) -> None:
         upsert_recruit(RecruitIn(week_start=monday.date().isoformat(), recruits=99), session.get(User, 1), session)
     assert error.value.status_code == 409
     assert sorted(r.recruits for r in session.query(PanRecruitWeekly)) == [1, 3]
+
+
+def _legacy_week(db: Session, row_id: int, raw: str, uid: int = 1) -> None:
+    # 绕开 ORM 绑定，精确复现 SQLite 旧行原始文本。
+    db.connection().exec_driver_sql(
+        "INSERT INTO pan_recruit_weekly (id,user_id,week_start,recruits,channels,note,created_at) "
+        "VALUES (?, ?, ?, ?, '', '', '2026-01-01')", (row_id, uid, raw, row_id))
+
+
+@pytest.mark.parametrize("suffix", ["", " 00:00:00", " 00:00:00.000000", "T00:00:00"])
+@pytest.mark.parametrize("start", [date(2026, 12, 7), date(2025, 12, 29)])
+def test_legacy_week_overwrite_keeps_id_and_adjacent_week(session: Session, suffix: str, start: date) -> None:
+    from app.api.hotspot import RecruitIn, list_recruits, upsert_recruit
+
+    _legacy_week(session, 1, str(start) + suffix)
+    _legacy_week(session, 2, str(start + timedelta(weeks=1)) + suffix)
+    _legacy_week(session, 3, str(start), uid=2)
+    session.commit()
+    user = session.get(User, 1)
+    saved = upsert_recruit(RecruitIn(week_start=str(start + timedelta(days=6)), recruits=88), user, session)
+    assert saved["id"] == 1 and saved["week_start"] == str(start)
+    assert session.get(PanRecruitWeekly, 2).recruits == 2
+    assert session.get(PanRecruitWeekly, 3).recruits == 3
+    assert list_recruits(-1, user, session) == {"total": 0, "list": []}
+    rows = list_recruits(12, user, session)["list"]
+    assert [(r["id"], r["recruits"]) for r in rows] == [(2, 2), (1, 88)]
+
+
+def test_legacy_conflict_at_lower_bound_is_counted_and_blocks_overwrite(session: Session) -> None:
+    from fastapi import HTTPException
+    from app.api.hotspot import RecruitIn, upsert_recruit
+
+    start = _monday(1).isoformat()
+    _legacy_week(session, 1, start)
+    _legacy_week(session, 2, start + " 00:00:00")
+    _legacy_week(session, 3, _monday().isoformat())
+    session.commit()
+    report = ls.weekly_report(session, 1, weeks=2)
+    assert report["weeks"][0]["record_conflict"] and report["weeks"][0]["recorded_total"] is None
+    assert report["weeks"][1]["recorded_total"] == 3 and report["recorded_weeks"] == 1
+    with pytest.raises(HTTPException) as error:
+        upsert_recruit(RecruitIn(week_start=start, recruits=99), session.get(User, 1), session)
+    assert error.value.status_code == 409
+    assert sorted(r.recruits for r in session.query(PanRecruitWeekly)) == [1, 2, 3]
+
+
+def test_legacy_report_and_reminder_share_first_week(session: Session) -> None:
+    _legacy_week(session, 1, _monday(2).isoformat())
+    _legacy_week(session, 2, _monday(1).isoformat() + " 00:00:00")
+    _legacy_week(session, 3, "oops")  # 不在查询范围内的坏日期不影响本次对账和提醒。
+    session.commit()
+    assert [r["recorded_total"] for r in ls.weekly_report(session, 1, weeks=3)["weeks"]] == [1, 2, 0]
+    assert ls._missing_weeks(session, 1, weeks=2) == []
+
+
+def test_recent_list_rejects_bad_legacy_date_with_readable_error(session: Session) -> None:
+    from fastapi import HTTPException
+    from app.api.hotspot import list_recruits
+
+    _legacy_week(session, 1, "oops")
+    session.commit()
+    with pytest.raises(HTTPException) as error:
+        list_recruits(12, session.get(User, 1), session)
+    assert error.value.status_code == 503 and "oops" not in error.value.detail
+
+
+def test_cli_skips_total_when_last_week_is_truncated(session: Session, capsys: pytest.CaptureFixture) -> None:
+    from scripts.record_recruits import _record_many
+
+    _legacy_week(session, 1, "2026-01-05")
+    _legacy_week(session, 2, "2026-01-06")
+    session.commit()
+    batch = [f"{date(2026, 1, 12) + timedelta(weeks=i)}=8" for i in range(7)]
+    assert _record_many(session, [*batch, "2026-01-13=13"], "") == 0
+    text = capsys.readouterr().out
+    assert "同周多条" in text and "合计(近" not in text
+    assert text.count("起的那周") == 7 and "2026-01-12 起的那周 → 拉新 13" in text
+
+
+@pytest.mark.parametrize("day", ["2026-1-1", "20260101", "2026-W01-1", "2026-02-29"])
+def test_recruit_rejects_non_calendar_date(session: Session, day: str) -> None:
+    from fastapi import HTTPException
+    from app.api.hotspot import RecruitIn, upsert_recruit
+
+    with pytest.raises(HTTPException) as error:
+        upsert_recruit(RecruitIn(week_start=day, recruits=1), session.get(User, 1), session)
+    assert error.value.status_code == 400 and session.query(PanRecruitWeekly).count() == 0

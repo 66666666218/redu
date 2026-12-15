@@ -18,13 +18,14 @@
 from __future__ import annotations
 
 import json
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.db.models import DouyinLead, PanRecruitWeekly, SystemConfig
-from app.services.recruit_week import monday
+from app.db.recruit_repository import rows_between
+from app.utils.calendar_week import monday
 from app.utils import get_logger
 
 logger = get_logger(__name__)
@@ -100,8 +101,8 @@ def _missing_weeks(db: Session, user_id: int, weeks: int = 4) -> list[str]:
     """最近 `weeks` 个**已结束**的周里,哪些还没录(周一日期,倒序)。"""
     today = date.today()
     this_monday = monday(today)
-    done = {monday(r.week_start.date()).isoformat() for r in db.scalars(
-        select(PanRecruitWeekly).where(PanRecruitWeekly.user_id == user_id)).all()}
+    start = this_monday - timedelta(weeks=weeks)
+    done = {monday(r.week_start.date()).isoformat() for r in rows_between(db, user_id, start, this_monday)}
     out: list[str] = []
     for i in range(1, weeks + 1):
         wk = (this_monday - timedelta(weeks=i)).isoformat()
@@ -202,9 +203,7 @@ def weekly_report(db: Session, user_id: int, weeks: int = 8) -> dict:
         b["leads"] += int(n or 0)
         b["share_total"] += int(sc or 0)
 
-    rec_rows = db.scalars(select(PanRecruitWeekly).where(
-        PanRecruitWeekly.user_id == user_id,
-        PanRecruitWeekly.week_start >= datetime.combine(start, time.min))).all()
+    rec_rows = rows_between(db, user_id, start, this_monday + timedelta(weeks=1))
     rec: dict[str, list[PanRecruitWeekly]] = {}
     for entry in rec_rows:
         rec.setdefault(monday(entry.week_start.date()).isoformat(), []).append(entry)

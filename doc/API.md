@@ -1252,8 +1252,26 @@
 > 免得总数与明细打架。只传 `recruits` 仍按总量录(向后兼容)。
 > 落库为 `pan_recruit_weekly.channels`(JSON 列)。
 
-- **查询**: GET `/api/hotspot/recruits?limit=12` → `{"total":N,"list":[{"week_start","recruits","channels","note","created_at"}]}`(最近在前)
-- 同 `week_start` 重录 = 覆盖更新;`pan_recruit_weekly` 表按 user_id 隔离。
+#### 查询拉新周录
+
+| 接口名称 | 请求方式 | URL 路径 | 请求参数（Query） | 权限 |
+| --- | --- | --- | --- | --- |
+| 查询拉新周录 | GET | `/api/hotspot/recruits` | `limit` 默认 12，限制在 0 到 52，负数按 0 处理 | 登录用户，仅本人 |
+
+**响应示例（200）**
+```json
+{
+  "total": 1,
+  "list": [
+    { "id": 1, "week_start": "2026-09-21", "recruits": 60, "channels": { "douyin": 42, "wechat": 18 },
+      "note": "含国庆活动", "created_at": "2026-09-28T09:00:00" }
+  ]
+}
+```
+
+- 2026-12-15 增加记录 `id`，按原始日期时间、ID 倒序排列。`total` 为本次返回条数。同周多条会分别列出供核对。
+- POST、对账与提醒使用同一自然周，周一至周日均计入。兼容 SQLite 仅存日期、精确到秒或带微秒的旧记录。单条重录保留 ID，相邻周不受影响。提交日期严格使用 `YYYY-MM-DD`，格式错误返回 400。遇到无法解析的历史日期，写入返回 409，列表读取失败返回 503，例如 `{"detail":"周录读取失败，请检查数据库及历史日期"}`。
+- 命令行同批重复录入同一周，最终值以最后一次成功写入为准。最近 8 条涉及同周冲突时不显示合计。
 - 命令行入口:`python scripts/record_recruits.py 2026-09-22=12 2026-09-29=7 [--note 备注]`
 - **每周一 09:40 自动提醒**(`recruit_reminder`,推**管理员群**):`pan_recruit_weekly` 是
   **转化回路唯一的真值入口**(链接级真值在夸克/迅雷侧都拿不到,已定案),却长期 0 行 ——
@@ -1264,7 +1282,9 @@
 
 - **接口名称**: 系统侧线索量级 vs 人工周录真值(按周并排)
 - **请求方式**: GET
-- **URL 路径**: `/api/hotspot/leads/settlement?weeks=8`(weeks 1~26)
+- **URL 路径** `/api/hotspot/leads/settlement`
+- **请求参数（Query）** `weeks` 默认 8，限制在 1 到 26，包含本周。
+- 2026-12-15 修复最早一周漏读旧格式周一记录的问题。读取失败返回 HTTP 503，例如 `{"detail":"对账读取失败，请检查数据库及历史数据"}`。
 - 2026-12-14 新增 `record_conflict`。同周多条记录时为 `true`，`recorded_total` 返回 `null`，不计入已对账周数。
 - **权限**: 登录用户
 
