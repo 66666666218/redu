@@ -439,6 +439,7 @@ class TestRunRecordShowsBiliCount:
         assert rs.remote_sync_tick(settings=_S()) == 1 + 2 + 3 + 4 + 5
 
 
+@pytest.mark.filterwarnings("error:The default datetime adapter is deprecated:DeprecationWarning")
 def test_sync_updates_late_article_metrics(local, remote_url) -> None:
     art = _seed_local(local)
     assert rs.sync_once(local, remote_url)["articles"] == 1

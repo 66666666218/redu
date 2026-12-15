@@ -22,7 +22,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import DateTime, bindparam, create_engine, select, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 
@@ -226,7 +226,12 @@ def _push(table: str, cols: tuple[str, ...], values: list[dict], conn) -> int:
         return 0
     col_sql = ", ".join(f"`{c}`" for c in cols)
     val_sql = ", ".join(f":{c}" for c in cols)
-    conn.execute(text(f"INSERT INTO `{table}` ({col_sql}) VALUES ({val_sql})"), values)
+    stmt = text(f"INSERT INTO `{table}` ({col_sql}) VALUES ({val_sql})")
+    # ORM 取出的 datetime 由方言序列化。SQLite 原生查询返回的时间字符串保持原样。
+    dates = {k for row in values for k, v in row.items() if isinstance(v, datetime)}
+    if dates:
+        stmt = stmt.bindparams(*(bindparam(k, type_=DateTime()) for k in dates))
+    conn.execute(stmt, values)
     return len(values)
 
 
@@ -260,8 +265,6 @@ def _article_changes(article: WechatArticle, previous: dict) -> dict:
 
 def _refresh_articles(conn: Connection, articles: list[WechatArticle]) -> tuple[set[str], int]:
     """按远端 ID 批量补齐本机负责的字段，保留云端的推送状态、主键和外键。"""
-    from sqlalchemy import bindparam
-
     table = WechatArticle.__table__
     by_url = {a.url: a for a in reversed(articles) if a.url}
     urls = list(by_url)
@@ -356,7 +359,7 @@ def sync_once(local: Session, remote_url: str, days: int = DEFAULT_DAYS,
                     amap[str(u)] = int(rid)
             link_objs = local.execute(
                 text("SELECT article_id, pan_url, created_at FROM wechat_pan_links "
-                     "WHERE user_id = 1 AND created_at >= :s ORDER BY created_at DESC LIMIT :n"),
+                     "WHERE user_id = 1 AND created_at >= :s ORDER BY created_at DESC LIMIT :n").bindparams(bindparam("s", type_=DateTime())),
                 {"s": since, "n": limit}).all()
             # 一次取回这些文章的 url(别在循环里逐条 `local.get`,那是 N 次查询)
             aids = sorted({int(r[0]) for r in link_objs})
@@ -402,7 +405,7 @@ def sync_once(local: Session, remote_url: str, days: int = DEFAULT_DAYS,
             local_found = local.execute(
                 text("SELECT user_id, platform, origin_url, title, author, source_url, "
                      "status, message, our_url, pass_code, found_at FROM discovered_pan_links "
-                     "WHERE found_at >= :s ORDER BY found_at DESC LIMIT :n"),
+                     "WHERE found_at >= :s ORDER BY found_at DESC LIMIT :n").bindparams(bindparam("s", type_=DateTime())),
                 {"s": since, "n": limit}).all()
             if local_found:
                 f_urls = [str(r[2]) for r in local_found if r[2]]
@@ -431,7 +434,7 @@ def sync_once(local: Session, remote_url: str, days: int = DEFAULT_DAYS,
                      #: 本地日志里一条 WARNING、这批号也永远到不了远程。
                      #: 远程**不扫抖音对标号**(扫描作业挂在 wechat 侧),所以直接不发。
                      "WHERE discovered_at >= :s AND platform <> 'douyin' "
-                     "ORDER BY discovered_at DESC LIMIT :n"),
+                     "ORDER BY discovered_at DESC LIMIT :n").bindparams(bindparam("s", type_=DateTime())),
                 {"s": since, "n": limit}).all()
             if local_accts:
                 have_a = {tuple(str(x) for x in row) for row in conn.execute(text(
@@ -468,7 +471,7 @@ def sync_once(local: Session, remote_url: str, days: int = DEFAULT_DAYS,
                 text("SELECT user_id, aweme_id, mark, title, author, url, keyword, share_count, "
                      "kind, our_url, found_at, found_date, kouling_tried_at, publish_at, "
                      "moved_at, last_error, kouling_tries FROM douyin_leads "
-                     "WHERE found_at >= :s ORDER BY found_at DESC LIMIT :n"),
+                     "WHERE found_at >= :s ORDER BY found_at DESC LIMIT :n").bindparams(bindparam("s", type_=DateTime())),
                 {"s": since, "n": limit}).all()
             if local_leads:
                 have_l = {str(x) for (x,) in conn.execute(text(

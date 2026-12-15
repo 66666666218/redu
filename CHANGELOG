@@ -1,3 +1,4 @@
+- [2026-12-15 09:24] FIX: 同步批量插入与时间窗口查询显式绑定日期，避免依赖 SQLite 已弃用的默认适配器 (Files: app/services/remote_sync.py, tests/test_remote_sync.py, CHANGELOG)
 - [2026-12-15 09:15] FIX: 错开默认作业时刻，统一公众号定点显示并按时段原子抢占 (Files: app/services/scheduler.py, app/services/schedule_service.py, app/admin.py, config/settings.py, frontend/src/views/Schedule.vue, frontend/src/views/Admin.vue, tests/test_schedule.py, tests/test_platform.py, doc/API.md, doc/architecture.md, CHANGELOG)
 - [2026-12-15 00:20] FIX: 按外键依赖顺序分批清理过期事件与文章，失败回滚并校验引用完整性 (Files: app/db/maintenance.py, tests/test_maintenance.py, doc/architecture.md, CHANGELOG)
 - [2026-12-14 20:18] FIX: 周录、提醒与报表统一自然周，禁止覆盖同周历史冲突 (Files: app/api/hotspot.py, app/db/recruit_repository.py, app/services/recruit_week.py, app/services/lead_settlement.py, scripts/record_recruits.py, frontend/src/views/Suggestions.vue, tests/test_hotspot_agent.py, tests/test_lead_settlement.py, doc/API.md, CHANGELOG)
