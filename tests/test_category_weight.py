@@ -32,7 +32,7 @@ def _settled(session, cat: str, n: int, reads: int, reposts: int, days_ago: int 
         session.add(HotspotSuggestion(
             user_id=1, keyword="kw", kind="match", category=cat, link="x",
             acted=True,
-            reads_gain=reads, repost_gain=reposts,
+            reads_gain=reads, repost_gain=reposts, repost_version=2,
             settled_at=datetime.now() - timedelta(days=days_ago)))
     session.commit()
 
@@ -48,6 +48,18 @@ def test_categories_below_min_samples_are_excluded(session) -> None:
     """★ **绝不拿 1 条样本去调全盘** —— 样本 <`MIN_SAMPLES` 的品类整个不参与。"""
     _settled(session, "资料", 1, reads=99999, reposts=99999)     # 只有 1 条,成绩再好看也不算
     assert cw.multipliers(session, 1) == {}
+
+
+def test_ineligible_rows_do_not_reach_threshold(session) -> None:
+    _settled(session, "资料", cw.MIN_SAMPLES - 1, reads=30, reposts=1)
+    for version, acted in ((1, True), (2, False)):
+        session.add(HotspotSuggestion(user_id=1, keyword="旧记录", category="资料", kind="match", link="x",
+                                      acted=acted, repost_version=version, repost_gain=99, reads_gain=500,
+                                      settled_at=datetime.now()))
+    session.commit()
+    assert cw.multipliers(session, 1) == {}
+    _settled(session, "资料", 1, reads=30, reposts=1)
+    assert cw.multipliers(session, 1)["资料"]["n"] == cw.MIN_SAMPLES
 
 
 def test_multiplier_is_clamped(session) -> None:

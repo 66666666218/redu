@@ -9,7 +9,9 @@ from __future__ import annotations
 from datetime import datetime
 
 from sqlalchemy import (Boolean, DateTime, Float, ForeignKey, Index, Integer, String,
-                       Text, UniqueConstraint, text)
+                       Text, UniqueConstraint, and_, text)
+from sqlalchemy.ext.hybrid import hybrid_property
+from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.database import Base
@@ -396,10 +398,11 @@ class HotspotSuggestion(Base):
     """热点→网盘拉新建议(hotspot_agent 产出):落表以便回看与效果回填。
 
     kind: match=热点已有现成资源(供应商已发) / llm=无资源由 LLM 生成选题。
-    效果回填(P3):后续按 keyword+created_at 关联「用户是否发文/转存增长」即可闭环。
+    按盘链归因原文，结算结果的含义由 repost_version 标识。
     """
 
     __tablename__ = "hotspot_suggestions"
+    REPOST_VERSION = 2  # 监测范围内后续引用同一资源的其他作者人数
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
@@ -420,9 +423,22 @@ class HotspotSuggestion(Base):
     article_id: Mapped[int | None] = mapped_column(Integer, nullable=True)  # 结算归因的发文(按盘链精确匹配)
     reads_gain: Mapped[int] = mapped_column(Integer, default=0)   # 阅读数×30%**预估拉新量**(2026-10-04 复活:
                                                                   # 微信读书列表接口带精确 readNum;需求侧预估,非实收)
-    repost_gain: Mapped[int] = mapped_column(Integer, default=0)  # 盘链扩散:其他作者后续引用同一资源的去重人数
+    repost_gain: Mapped[int] = mapped_column(Integer, default=0)
+    # 未显式标记的存量和导入数据按旧口径处理。只有成功重算才升级版本。
+    repost_version: Mapped[int] = mapped_column(Integer, server_default=text("1"))
     settled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # 最近一次结算时间
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+
+    @hybrid_property
+    def has_current_settlement(self) -> bool:
+        """回测、品类权重与报表只使用已执行、带链且已按现行口径结算的建议。"""
+        return bool(self.acted and self.link and self.settled_at is not None
+                    and self.repost_version == self.REPOST_VERSION)
+
+    @has_current_settlement.expression
+    def has_current_settlement(cls) -> ColumnElement[bool]:
+        return and_(cls.acted.is_(True), cls.link != "", cls.settled_at.is_not(None),
+                    cls.repost_version == cls.REPOST_VERSION)
 
 
 class PanRecruitWeekly(Base):

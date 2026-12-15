@@ -25,10 +25,10 @@ def test_weekly_review_sections(session) -> None:
     now = datetime.now()
     # 已结算建议(扩散 9 / 0 各一条)
     session.add_all([
-        HotspotSuggestion(user_id=1, keyword="花少2人格测试", kind="llm", growth=0,
+        HotspotSuggestion(user_id=1, keyword="花少2人格测试", kind="match", link="x", repost_version=2,
                           acted=True, acted_at=now - timedelta(days=3),
                           settled_at=now - timedelta(days=2), repost_gain=9, created_at=now - timedelta(days=4)),
-        HotspotSuggestion(user_id=1, keyword="普通热点", kind="llm", growth=0,
+        HotspotSuggestion(user_id=1, keyword="普通热点", kind="match", link="x", repost_version=2,
                           acted=True, acted_at=now - timedelta(days=3),
                           settled_at=now - timedelta(days=2), repost_gain=0, created_at=now - timedelta(days=4)),
         HotspotSuggestion(user_id=1, keyword="未执行的", kind="llm", growth=0, created_at=now - timedelta(days=2)),
@@ -45,11 +45,24 @@ def test_weekly_review_sections(session) -> None:
 
     text = build_weekly_review(session, 1, days=7)
     assert "【执行概况】" in text and "建议 3 条" in text
-    assert "盘链扩散 +9" in text                      # 扩散榜
+    assert "9 位引用作者" in text                      # 扩散榜
     assert "【同行共振金矿】" in text and "×3号" in text
     assert "扩散为 0" in text                          # 行动提示(降权观察)
     # 无数据用户不炸
     assert "【执行概况】" in build_weekly_review(session, 99, days=7)
+
+
+def test_weekly_review_excludes_legacy_gains(session) -> None:
+    from app.services.weekly_review import build_weekly_review
+
+    for version, gain in ((1, 900), (2, 2)):
+        session.add(HotspotSuggestion(user_id=1, keyword=f"候选词{version}", kind="match", link="x",
+                                      acted=True, settled_at=datetime.now(), repost_gain=gain, repost_version=version))
+    session.commit()
+    text = build_weekly_review(session, 1)
+    assert "已发 2 条" in text and "已结算 1 条" in text and "旧口径 1 条" in text
+    assert "候选词2" in text and "候选词1" not in text and "900" not in text
+    assert "引用作者" in text and "全网转存" not in text
 
 
 def test_review_leads_with_one_line_conclusion(session) -> None:
@@ -79,7 +92,7 @@ def test_全零但全网在涨_周报要喊归因疑似失真(session) -> None:
     now = datetime.now()
     for i in range(6):
         session.add(HotspotSuggestion(
-            user_id=1, keyword=f"全零词{i}", kind="llm", growth=0, acted=True,
+            user_id=1, keyword=f"全零词{i}", kind="match", link="x", repost_version=2, acted=True,
             acted_at=now - timedelta(days=3), settled_at=now - timedelta(days=2),
             repost_gain=0, created_at=now - timedelta(days=4)))
     a = WechatArticle(user_id=1, title="同行文", author="号A",
@@ -105,7 +118,7 @@ def test_真的没扩散时_照常提示降权(session) -> None:
     now = datetime.now()
     for i in range(6):
         session.add(HotspotSuggestion(
-            user_id=1, keyword=f"没扩散{i}", kind="llm", growth=0, acted=True,
+            user_id=1, keyword=f"没扩散{i}", kind="match", link="x", repost_version=2, acted=True,
             acted_at=now - timedelta(days=3), settled_at=now - timedelta(days=2),
             repost_gain=0, created_at=now - timedelta(days=4)))
     session.commit()

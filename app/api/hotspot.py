@@ -129,10 +129,9 @@ def list_suggestions(limit: int = 50, acted: bool | None = None,
         "saves": r.saves, "saves_at": r.saves_at.isoformat() if r.saves_at else None,
         "acted": r.acted, "acted_at": r.acted_at.isoformat() if r.acted_at else None,
         "article_id": r.article_id,
-        # ⚠️ `reads_gain` **已从响应里摘掉**(2026-10-03):2026-09-30 放弃 dajiala 阅读采样后
-        # 它**永远是 0**,而返回 0 会被读成"阅读增量为 0"而不是"**这项早就不测了**" ——
-        # 属于"拿假 0 冒充真数据"(本会话已修过多例)。列仍在表里(兼容旧行),只是不再对外给。
+        # 保留数值字段以兼容旧客户端。未结算时不声明口径，不能把默认值当成真实零。
         "repost_gain": r.repost_gain,
+        "repost_version": r.repost_version if r.settled_at is not None else None,
         "settled_at": r.settled_at.isoformat() if r.settled_at else None,
         "created_at": r.created_at.isoformat() if r.created_at else None,
     } for r in rows]}
@@ -140,7 +139,7 @@ def list_suggestions(limit: int = 50, acted: bool | None = None,
 
 @router.post("/api/hotspot/settle")
 def settle(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """结算已发建议的盘链扩散增量(自动跑在每日 22:00,此接口供手动补跑)。"""
+    """结算带链建议的后续引用作者数，每日 22:04 自动运行，也可手动补跑。"""
     try:
         return hotspot_agent.settle_suggestions(db, user.id)
     except Exception as exc:  # noqa: BLE001

@@ -308,6 +308,36 @@ def test_settle_suggestions_repost_gain(session) -> None:
         assert row.article_id == 71 and row.repost_gain == 3
 
 
+def test_mixed_settlement_versions_and_pending_api(session) -> None:
+    """只能更新仍可定位原文的记录。相同链接的近期文章不能替代已过期原文。"""
+    from app.api.hotspot import list_suggestions
+
+    now = dt.datetime.now()
+    old_time = now - dt.timedelta(days=31)
+    link = "https://pan.quark.cn/s/version"
+    _supply(session, 91, "过期原文", hours_ago=32 * 24, pan=link)
+    _supply(session, 92, "近期同链文章", pan=link)
+    for aid in (91, 92):
+        session.add(HotspotSuggestion(user_id=1, keyword=f"旧记录{aid}", kind="match", category="资料",
+                                      link=link, acted=True, acted_at=old_time, article_id=aid,
+                                      repost_gain=37, repost_version=1, settled_at=old_time))
+    session.add(HotspotSuggestion(user_id=1, keyword="未归因", kind="match", acted=True, link=link + "-other"))
+    session.commit()
+
+    out = hotspot_agent.settle_suggestions(session, 1)
+    assert out["settled"] == out["attributed"] == 1
+    assert out["by_category"] == {"资料": {"n": 1, "repost_gain": 0, "reads_gain": 0}}
+    assert out["by_kind"]["match"] == {"acted": 3, "settled": 1}
+    assert out["label_health"]["zero"] == 1
+    items = {s["keyword"]: s for s in list_suggestions(user=User(id=1), db=session)["list"]}
+    old, new, pending = items["旧记录91"], items["旧记录92"], items["未归因"]
+    assert (old["article_id"], old["repost_gain"], old["repost_version"], old["settled_at"]) == (
+        91, 37, 1, old_time.isoformat())
+    assert (new["article_id"], new["repost_gain"], new["repost_version"]) == (92, 0, 2)
+    assert new["settled_at"] != old_time.isoformat()
+    assert pending["settled_at"] is None and pending["repost_version"] is None
+
+
 def test_settle_prefers_article_after_baseline(session) -> None:
     """★ 2026-11-28 回归守卫:同一盘链被**旧文章**和**新文章**同时覆盖时,必须用新文章。
 

@@ -557,13 +557,15 @@ ADDITIONS: dict[str, list[str]] = {
                                 "next_scan_after DATETIME"],
     # B站投稿的**发布时间**(2026-10-06):`fetch_user_titles` 本来就把 `created` 取回来了,
     # **只是下游一直没人用** ⇒ 于是"扫到 30 条"里混着好几年前的老视频,全当新内容喂给 Agent。
-    "hot_source_items": ["published_at DATETIME"],    "hotspot_suggestions": ["saves INTEGER DEFAULT 0", "saves_at DATETIME",
+    "hot_source_items": ["published_at DATETIME"],
+    "hotspot_suggestions": ["saves INTEGER DEFAULT 0", "saves_at DATETIME",
                             "platforms VARCHAR(64) DEFAULT ''",
                             "category VARCHAR(16) DEFAULT ''",   # 验证品类(结算归因聚合键,2026-10-01)
                             "opportunity FLOAT DEFAULT 0",
                             "acted INTEGER DEFAULT 0", "acted_at DATETIME",
                             "article_id INTEGER", "reads_gain INTEGER DEFAULT 0",
                             "settled_at DATETIME", "repost_gain INTEGER DEFAULT 0",
+                            "repost_version INTEGER NOT NULL DEFAULT 1",
                             "draft TEXT DEFAULT ''"],  # AI 发布文案(v2.5.0 按需生成)
     "hotspot_events": ["reappear_count INTEGER DEFAULT 0", "last_growth FLOAT"],
     "wechat_articles": ["source VARCHAR(16) DEFAULT 'manual'", "benchmark_id INTEGER",

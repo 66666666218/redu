@@ -1,7 +1,7 @@
 """Agent 学习的**标签**:从"话题热不热"换成"资源真的传播开了没有"(2026-10-07)。
 
 ## 为什么改
-`HotspotSuggestion.repost_gain`(每晚 22:00 结算)= 后续引用同一资源的其他作者数,
+`HotspotSuggestion.repost_gain`(每晚 22:04 结算)= 后续引用同一资源的其他作者数,
 也就是"这条资源**真的被疯转了**没有" —— 比"关键词热度涨没涨"更接近拉新要的东西。
 **它一直在库里算着,却从没被回测用过**(只被结算端自己消费)。
 
@@ -60,8 +60,8 @@ def _push(session, *, kw: str = KW, days_ago: int = 3, repost: int | None = None
                           stage="苗头", signals=signals, score=80,
                           pushed_at=now - timedelta(days=days_ago)))
     if repost is not None:
-        session.add(HotspotSuggestion(user_id=1, keyword=kw, growth=0, kind="llm",
-                                      repost_gain=repost, settled_at=now))
+        session.add(HotspotSuggestion(user_id=1, keyword=kw, kind="match", acted=True, link="x",
+                                      repost_gain=repost, repost_version=2, settled_at=now))
     session.commit()
 
 
@@ -87,6 +87,32 @@ def _series(monkeypatch, values, key=NORM):
         def baidu_heat_series(db, uid):
             return []
     monkeypatch.setattr(al, "repository", _Repo)
+
+
+def test_old_settlement_does_not_consume_push_without_heat(session, monkeypatch) -> None:
+    _series(monkeypatch, [])
+    _push(session)
+    row = HotspotSuggestion(user_id=1, keyword=KW, kind="match", link="x", acted=True,
+                            settled_at=datetime.now(), repost_gain=7, repost_version=1)
+    session.add(row)
+    session.commit()
+    out = al.backtest_and_learn(session, 1)
+    assert out["pending"] == 1 and out["backtested"] == 0
+    row.repost_version, row.repost_gain = 2, 0
+    session.commit()
+    out = al.backtest_and_learn(session, 1)
+    assert out["labels"] == {"结算": 1, "热度": 0} and out["hits"] == 0
+
+
+@pytest.mark.parametrize("version,acted", [(1, True), (2, False)])
+def test_ineligible_settlement_falls_back_to_heat(session, monkeypatch, version: int, acted: bool) -> None:
+    _series(monkeypatch, [100, 100, 300])
+    _push(session)
+    session.add(HotspotSuggestion(user_id=1, keyword=KW, kind="match", link="x", acted=acted,
+                                  settled_at=datetime.now(), repost_gain=0, repost_version=version))
+    session.commit()
+    out = al.backtest_and_learn(session, 1)
+    assert out["labels"] == {"结算": 0, "热度": 1} and out["hits"] == 1
 
 
 class TestSettlementLabelWins:
@@ -159,10 +185,10 @@ def test_同词多条结算取离推送最近的一条(session, monkeypatch) -> 
                           pushed_at=now - timedelta(days=3)))
     # 故意**先**写"离推送近的"(0 条),后写"很早的那条"(9 条):
     # 若实现按后写入/查询顺序覆盖,这里会变成 hit —— 缺陷会真的被抓出来。
-    session.add(HotspotSuggestion(user_id=1, keyword=KW, growth=0, kind="llm",
-                                  repost_gain=0, settled_at=now - timedelta(days=2)))
-    session.add(HotspotSuggestion(user_id=1, keyword=KW, growth=0, kind="llm",
-                                  repost_gain=9, settled_at=now - timedelta(days=60)))
+    session.add(HotspotSuggestion(user_id=1, keyword=KW, kind="match", acted=True, link="x",
+                                  repost_version=2, repost_gain=0, settled_at=now - timedelta(days=2)))
+    session.add(HotspotSuggestion(user_id=1, keyword=KW, kind="match", acted=True, link="x",
+                                  repost_version=2, repost_gain=9, settled_at=now - timedelta(days=60)))
     session.commit()
 
     out = al.backtest_and_learn(session, 1)

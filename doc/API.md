@@ -1178,13 +1178,21 @@
       "id": 12, "keyword": "兰香如故", "kind": "match", "growth": 150.0,
       "platforms": "douyin+baidu", "opportunity": 96.4,
       "resource_title": "兰香如故全集资源", "link": "https://pan.quark.cn/s/xx", "plan": "标题字面命中·匹配自 xx",
-      "saves": 0, "saves_at": null, "acted": true, "acted_at": "2026-09-29T15:00:00",
-      "article_id": 71, "repost_gain": 12, "settled_at": "2026-09-29T22:00:00",
-      "created_at": "2026-09-29T15:10:00"
+      "saves": 0, "saves_at": null, "acted": true, "acted_at": "2026-12-15T15:30:00",
+      "article_id": 71, "repost_gain": 12, "repost_version": 2, "settled_at": "2026-12-15T22:04:00",
+      "created_at": "2026-12-15T15:10:00"
     }
   ]
 }
 ```
+
+**2026-12-15 新增 `repost_version`**。未执行或无链接时，页面显示「—」。其余记录按下表解释。
+
+| `settled_at` | `repost_version` | `repost_gain` 的含义 |
+| --- | --- | --- |
+| `null` | `null` | 待结算。为兼容旧客户端保留数字字段，默认 0 不计入统计 |
+| 有值 | `1` | 历史统计值，标注「旧口径」，不能换算为作者人数 |
+| 有值 | `2` | 监测范围内后续引用同一资源的其他作者数。0 表示尚未观察到引用 |
 
 > Agent v5 决策口径(输出内标注):`opportunity = 涨幅 × 共振分级(百度×1.5/微博×1.2) × 竞争稀疏度(1/(1+同话题供给)) × 窗口因子(score 动量 12h/6h/2h)`;推送分「🎯 优先发货(机会分 top3)」与「📋 备选」两组。
 
@@ -1197,16 +1205,25 @@
 
 **响应示例 (200)**
 ```json
-{ "status": "ok", "acted_with_link": 5, "settled": 3, "attributed": 5 }
+{
+  "status": "ok", "acted_with_link": 5, "settled": 3, "attributed": 3, "auto_acted": 1,
+  "by_category": {"资料": {"n": 3, "repost_gain": 12, "reads_gain": 300}},
+  "by_kind": {
+    "match": {"acted": 5, "settled": 3},
+    "llm": {"acted": 1, "settled": 0},
+    "fallback": {"acted": 0, "settled": 0}
+  },
+  "label_health": {
+    "settled": 3, "zero": 1, "links_7d": 100, "suspicious": false,
+    "acted_all": 6, "acted_no_link": 1
+  }
+}
 ```
 
-> 2026-12-14 口径变更：`repost_gain` 为同一用户监测范围内，执行时间与归因原文入库时间两者较晚者起，
-> 在其他文章中引用目标盘链的不同作者数。只将一对一的源链和我方链视为别名。排除原作者和空作者。
-> 可重复结算，原文离开近 30 天窗口后保留原结果。历史未重算数据仍为旧口径。此值不能代表真实转存量。
-> 调度作业 id:`suggestion_settle`(每日 22:04)。
-> ⚠️ **`reads_gain` 已从响应里摘掉(2026-10-03)**:2026-09-30 放弃 dajiala 阅读采样后它
-> **永远是 0**,而返回 0 会被读成"阅读增量为 0"而不是"**这项早就不测了**" ——
-> 属于"拿假 0 冒充真数据"。列仍在表里(兼容旧行),只是不再对外给。
+- 2026-12-15 起，成功结算写入 `repost_version=2`。从执行时间和归因原文入库时间中较晚的时刻起，统计该用户监测范围内引用同一盘链的其他作者，按作者名去重。排除原文、原作者和空作者。一对一的源链和我方链可以互认。此指标无法反映实际转存量。
+- `settled`、`attributed` 和 `label_health.zero` 只统计本轮成功归因并结算的建议及其中的零值。原文离开近 30 天窗口后保留原值、时间和版本。自动任务 `suggestion_settle` 每日 22:04 执行。
+- `by_kind.acted` 包含所有已发建议。`by_kind.settled` 与 `by_category` 统计已发带链且已按新版结算的存量记录，可包含本轮未刷新的结果。`by_category.repost_gain` 是逐条作者数之和，未跨建议去重。
+- `by_category.reads_gain` 单独汇总按公众号阅读数 × 30% 估算的拉新量。缺少有效阅读数时保留上次估计。建议回看列表不返回该字段，实际拉新量以周录为准。
 
 ### 11.4 拉新周录(方案B 总账)
 

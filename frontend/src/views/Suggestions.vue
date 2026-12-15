@@ -1,12 +1,14 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import { api } from '../api'
+import { referenceLabel } from '../suggestionSettlement'
 
 const items = ref([])
 const recruits = ref([])
 const msg = ref('')
 const onlyActed = ref(false)
 const loading = ref(false)
+const settling = ref(false)
 // 拉新周录表单
 /** @param {Date} date 本地日历日期，避免凌晨跨到前一个 UTC 自然日。 */
 function mondayOf(date) {
@@ -65,12 +67,20 @@ async function toggleActed(row) {
 }
 
 async function settle() {
+  if (settling.value) return
+  settling.value = true
   msg.value = ''
   try {
     const out = await api.suggestionSettle()
-    msg.value = `结算完成:已发带链 ${out.acted_with_link} 条,盘链扩散写入 ${out.settled} 条,归因 ${out.attributed} 条`
     await load()
-  } catch (e) { msg.value = e.message }
+    if (!msg.value) {
+      msg.value = `结算完成。已发带链 ${out.acted_with_link} 条，本轮更新 ${out.settled} 条。`
+    }
+  } catch (e) {
+    msg.value = e.message
+  } finally {
+    settling.value = false
+  }
 }
 
 async function saveRecruit() {
@@ -118,8 +128,8 @@ onMounted(load)
   <div>
     <h2>热点建议 · 预测→下注→结算</h2>
     <p class="muted">
-      推送里的每条建议在此回看;系统会**自动从发文数据识别**建议是否被执行(发文必有盘链/标题命中),无需手动标记。【已发】按钮仅作手动纠正。
-      结算 = 按盘链归因发文 → 盘链全网扩散增量(免费信号);拉新总账每周从夸克官方后台抄一次。
+      系统根据发文记录自动标记「已发」，也可手动纠正。已发且带链接的建议每天 22:04 自动结算。
+      <b>引用作者</b>统计监测范围内后续引用同一资源的其他作者，每位作者只计一次。实际转存量和拉新量无法从这个数推算。
     </p>
     <details class="muted" style="margin:8px 0;font-size:13px">
       <summary>📖 如何利用一条热点建议(五步法)</summary>
@@ -128,21 +138,23 @@ onMounted(load)
         <li><b>标题带热词</b>:标题里放建议的关键词(用户搜的就是它),再叠"免费领/打包/持续更新"钩子。</li>
         <li><b>发对渠道</b>:公众号文末挂夸克转存链;同热点多号同发能触发「资源共振」加权。</li>
         <li><b>等系统归因</b>:发出去之后什么都不用做——监听会自动发现你的发文并结算;【已发】按钮只在系统没认出来时手动补标。</li>
-        <li><b>看结算复盘</b>:结算列显示该文盘链被全网转存的扩散增量;连续为 0 的热点形态下次少跟,高倍数的加码。</li>
+        <li><b>看结算复盘</b>。待结算表示尚无结果，0 人表示暂未观察到其他作者引用。标有「旧口径」的历史值仅供回看。</li>
       </ol>
     </details>
     <p v-if="msg" :style="{ color: msg.includes('完成') || msg.includes('已记录') ? '#080' : '#c00' }">{{ msg }}</p>
 
     <div style="margin:10px 0">
       <button @click="onlyActed = !onlyActed">{{ onlyActed ? '显示全部' : '只看已发' }}</button>
-      <button @click="settle" style="margin-left:8px">手动结算一次</button>
+      <button @click="settle" :disabled="settling || loading" style="margin-left:8px">
+        {{ settling ? '结算中…' : '手动结算一次' }}
+      </button>
       <button @click="load" style="margin-left:8px">刷新</button>
     </div>
 
     <table style="margin-top:8px">
       <thead><tr>
         <th>#</th><th>热点</th><th>类型</th><th>涨幅</th><th>平台</th><th>机会分</th>
-        <th>资源/方案</th><th>文案</th><th>已发</th><th>盘链扩散</th><th>建议时间</th>
+        <th>资源/方案</th><th>文案</th><th>已发</th><th>引用作者</th><th>建议时间</th>
       </tr></thead>
       <tbody>
         <tr v-for="s in shown" :key="s.id">
@@ -168,10 +180,12 @@ onMounted(load)
               {{ s.acted ? '✓已发' : '标记已发' }}
             </button>
           </td>
-          <td>{{ s.acted ? '+' + s.repost_gain : '—' }}</td>
+          <td style="white-space:nowrap">{{ referenceLabel(s) }}</td>
           <td class="muted" style="font-size:12px">{{ fmt(s.created_at) }}</td>
         </tr>
-        <tr v-if="!shown.length && !loading"><td colspan="10" class="muted">暂无建议(Agent 每日 9:10/15:10/21:10 产出)</td></tr>
+        <tr v-if="!shown.length && !loading">
+          <td colspan="11" class="muted">{{ onlyActed ? '暂无已发建议' : '暂无建议' }}</td>
+        </tr>
       </tbody>
     </table>
 

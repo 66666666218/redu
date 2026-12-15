@@ -65,6 +65,26 @@ class TestMigrateRuns:
         dbmod._migrate()          # 不抛就算过;抛了说明引用/语法坏了
         eng.dispose()
 
+    def test_repost_version_migration_preserves_history(self, monkeypatch) -> None:
+        from sqlalchemy import create_engine, text
+
+        import app.db.database as dbmod
+
+        eng = create_engine("sqlite://")
+        monkeypatch.setattr(dbmod, "get_engine", lambda: eng)
+        with eng.begin() as conn:
+            conn.execute(text("CREATE TABLE hotspot_suggestions (id INTEGER PRIMARY KEY, repost_gain INTEGER)"))
+            conn.execute(text("INSERT INTO hotspot_suggestions VALUES (1, 37)"))
+        dbmod._migrate()
+        with eng.begin() as conn:
+            assert conn.execute(text("SELECT repost_gain, repost_version FROM hotspot_suggestions")).one() == (37, 1)
+            conn.execute(text("INSERT INTO hotspot_suggestions (id, repost_gain, repost_version) VALUES (2, 0, 2)"))
+        dbmod._migrate()
+        with eng.connect() as conn:
+            assert conn.execute(text("SELECT repost_gain, repost_version FROM hotspot_suggestions ORDER BY id")).all() == [
+                (37, 1), (0, 2)]
+        eng.dispose()
+
     def test_缺列能被补上(self, tmp_path, monkeypatch) -> None:
         """反向:先建一张**缺列**的表,跑完 `_migrate` 该列要出现。"""
         from sqlalchemy import create_engine, inspect, text

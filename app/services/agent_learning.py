@@ -4,7 +4,7 @@
   ① 推送**送达成功**时,把该词当时的信号分解落进 `agent_pushes`
      (2026-11-28 起;此前只存在 `AgentStage.parts`,会被下一轮原地覆盖)
   ② 每日回测:对"2 天前推送的苗头"检查后续
-     - **优先用结算标签**:同名建议已结算 ⇒ 命中 = `repost_gain > 0`(资源真被传播);
+     - **优先用结算标签**:同名建议按现行口径结算 ⇒ 命中 = `repost_gain > 0`(监测到其他作者引用);
      - 没有结算 ⇒ 退回热度标签:增长 ≥50% 算命中。
   ③ 累计 ≥10 个样本、且某信号自己的样本 ≥5 后,按命中率调它的权重(在线学习)
      权重调整幅度限制在 ±30% 以内,避免小样本抖动
@@ -157,7 +157,7 @@ def _settlements(db: Session, user_id: int) -> dict[str, list[tuple[datetime, in
     results: dict[str, list[tuple[datetime, int]]] = {}
     for keyword, ts, gain in db.execute(select(
             HotspotSuggestion.keyword, HotspotSuggestion.settled_at, HotspotSuggestion.repost_gain
-    ).where(HotspotSuggestion.user_id == user_id, HotspotSuggestion.settled_at.isnot(None))):
+    ).where(HotspotSuggestion.user_id == user_id, HotspotSuggestion.has_current_settlement)):
         results.setdefault(_norm(keyword or ""), []).append((ts, int(gain or 0)))
     return results
 

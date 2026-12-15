@@ -2025,6 +2025,7 @@ def settle_suggestions(db: Session, user_id: int) -> dict:
         sug.article_id = art.id
         repost = _count_references(db, user_id, art, baseline, aliases | {sug.link})
         sug.repost_gain = repost
+        sug.repost_version = HotspotSuggestion.REPOST_VERSION
         # **reads_gain 复活**(2026-10-04):阅读数 × 30%(公众号第一原则,走 conversion)。
         # ⚠️ `read_num <= 0` 保持原值不动 —— 0 是"这一轮没采到"(列表额度轮转),
         #    不是"没人读";写成 0 会让"没采样"和"热度为零"混成一样(本仓的老毛病)。
@@ -2069,14 +2070,14 @@ def settle_suggestions(db: Session, user_id: int) -> dict:
     # 按品类聚合"哪类真赚"(P1 转化回流,2026-10-01):repost_gain 是盘链扩散的代理指标,
     # 聚合后给运营看"该往哪个品类加码",也是未来自动调 PROVEN_CATEGORIES 权重的数据源。
     # 2026-10-04 起再加一列 **reads_gain**(阅读数×30% 的预估拉新量)—— 与 repost_gain
-    # **并列**而不是替代:一个是"资源配置被疯转",一个是"预估触达",口径不同、互相印证。
+    # 引用作者数与预估拉新量独立汇总。旧口径仍计入已发数，重算后才进入效果统计。
     #: ⚠️ `by_cat` 只含**带链**的 match 行(有结算信号才有"哪类真赚");无链那批进 `by_kind`。
     by_cat: dict[str, dict] = {}
     by_kind: dict[str, dict] = {"match": {"acted": 0, "settled": 0},
                                 "llm": {"acted": 0, "settled": 0},
                                 "fallback": {"acted": 0, "settled": 0}}
     for sug in rows:
-        if sug.article_id is None:
+        if sug.article_id is None or not sug.has_current_settlement:
             continue
         cat = (sug.category or "未分类")[:16]
         e = by_cat.setdefault(cat, {"n": 0, "repost_gain": 0, "reads_gain": 0})
@@ -2089,7 +2090,7 @@ def settle_suggestions(db: Session, user_id: int) -> dict:
         k = str(sug.kind or "llm")
         e = by_kind.setdefault(k, {"acted": 0, "settled": 0})
         e["acted"] += 1
-        if sug.settled_at is not None:
+        if sug.has_current_settlement:
             e["settled"] += 1
     return {"status": "ok", "acted_with_link": len(rows), "settled": settled,
             "attributed": attributed, "auto_acted": auto, "by_category": by_cat,

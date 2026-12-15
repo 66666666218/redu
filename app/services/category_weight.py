@@ -14,7 +14,7 @@
   ⒝ **倍数有上下限**(`LO..HI`):一次调太猛会让整个选题被单一品类带偏。
   ⒞ **无数据 = 空 dict**:公式与今天**完全一致**(向后兼容,不需要迁移)。
 
-⚠️ 口径混用要说清:`repost_gain` 是"资源配置被疯转"(全网扩散),
+当前口径的 `repost_gain` 统计监测范围内的其他引用作者数，
 `reads_gain` 是"预估触达"。**两者不是一回事**,所以这里用**两条独立的依据**
 (`reposts` / `reads`)算两个倍数,谁都没数据就退回 1.0 —— 而不是把它们加在一起
 (加在一起等于把两个量纲不同的数相加,那是本仓反复讲过的"数字会骗人")。
@@ -67,7 +67,7 @@ def multipliers(db: Session, user_id: int, days: int = 60) -> dict[str, dict]:
                func.sum(HotspotSuggestion.reads_gain),
                func.sum(HotspotSuggestion.repost_gain))
         .where(HotspotSuggestion.user_id == user_id,
-               HotspotSuggestion.settled_at.is_not(None),
+               HotspotSuggestion.has_current_settlement,
                HotspotSuggestion.settled_at >= since)
         .group_by(HotspotSuggestion.category)).all()
     cats = [(str(c or "未分类"), int(n or 0), float(rg or 0), float(rp or 0))

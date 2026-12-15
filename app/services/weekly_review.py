@@ -49,7 +49,8 @@ def build_weekly_review(session: Session, user_id: int, days: int = 7) -> str:
         HotspotSuggestion.user_id == user_id,
         HotspotSuggestion.created_at >= since)).all()
     acted = [s for s in sugs if s.acted]
-    settled = [s for s in acted if s.settled_at is not None]
+    settled = [s for s in acted if s.has_current_settlement]
+    legacy = sum(1 for s in acted if s.settled_at is not None and s.repost_version == 1)
     gains = [int(s.repost_gain or 0) for s in settled]
     lines.append("【执行概况】")
     #: ⚠️ **全零要说清是哪种零**(2026-11-30,与 `settle_suggestions` 的 label_health 同判据):
@@ -68,18 +69,20 @@ def build_weekly_review(session: Session, user_id: int, days: int = 7) -> str:
             _links7 = 0
         if _links7 >= 50:
             lines.append(f"⚠️ 本周 {len(settled)} 条已结算**全为 0**,"
-                         f"但近 7 天全网新增盘链 {_links7} 条 ⇒ 先查归因(旧文章/基线),"
+                         f"但近 7 天监测到新增盘链 {_links7} 条 ⇒ 先查归因(旧文章/基线),"
                          "别把「归因坏了」当成「没有扩散」")
-    avg = f",平均扩散 +{sum(gains)/len(gains):.1f}" if gains else ""
+    avg = f"，每条平均有 {sum(gains)/len(gains):.1f} 位引用作者" if gains else ""
     lines.append(f"建议 {len(sugs)} 条 · 已发 {len(acted)} 条 · 已结算 {len(settled)} 条{avg}")
 
+    if legacy:
+        lines.append(f"旧口径 {legacy} 条，计入已发，未纳入本周扩散统计。")
     top = sorted(settled, key=lambda s: -(s.repost_gain or 0))[:5]
     if top:
-        lines.append(nl + "【本周扩散榜】(发过的哪条真有效)")
+        lines.append(nl + "【本周扩散榜】按后续引用作者数排序")
         for i, s in enumerate(top, 1):
-            lines.append(f"  {i}. {str(s.keyword)[:22]} → 盘链扩散 +{int(s.repost_gain or 0)}")
+            lines.append(f"  {i}. {str(s.keyword)[:22]} → {int(s.repost_gain or 0)} 位引用作者")
     else:
-        lines.append(nl + "【本周扩散榜】暂无结算样本(发文后系统自动归因,次日 22:00 结算)")
+        lines.append(nl + "【本周扩散榜】暂无新版结算样本（带链建议每天 22:04 自动结算）")
 
     # ② 同行共振金矿(对标侧,有粒度)
     hot = resonance_resources(session, user_id, days=days, min_accounts=2, limit=8)
@@ -122,16 +125,16 @@ def build_weekly_review(session: Session, user_id: int, days: int = 7) -> str:
             lines.append(f"  · {len(zero)} 条已发建议扩散为 0——同形态下次降权观察")
     if not hot and not settled:
         lines.append("  · 本周样本少:先按「热点建议」页执行几条,系统自会积累复盘数据")
-    lines.append(nl + "(口径:扩散=盘链全网转存增量;金矿=多号同发验证;全自动,无需人工录入)")
+    lines.append(nl + "扩散按监测范围内后续引用同一资源的其他作者去重统计，无法据此推算实际转存量。")
     # ⑤ **一句话结论放顶部**(2026-10-03 用户口径:"推送是为了用户更好总结")。
     # 周报本身就是总结,但**结论埋在最下面第四节** —— 提到标题下,一眼就能拿去用/转述。
     bits: list[str] = []
-    if top:
-        bits.append(f"扩散最好的是「{str(top[0].keyword or '')[:14]}」+{int(top[0].repost_gain or 0)}")
+    if top and top[0].repost_gain:
+        bits.append(f"「{str(top[0].keyword or '')[:14]}」的引用作者最多，共 {int(top[0].repost_gain)} 人")
     elif settled:
-        bits.append("已发建议本周扩散都为 0")
+        bits.append("本周已结算建议暂未监测到其他作者引用")
     else:
-        bits.append("本周还没有结算样本")
+        bits.append("本周还没有新版结算样本")
     if hot:
         t0 = str((hot[0]["titles"] or [""])[0])[:14]
         unt = [r for r in hot if not r["my_link"]]
