@@ -33,7 +33,7 @@ def main(argv: list[str] | None = None) -> int:
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--sqlite", type=Path, help="已有的 SQLite 备份文件")
     target.add_argument("--mysql-env", help="保存 MySQL 只读连接串的环境变量名")
-    parser.add_argument("--limit", type=int, default=5, help="每类最多展示的样例组数，默认 5")
+    parser.add_argument("--limit", type=int, default=5, help="每类冲突或异常最多展示的样例数，默认 5，传 0 只看计数")
     args = parser.parse_args(argv)
     if args.limit < 0:
         parser.error("--limit 不能小于 0")
