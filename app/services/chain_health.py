@@ -1668,7 +1668,7 @@ def render(sections: list[tuple[str, list[dict]]]) -> str:
 
 
 def check_job_liveness(db) -> list[dict]:
-    """⑤ **作业落实性**:注册的作业 vs 真实心跳 —— "该跑没跑"要自己说出来(2026-10-07)。
+    """⑤ 按本实例应运行的作业核对真实心跳。
 
     ⚠️ **为什么必须加这一条**:2026-10-07 实测,公众号监听轮**从 10-06 20:02 起 30 小时
     一轮没跑**(应用全程在线、别的作业照跑),而**没有任何一处告警** ——
@@ -1684,17 +1684,16 @@ def check_job_liveness(db) -> list[dict]:
 
     try:
         r = audit(db)
-    except Exception as exc:  # noqa: BLE001 - 对账自己挂了也要说出来,别让整份体检断掉
-        logger.exception("作业落实性对账失败")
+    except Exception as exc:  # noqa: BLE001 - 隔离单项体检故障，报告仅展示异常类别
+        logger.error("作业落实性对账失败（%s）", type(exc).__name__)
         return [{"name": "作业落实性", "level": YELLOW,
-                 "detail": f"对账本身失败:{type(exc).__name__}: {str(exc)[:120]}"}]
+                 "detail": f"对账本身失败（{type(exc).__name__}），请检查调度配置与心跳表"}]
 
     n_jobs = len(r["jobs"])
     if r["baseline"] is None:
         # 心跳机制刚上线/新库:没有基线时"没记录"分不出真假,别报红(那会是一次假问题)
         return [{"name": "作业落实性", "level": YELLOW,
-                 "detail": f"共 {n_jobs} 个作业注册;**心跳表还没有基线**(机制刚上线或新库),"
-                           f"本次不判'从没跑过'"}]
+                 "detail": f"本实例预期 {n_jobs} 个作业，尚无执行基线，请核对调度器是否已启动"}]
 
     # **最慢的几个作业** —— 排期错峰时要的是"谁真的占着库",不是"谁看着重"。
     # ⚠️ 这条在 2026-10-07 加时长采集之前**根本量不出来**(全仓没有作业时长,
@@ -1702,21 +1701,21 @@ def check_job_liveness(db) -> list[dict]:
     slow = sorted(((b.last_duration_ms, jid) for jid, b in r["beats"].items()
                    if getattr(b, "last_duration_ms", None)),
                   reverse=True)[:3]
-    slow_txt = ("" if not slow else
-                ";最慢:" + "、".join(f"{jid} {ms / 1000:.1f}s" for ms, jid in slow))
+    slow_txt = "" if not slow else "。耗时最慢的作业为 " + "、".join(f"{jid} {ms / 1000:.1f}s" for ms, jid in slow)
 
     if not r["never"] and not r["stale"]:
+        waiting = len(r["not_yet"])
         return [{"name": "作业落实性", "level": GREEN,
-                 "detail": f"共 {n_jobs} 个作业,全部有心跳且间隔正常{slow_txt}"}]
+                 "detail": f"本实例预期 {n_jobs} 个作业，{n_jobs - waiting} 个已有执行记录，"
+                           f"{waiting} 个未到首次触发时间，未发现超期{slow_txt}"}]
 
     items: list[dict] = []
     if slow_txt:
-        items.append({"name": "作业落实性", "level": GREEN, "detail": slow_txt.lstrip(";")})
+        items.append({"name": "作业落实性", "level": GREEN, "detail": slow_txt.lstrip("。")})
     if r["never"]:
         items.append({"name": "作业落实性", "level": RED,
-                      "detail": f"**注册了却从没执行过**({len(r['never'])} 个):"
-                                f"{'、'.join(r['never'])} —— 注册成功 ≠ 跑过,"
-                                f"查 trigger / 是否被角色挡下 / 是否每次都提前 return"})
+                      "detail": f"**已到期但没有执行记录**（{len(r['never'])} 个）"
+                                f"{'、'.join(r['never'])}。请核对作业注册、调度进程和心跳写入"})
     for s in r["stale"]:
         over_h = s["over_s"] / 3600
         expect_h = s["expect_s"] / 3600
@@ -2012,7 +2011,7 @@ def collect_sections(db, settings=None) -> list[tuple[str, list[dict]]]:
              #: 连续 9 天 failed 却零告警。判据见 `check_streak_failures` 头注。
              + check_streak_failures(db)),
             # ⑤ **"该跑没跑"** —— 与"跑了但没产出"是两个层次的事,分开报(2026-10-07)。
-            ("作业落实性(注册的 vs 真跑的)", check_job_liveness(db))]
+            ("作业落实性（预期排期与执行记录）", check_job_liveness(db))]
 
 
 def chain_report_tick(settings=None) -> int:

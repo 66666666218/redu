@@ -480,6 +480,11 @@ def job_specs() -> list[JobSpec]:
     return specs
 
 
+def expected_jobs() -> list[JobSpec]:
+    """返回本实例应注册的作业。只读体检与实际注册共用同一份清单和角色判定。"""
+    return [spec for spec in job_specs() if _role_allows(spec.role)]
+
+
 def build_jobs(scheduler: BaseScheduler) -> None:
     """供 API 内嵌调度和独立调度进程共用。"""
     for spec in job_specs():

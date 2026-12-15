@@ -130,7 +130,7 @@ def test_配了WeRSS就真去探它(monkeypatch) -> None:
     assert row["level"] == GREEN and "HTTP 200" in row["detail"]
 
 
-def test_remote_side_chain_is_not_flagged_red_locally(session) -> None:
+def test_remote_side_chain_is_not_flagged_red_locally(session, settings) -> None:
     """★ **远程侧的链不能按本地标准判红**(2026-10-05 补)。
 
     两库独立 —— 本机**本来就查不到**远程作业的运行记录,报红就是**误报**。
@@ -139,7 +139,8 @@ def test_remote_side_chain_is_not_flagged_red_locally(session) -> None:
     """
     from app.services import chain_health as ch
 
-    rows = ch.check_chains(session, days=3)
+    settings.scheduler_role = "wechat"
+    rows = ch.check_chains(session, days=3, settings=settings)
     agent = [r for r in rows if "Agent" in r["name"]]
     assert agent, "热点选题 Agent 应在体检表里"
     assert agent[0]["level"] != ch.RED, "远程侧不该判红"
@@ -186,7 +187,7 @@ def test_归属侧上下文的链_跑在本实例时按本地判(session) -> Non
     assert "要查它得登录远程" in row_b["detail"], row_b
 
 
-def test_远程侧那条链_本机留着化石记录也不许按本地标准判(session) -> None:
+def test_远程侧那条链_本机留着化石记录也不许按本地标准判(session, settings) -> None:
     """★★ **2026-10-16 修**:原实现只在「**一条记录都没有**」时才走"跑在远程"那支 ——
     而本机往往留着**化石**。
 
@@ -208,7 +209,8 @@ def test_远程侧那条链_本机留着化石记录也不许按本地标准判(
                           detail="试8 成功0 失败2;主因:口令喂入失败:客机里没装 ADBKeyboard",
                           started_at=datetime.now() - timedelta(hours=141)))
     session.commit()
-    row = [r for r in ch.check_chains(session, days=3) if "夸克口令" in r["name"]][0]
+    settings.scheduler_role = "wechat"
+    row = [r for r in ch.check_chains(session, days=3, settings=settings) if "夸克口令" in r["name"]][0]
     assert row["level"] == ch.YELLOW, f"远程侧照旧是黄,但不该按本地陈旧度判:{row}"
     assert "远程" in row["detail"], f"要说清它跑在远程,别拿化石当证据:{row['detail']}"
     assert "ADBKeyboard" not in row["detail"], (
@@ -546,14 +548,16 @@ class Test低频作业连续失败:
         self._run(session, "pan_self_check", "failed", hours_ago=1)
         assert check_streak_failures(session) == []
 
-    def test_接进了体检报告(self, session) -> None:
+    def test_接进了体检报告(self, session, monkeypatch: pytest.MonkeyPatch) -> None:
         """算得出但没接进 `collect_sections` = 没做(报告里永远看不到)。"""
         from app.services.chain_health import collect_sections
 
         for d in (1, 25):
             self._run(session, "pan_self_check", "failed", hours_ago=d,
                       detail="[error] 盘容量: 夸克池所有号 ≥99%")
-        #: ⚠️ 只跑"产出"那一节:其它节要探网络/容器,不是这条测试要验的
+        # 保留真实的产出和作业对账。其他章节可能访问外部服务或枚举宿主机进程。
+        for name in ("check_dependencies", "check_leaked_browsers", "check_credentials", "check_list_sources"):
+            monkeypatch.setattr(f"app.services.chain_health.{name}", lambda *args: [])
         from app.services.chain_health import check_streak_failures as f
         assert f(session), "前置条件没满足:本该抓到"
         got = collect_sections(session)

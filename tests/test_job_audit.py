@@ -1,0 +1,147 @@
+"""实际作业清单、链路体检和命令行均只能读取已有心跳。"""
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest.mock import MagicMock, Mock
+
+import pytest
+from sqlalchemy import create_engine, event, select
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.db.models import JobHeartbeat
+from app.services import chain_health, job_liveness, scheduler
+from config.settings import Settings
+
+
+@pytest.fixture
+def db(monkeypatch: pytest.MonkeyPatch, settings: Settings) -> Iterator[Session]:
+    engine = create_engine("sqlite://")
+    JobHeartbeat.__table__.create(engine)
+    monkeypatch.setattr("config.settings.get_settings", lambda: settings)
+    monkeypatch.setattr(scheduler, "get_settings", lambda: settings)
+    monkeypatch.setattr("app.db.database.get_session_local", lambda: sessionmaker(bind=engine))
+    with Session(engine) as session:
+        yield session
+    engine.dispose()
+
+
+@pytest.mark.parametrize(("role", "count"), [("all", 64), ("wechat", 48), ("hotspot", 28)])
+def test_audit_never_registers_jobs(db: Session, settings: Settings, role: str, count: int,
+                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    settings.scheduler_role = role
+    factory = Mock(return_value=sessionmaker(bind=db.get_bind()))
+    monkeypatch.setattr("app.db.database.get_session_local", factory)
+    report = job_liveness.audit(db)
+    assert len(report["jobs"]) == count
+    assert {j.id for j in report["jobs"]} == {
+        s.id for s in scheduler.job_specs() if role == "all" or s.role in {role, "both"}}
+    assert db.scalars(select(JobHeartbeat)).all() == []
+    factory.assert_not_called()
+    assert report["baseline"] is None and len(report["never"]) == count
+    assert chain_health.check_job_liveness(db)[0]["level"] == chain_health.YELLOW
+    factory.assert_not_called()
+
+
+def test_audit_distinguishes_missing_from_not_yet_due(db: Session, settings: Settings) -> None:
+    settings.scheduler_role = "wechat"
+    # 以宿主本地的无时区时间记录心跳，排期按上海时间。周一 10:15 已到，10:40 未到。
+    settings.disk_guard_cron = "40 10 * * *"
+    now = datetime(2026, 12, 14, 2, 16, tzinfo=UTC).astimezone().replace(tzinfo=None)
+    baseline = now - timedelta(minutes=10)
+    db.add_all([JobHeartbeat(job_id="collect_tick", last_run_at=baseline),
+                JobHeartbeat(job_id="recruit_reminder", first_seen_at=baseline),
+                JobHeartbeat(job_id="hot_source", last_run_at=baseline - timedelta(days=9), last_duration_ms=10000)])
+    db.commit()
+    statements: list[str] = []
+    event.listen(db.get_bind(), "before_cursor_execute", lambda conn, cursor, sql, *args: statements.append(sql))
+    pending = JobHeartbeat(job_id="unrelated_pending")
+    db.add(pending)
+    for _ in range(2):
+        result = job_liveness.audit(db, now=now)
+        assert "chain_ordering" in result["never"]
+        assert {"disk_guard", "recruit_reminder"} <= set(result["not_yet"])
+        assert result["baseline"] == baseline
+        assert set(result["beats"]) == {"collect_tick", "recruit_reminder"}
+    assert pending in db.new
+    assert all(sql.lstrip().upper().startswith(("SELECT", "PRAGMA")) for sql in statements)
+    assert len([s for s in statements if s.startswith("SELECT")]) == 2
+
+
+def test_failed_audit_reports_error_without_database_text(db: Session, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(job_liveness, "audit", Mock(side_effect=RuntimeError("内部连接详情")))
+    item = chain_health.check_job_liveness(db)[0]
+    assert item["level"] == chain_health.YELLOW
+    assert "对账本身失败" in item["detail"] and "内部连接详情" not in item["detail"]
+
+
+def test_cli_can_read_legacy_table_without_migration(tmp_path: Path, settings: Settings,
+                                                       monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    from scripts.job_liveness import main
+
+    path = tmp_path / "心跳 #1.db"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.executescript("""
+            CREATE TABLE job_heartbeats (job_id TEXT PRIMARY KEY, last_run_at DATETIME, run_count INT, error_count INT);
+            INSERT INTO job_heartbeats VALUES ('collect_tick', '2025-01-01 08:00:00', 11, 2);
+        """)
+    before = path.read_bytes()
+    settings.scheduler_role = "hotspot"
+    settings.database_url = f"sqlite:///{path}"
+    monkeypatch.setattr("config.settings.get_settings", lambda: settings)
+    monkeypatch.setattr(scheduler, "get_settings", lambda: settings)
+    assert main([]) == 0
+    assert main(["--strict"]) == 1
+    out = capsys.readouterr().out
+    assert "collect_tick" in out and "01-01 08:00" in out
+    assert "wechat_collect_tick" not in out
+    assert path.read_bytes() == before
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == [("job_heartbeats",)]
+
+
+def test_cli_missing_file_and_table_return_incomplete(tmp_path: Path, settings: Settings,
+                                                        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    from scripts.job_liveness import main
+
+    path = tmp_path / "不存在.db"
+    settings.database_url = f"sqlite:///{path}"
+    monkeypatch.setattr("config.settings.get_settings", lambda: settings)
+    assert main([]) == 2
+    assert not path.exists()
+    path.touch()
+    assert main(["--strict"]) == 2
+    assert not path.read_bytes()
+    err = capsys.readouterr().err
+    assert "未完成" in err and str(path) not in err
+
+
+def test_audit_keeps_pending_and_finished_jobs_separate(db: Session, monkeypatch: pytest.MonkeyPatch) -> None:
+    now = datetime(2026, 12, 14, 2, 16, tzinfo=UTC)
+    local = now.astimezone().replace(tzinfo=None)
+    db.add_all([JobHeartbeat(job_id="collect_tick", last_run_at=local),
+                JobHeartbeat(job_id="chain_ordering", first_seen_at=local)])
+    db.commit()
+    jobs = [s for s in scheduler.job_specs() if s.id in {"collect_tick", "chain_ordering"}]
+    monkeypatch.setattr(scheduler, "expected_jobs", lambda: jobs)
+    report = job_liveness.audit(db, now=now)
+    assert report["not_yet"] == ["chain_ordering"] and not report["never"] and not report["stale"]
+    monkeypatch.setattr(job_liveness, "audit", lambda db: report)
+    item = chain_health.check_job_liveness(db)[0]
+    assert item["level"] == chain_health.GREEN
+    assert "1 个已有执行记录" in item["detail"] and "1 个未到首次触发时间" in item["detail"]
+
+
+def test_mysql_audit_starts_read_only_transaction_and_closes_on_failure() -> None:
+    from app.db.readonly import read_only_connection
+
+    engine = MagicMock()
+    engine.dialect.name = "mysql"
+    with pytest.raises(RuntimeError, match="模拟查询失败"), read_only_connection(engine) as conn:
+        conn.exec_driver_sql.assert_called_once_with("START TRANSACTION READ ONLY")
+        raise RuntimeError("模拟查询失败")
+    engine.connect.return_value.__exit__.assert_called_once()
+    engine.dispose.assert_called_once()

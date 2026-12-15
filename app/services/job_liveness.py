@@ -1,5 +1,4 @@
-# -*- coding: utf-8 -*-
-"""作业落实性:**注册的作业** vs **真实心跳**(2026-10-04 建,2026-10-07 提到服务层并接进体检)。
+"""核对当前实例预期的作业和真实心跳。
 
 ## 它要回答的那一件事
 "配置说这个作业每天跑" 与 "它实际跑没跑" 之间,**必须能自动对照**。
@@ -26,11 +25,37 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Protocol, TypedDict
 
-from app.utils import get_logger
+from sqlalchemy.orm import Session
 
-logger = get_logger(__name__)
+from app.db.heartbeat_repository import HeartbeatSnapshot, read_heartbeats
+
+
+class ScheduledJob(Protocol):
+    @property
+    def id(self) -> str: ...
+
+    @property
+    def trigger(self) -> Any: ...
+
+
+class StaleJob(TypedDict):
+    job_id: str
+    last_run_at: datetime
+    expect_s: float
+    over_s: float
+
+
+class AuditReport(TypedDict):
+    jobs: list[ScheduledJob]
+    beats: dict[str, HeartbeatSnapshot]
+    never: list[str]
+    not_yet: list[str]
+    stale: list[StaleJob]
+    baseline: datetime | None
+    now: datetime
+
 
 #: 超期倍数:实际间隔 > 期望间隔 × 这个数 ⇒ 判"执行间隔远超预期"。
 #: 取 3 而不是 1.5 —— 告警变噪音就没人看了(见 `_interval_seconds` 的注释),宁可晚一轮。
@@ -87,7 +112,7 @@ def trigger_interval_seconds(trigger: Any) -> float | None:
     return None
 
 
-def classify_missing(jobs: list, beats: dict, now: datetime,
+def classify_missing(jobs: list[ScheduledJob], beats: dict[str, HeartbeatSnapshot], now: datetime,
                      baseline: datetime | None) -> tuple[list[str], list[str]]:
     """把**没有心跳**的作业分成两类,别把"还没到点"报成"从没跑过"。返回 `(真·漏跑, 还没到点)`。
 
@@ -130,33 +155,25 @@ def should_have_fired(trigger: Any, since: datetime, now: datetime) -> bool:
         return True
 
 
-def audit(session, scheduler: Any | None = None, now: datetime | None = None) -> dict:
-    """跑一遍对账。返回 `{"jobs", "never", "not_yet", "stale", "baseline"}`。
+def audit(session: Session, scheduler: Any | None = None, now: datetime | None = None) -> AuditReport:
+    """只读核对本实例的排期与实际执行记录。注入调度器时检查其已注册作业。"""
+    from app.services.scheduler import expected_jobs
 
-    `scheduler` 不传就自己按当前角色建一个(**只建不启动**,只为读 trigger);
-    传了就用调用方的(测试可注入)。
-    """
-    from sqlalchemy import select
-
-    from app.db.models import JobHeartbeat
-
-    if scheduler is None:
-        from apscheduler.schedulers.background import BackgroundScheduler
-
-        from app.services.scheduler import build_jobs
-
-        scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
-        build_jobs(scheduler)
-    beats = {b.job_id: b for b in session.scalars(select(JobHeartbeat)).all()}
-    now = now or datetime.now()
+    candidates = expected_jobs() if scheduler is None else scheduler.get_jobs()
+    jobs: list[ScheduledJob] = sorted(candidates, key=lambda j: j.id)
+    beats = read_heartbeats(session, [j.id for j in jobs])
+    # 存量心跳按宿主本地时间存为无时区日期。统一后再计算已过秒数。
+    now = now or datetime.now().astimezone()
+    if now.tzinfo is not None:
+        now = now.astimezone().replace(tzinfo=None)
     baseline = min((b.last_run_at for b in beats.values() if b.last_run_at), default=None)
-
-    jobs = sorted(scheduler.get_jobs(), key=lambda x: x.id)
-    stale: list[dict] = []
+    stale: list[StaleJob] = []
     for j in jobs:
         b = beats.get(j.id)
+        if b is None or b.last_run_at is None:
+            continue
         iv = trigger_interval_seconds(j.trigger)
-        if b is None or iv is None or b.last_run_at is None:
+        if iv is None:
             continue
         over = (now - b.last_run_at).total_seconds()
         if over > iv * STALE_FACTOR:
