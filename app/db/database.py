@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import threading
 import time
 import traceback
@@ -15,8 +16,8 @@ from collections.abc import Callable, Generator
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
-from config.settings import get_settings
 from app.utils import get_logger
+from config.settings import get_settings
 
 logger = get_logger(__name__)
 
@@ -37,72 +38,62 @@ _SELF_FRAME = os.path.join("app", "db", "database.py")
 WRITE_TX_WARN_SEC = 20.0
 
 
-def commit_with_lock_report(session, what: str = "", retries: int = 1,
+def _requires_redo(session: Session) -> bool:
+    """已 flush 的 ORM 写入和直接执行的 SQL 均可能只剩一个活动事务。"""
+    active = getattr(session, "in_transaction", None)
+    return bool((callable(active) and active()) or getattr(session, "new", ()) or getattr(session, "dirty", ())
+                or getattr(session, "deleted", ()))
+
+
+def _sqlite_busy(exc: Exception) -> bool:
+    """优先识别 SQLite 错误码，避免 SQL 参数中出现同名文字时误判。"""
+    original = getattr(exc, "orig", exc)
+    code = getattr(original, "sqlite_errorcode", None)
+    if isinstance(code, int):
+        return (code & 0xFF) == sqlite3.SQLITE_BUSY
+    return "database is locked" in str(original).lower()
+
+
+def commit_with_lock_report(session: Session, what: str = "", retries: int = 1,
                             redo: Callable[[], None] | None = None) -> bool:
-    """提交;撞锁时**量出等了多久**、报现场,并**重试一次**。返回是否成功。
+    """记录 SQLite 锁等待时长。有事务时只允许通过 redo 重建整批数据库写入。
 
-    ⚠️⚠️ **为什么要量"等了多久"**(2026-10-09):这能一刀切开两种完全不同的真因 ——
-
-    | 等的时间 | 含义 | 修法 |
-    |---|---|---|
-    | ≈ `busy_timeout`(30s) | 持有者**真抱着 30 秒** | 去把那个长持有者找出来 |
-    | **几乎立刻返回** | 是 SQLite **不遵守 busy handler** 的那类锁(`BUSY_SNAPSHOT` / `-shm`) | 持有者只需抱一瞬 ⇒ **看门狗看不到它正是必然** ⇒ 修法是**重试** |
-
-    我们一直只看到"撞锁了",**没人量过这个数** —— 于是三次都在猜"谁抱了那么久",
-    而看门狗(阈值 20 秒)一次都没响,自相矛盾了一整天。
-
-    **重试为什么是合理的、不是掩盖**:这类锁是**事务级的瞬时冲突**,换一个新事务通常就能过
-    (重试后仍失败会照实往上抛)。**日志里会明写"重试成功/仍失败"**,不会把问题藏起来。
-
-    ★★★ **`redo` 不是可选项,而是「重试」能否成立的先决条件**(2026-10-21)。
-    `rollback()` 会**丢弃待提交的写** —— 原来这里 rollback 完直接再 commit,
-    遇到"有待写"的会话时**什么都没提交,却打印「重试提交成功」**(静默假成功,
-    本仓[[silent-failure-is-fake-success]]那一族)。现在的规则:
-
-      · 传了 `redo`:回滚后调它把待写**重新做一遍**,再提交;
-      · 没传、且会话**确实有待写**(new/dirty/deleted):**不重试**,照实抛 ——
-        宁可让调用方看见失败,也不许报一个空提交的成功;
-      · 没传、也没有待写:重试是安全的(只是重新提交一个空事务)。
+    commit 内部的 flush 失败后，SQLAlchemy 可能已经清空 new、dirty 和 deleted。
+    在提交前记录事务状态。每次重试先回滚，等候后再执行 redo，避免持锁休眠。
     """
-    import time as _t
-
-    _first_wait = 0.0
+    first_wait = 0.0
     for attempt in range(retries + 1):
-        t0 = _t.monotonic()
+        needs_redo = _requires_redo(session)
+        start = time.monotonic()
         try:
+            if attempt and redo is not None:
+                redo()
+                if isinstance(session, Session) and not session.in_transaction():
+                    raise RuntimeError("重试回调未重建待提交事务")
             session.commit()
-            if attempt:
-                logger.warning("SQLite 撞锁后**重试第 %d 次提交成功**(首次等了 %.2fs)%s",
-                               attempt, _first_wait, f"—— {what}" if what else "")
-            return True
-        except Exception as exc:  # noqa: BLE001
-            dt = _t.monotonic() - t0
-            if "database is locked" not in str(exc):
+        except Exception as exc:
+            elapsed = time.monotonic() - start
+            if not _sqlite_busy(exc):
+                session.rollback()
                 raise
-            if attempt == 0:
-                _first_wait = dt
-            verdict = ("**等了整整 %.2fs ⇒ 持有者真抱着**(去找那个长持有者)" % dt
-                       if dt > 5 else
-                       "**几乎立刻返回(%.2fs)⇒ 是「不遵守 busy_timeout」的那类锁,"
-                       "持有者只需抱一瞬** —— 看门狗看不到它正是必然" % dt)
-            logger.error("SQLite 撞锁(%s):%s · %s", what or "?", verdict,
-                         lock_diagnostics(session))
-            #: ⚠️ 判断"有没有待写"必须在 rollback **之前** —— 回滚会把这些状态清空。
-            pending = bool(getattr(session, "new", ()) or getattr(session, "dirty", ())
-                           or getattr(session, "deleted", ()))
+            if not attempt:
+                first_wait = elapsed
+            needs_redo = needs_redo or _requires_redo(session)
+            verdict = (f"等待 {elapsed:.2f}s，请检查是否有持有者真抱着写锁过久"
+                       if elapsed > 5 else
+                       f"几乎立刻返回({elapsed:.2f}s)，请核对连接超时配置和不遵守 busy_timeout 的瞬时冲突")
+            logger.error("SQLite 撞锁(%s) %s · %s", what or "?", verdict, lock_diagnostics(session))
             session.rollback()
             if attempt >= retries:
                 raise
-            if redo is not None:
-                redo()
-            elif pending:
-                logger.error(
-                    "SQLite 撞锁(%s):**放弃重试** —— 会话里还有待提交的写,"
-                    "而重试前必须先 rollback(会把它们丢掉)。请给 "
-                    "commit_with_lock_report 传 `redo` 重建这批写,"
-                    "否则「重试成功」只是一次空提交。", what or "?")
+            if needs_redo and redo is None:
+                logger.error("SQLite 撞锁(%s) 放弃重试，事务可能包含写入，需提供 redo 重建", what or "?")
                 raise
-            _t.sleep(0.5)
+            time.sleep(0.5)
+            continue
+        if attempt:
+            logger.warning("SQLite 撞锁后重试第 %d 次提交成功(首次等了 %.2fs) %s", attempt, first_wait, what)
+        return True
     return False
 
 
@@ -137,7 +128,7 @@ def lock_diagnostics(session=None) -> str:
             bits.append(f"本进程有写事务开着 {now - t0:.1f}s(线程 {tname})"
                         f"，开在 {frames[-1] if frames else '?'}")
     else:
-        bits.append("本进程**没有**开着的写事务 ⇒ 抱锁的在**别的进程**")
+        bits.append("未发现本进程登记的写事务，请核对未登记连接和其他进程")
     return " · ".join(bits)
 
 
