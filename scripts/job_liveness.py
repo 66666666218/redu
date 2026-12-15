@@ -11,7 +11,8 @@ from sqlalchemy.orm import Session
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.db.readonly import mysql_reader, read_only_connection, sqlite_reader
-from app.services.job_liveness import AuditReport, audit, trigger_interval_seconds
+from app.services.job_intervals import format_gap
+from app.services.job_liveness import AuditReport, audit
 
 
 def _reader(database_url: str) -> Engine:
@@ -26,13 +27,13 @@ def _print_jobs(r: AuditReport) -> None:
     print("-" * 95)
     for j in r["jobs"]:
         b = r["beats"].get(j.id)
-        iv = trigger_interval_seconds(j.trigger)
+        iv = r["intervals"][j.id]
         last_txt = (b.last_run_at.strftime("%m-%d %H:%M") if b and b.last_run_at
                     else "—— 无记录 ——")
         dur = b.last_duration_ms if b else None
         print(f"{j.id:<26}{last_txt:<18}{b.run_count if b else 0:>6}"
               f"{b.error_count if b else 0:>5}{f'{dur / 1000:.1f}s' if dur is not None else '—':>10}"
-              f"  {f'{iv / 3600:.2f}h' if iv else '—'}")
+              f"  {format_gap(iv) if iv is not None else '—'}")
 
 
 def _print_result(r: AuditReport) -> None:
@@ -45,12 +46,14 @@ def _print_result(r: AuditReport) -> None:
         print("   请核对调度进程、作业注册和心跳写入。")
     if r["not_yet"]:
         print(f"尚未到首次触发时间（{len(r['not_yet'])} 个） {', '.join(r['not_yet'])}")
+    if r["unchecked"]:
+        print(f"未判断超期（无法确定每周最大空档） {', '.join(r['unchecked'])}")
     if r["stale"]:
         print(f"⚠️ 执行间隔超期（{len(r['stale'])} 个）")
         for s in r["stale"]:
             print(f"   {s['job_id']} 上次执行 {s['last_run_at']:%m-%d %H:%M}，"
-                  f"已过 {s['over_s'] / 3600:.1f}h，期望最大空档 {s['expect_s'] / 3600:.1f}h")
-    if r["baseline"] is not None and not r["never"] and not r["stale"]:
+                  f"已过 {format_gap(s['over_s'])}，期望最大空档 {format_gap(s['expect_s'])}")
+    if r["baseline"] is not None and not r["never"] and not r["stale"] and not r["unchecked"]:
         print("✅ 未发现到期缺失或执行间隔超期。")
 
 

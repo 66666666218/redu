@@ -1670,6 +1670,7 @@ def check_job_liveness(db: Session, settings: Settings | None = None) -> list[di
     分级:`从没执行过` 报红(注册了就该跑);`间隔远超预期` 超过期望 6 倍报红,否则黄
     (留出"晚一轮"的余地 —— 告警变噪音就没人看了)。
     """
+    from app.services.job_intervals import format_gap
     from app.services.job_liveness import STALE_FACTOR, audit
 
     try:
@@ -1693,7 +1694,7 @@ def check_job_liveness(db: Session, settings: Settings | None = None) -> list[di
                   reverse=True)[:3]
     slow_txt = "" if not slow else "。耗时最慢的作业为 " + "、".join(f"{jid} {ms / 1000:.1f}s" for ms, jid in slow)
 
-    if not r["never"] and not r["stale"]:
+    if not r["never"] and not r["stale"] and not r["unchecked"]:
         waiting = len(r["not_yet"])
         return [{"name": "作业落实性", "level": GREEN,
                  "detail": f"本实例预期 {n_jobs} 个作业，{n_jobs - waiting} 个已有执行记录，"
@@ -1706,14 +1707,15 @@ def check_job_liveness(db: Session, settings: Settings | None = None) -> list[di
         items.append({"name": "作业落实性", "level": RED,
                       "detail": f"**已到期但没有执行记录**（{len(r['never'])} 个）"
                                 f"{'、'.join(r['never'])}。请核对作业注册、调度进程和心跳写入"})
+    if r["unchecked"]:
+        items.append({"name": "作业落实性", "level": YELLOW,
+                      "detail": f"{'、'.join(r['unchecked'])} 有执行记录，无法确定每周最大空档，未判断超期"})
     for s in r["stale"]:
-        over_h = s["over_s"] / 3600
-        expect_h = s["expect_s"] / 3600
         level = RED if s["over_s"] > s["expect_s"] * STALE_FACTOR * 2 else YELLOW
         items.append({"name": "作业落实性", "level": level,
-                      "detail": f"**{s['job_id']}** 已 {over_h:.1f}h 没跑"
-                                f"(期望最大空档 {expect_h:.1f}h,超 {STALE_FACTOR}× 即报);"
-                                f"上次 {s['last_run_at']:%m-%d %H:%M}"})
+                      "detail": f"**{s['job_id']}** 已 {format_gap(s['over_s'])} 没跑，"
+                                f"期望最大空档 {format_gap(s['expect_s'])}，超过 {STALE_FACTOR} 倍告警。"
+                                f"上次执行于 {s['last_run_at']:%m-%d %H:%M}"})
     return items
 
 
