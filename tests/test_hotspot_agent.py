@@ -1,10 +1,11 @@
 """热点→网盘拉新 Agent 测试:精确匹配 / LLM 语义匹配+选题 / 24h 去重 / 开关 / 建议落表 / 多平台共振。"""
 import datetime as dt
 import json
+from collections.abc import Callable
 
 import pytest
 from sqlalchemy import create_engine, select
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.db.models import (AlertRecord, BaiduHotItem, Base, DouhotWatchSnap, HotspotSuggestion,
                            SystemConfig, User, WechatArticle, WeiboHotItem)
@@ -1782,3 +1783,64 @@ def test_burst_scheduler_notice_uses_actual_topic_and_count(session, monkeypatch
     notice, = agent_env()
     assert "摄影构图" in notice.keyword and "无结果热点" not in notice.keyword and "等2个" not in notice.keyword
     assert "构图指南" in notice.reason
+
+
+
+def test_partial_model_result_only_cools_persisted_topics(
+    session: Session, monkeypatch: pytest.MonkeyPatch, agent_env: Callable[[], list[AlertRecord]],
+) -> None:
+    from app.db.models import DouhotWatch
+
+    for topic in ("播客入门", "摄影构图", "陶艺入门"):
+        _snap(session, topic, 130)
+    raw = {"matches": [None], "plans": [
+        {"hotspot": "播客入门", "resource": "录音指南", "keywords": [None, {}, " 录音技巧 "]},
+        {"hotspot": "摄影构图", "resource": "取景手册", "keywords": "摄影课程"},
+        {"hotspot": "陶艺入门", "resource": "\ud800", "keywords": ["无效计划"]},
+    ]}
+    out = _run(session, monkeypatch, json.dumps(raw), hotspot_agent_fallback_plans=False)
+    assert out["plans"] == out["notified"] == 2
+    assert session.scalars(select(DouhotWatch.keyword)).all() == ["录音技巧"]
+    assert set(session.scalars(select(HotspotSuggestion.keyword))) == {"播客入门", "摄影构图"}
+    assert set(json.loads(session.get(SystemConfig, "hotspot_agent_last_1").value)) == {"播客入门", "摄影构图"}
+    notice, = agent_env()
+    assert "录音指南" in notice.reason and "陶艺入门" not in notice.reason
+    retry = {"plans": [{"hotspot": "陶艺入门", "resource": "陶土成型手册"}]}
+    assert _run(session, monkeypatch, json.dumps(retry))["notified"] == 1
+    assert "陶土成型手册" in agent_env()[-1].reason
+
+
+def test_empty_model_plan_keeps_exact_match_and_fallback(
+    session: Session, monkeypatch: pytest.MonkeyPatch, agent_env: Callable[[], list[AlertRecord]],
+) -> None:
+    from app.db.models import DouhotWatch
+
+    _snap(session, "摄影构图", 250)
+    _snap(session, "播客入门", 90)
+    _supply(session, 91, "摄影构图指南")
+    monkeypatch.setattr("app.services.resource_library.search_resources", lambda *a, **kw: [
+        {"titles": ["录音教程"], "my_link": "现成链接"}])
+    raw = {"matches": None, "plans": [{"hotspot": "播客入门", "keywords": ["无效计划"]}]}
+    out = _run(session, monkeypatch, json.dumps(raw), hotspot_agent_fallback_max=1)
+    assert out["matched"] == out["evidence"] == 1
+    assert set(session.scalars(select(HotspotSuggestion.kind))) == {"match", "fallback"}
+    assert "无效计划" not in session.scalars(select(DouhotWatch.keyword)).all()
+    assert len(agent_env()) == 1
+
+
+def test_burst_with_no_valid_plan_leaves_no_notice_or_cooldown(
+    session: Session, monkeypatch: pytest.MonkeyPatch, agent_env: Callable[[], list[AlertRecord]],
+) -> None:
+    from unittest.mock import Mock
+
+    settings = _agent_settings(deepseek_api_key="test")
+    response = Mock(status_code=200)
+    monkeypatch.setattr(hotspot_agent.requests, "post", Mock(return_value=response))
+    response.json.return_value = {"choices": [None]}
+    assert hotspot_agent.burst_plan(session, 1, ["摄影构图"], settings, notify=True) is None
+    assert session.get(SystemConfig, "hotspot_agent_burst_1") is None
+    assert not agent_env() and session.scalar(select(HotspotSuggestion)) is None
+    text = json.dumps({"plans": [None, {"hotspot": "摄影构图", "resource": "构图指南"}]})
+    response.json.return_value = {"choices": [{"message": {"content": text}}]}
+    assert hotspot_agent.burst_plan(session, 1, ["摄影构图"], settings, notify=True)
+    assert "构图指南" in agent_env()[0].reason
