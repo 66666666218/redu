@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
-from datetime import date, datetime
 from itertools import groupby
 from operator import itemgetter
 
@@ -17,7 +16,7 @@ from app.db.models import (
     HotspotSuggestion,
     PanRecruitWeekly,
 )
-from app.utils.calendar_week import monday
+from app.utils.calendar_week import stored_week
 from app.utils.recruit_channels import read_counts
 
 _MEMBER_KEY = ("user_id", "event_id", "board", "norm_title")
@@ -95,23 +94,6 @@ def _members(conn: Connection, results: Conflicts, limit: int) -> None:
             results.add(size, limit, user_id=uid, event_id=event_id, min_id=first, max_id=last)
 
 
-def _week_key(raw: object) -> str | None:
-    """SQLite 取原始值，MySQL 驱动可能已转成 datetime。只接受可按日期前缀查询的记录。"""
-    if isinstance(raw, datetime):
-        return monday(raw.date()).isoformat()
-    if isinstance(raw, date):
-        return monday(raw).isoformat()
-    if not isinstance(raw, str):
-        return None
-    try:
-        day = datetime.fromisoformat(raw).date()
-    except ValueError:
-        return None
-    if raw[:10] != day.isoformat() or (len(raw) > 10 and raw[10] not in " T"):
-        return None
-    return monday(day).isoformat()
-
-
 def _checked_rows(rows: Iterable[Row], report: UpgradeReport, limit: int,
                   has_total: bool) -> Iterator[tuple[tuple[int, str], int]]:
     """各类异常独立计数。坏日期跳过分组，同一行的总量和明细仍核对。"""
@@ -121,7 +103,7 @@ def _checked_rows(rows: Iterable[Row], report: UpgradeReport, limit: int,
             report.invalid_totals.add(limit, uid, row_id, "invalid_total")
         if counts.channel_error:
             report.invalid_channels.add(limit, uid, row_id, counts.channel_error)
-        start = _week_key(raw_date)
+        start = stored_week(raw_date)
         if start is None:
             report.invalid_dates.add(limit, uid, row_id, "invalid_week_start")
         else:

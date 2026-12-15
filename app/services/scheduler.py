@@ -569,7 +569,7 @@ def build_jobs(scheduler: BackgroundScheduler) -> None:
     #: 我方自有分享登记(2026-10-20):拉每个夸克账号创建过的分享,推送前按 pwd_id 判归属。
     #: 每天 04:15 增量刷新;首次自动全量(实测 5152 条 / 约 104 页)。⚠️ 不在推送路径里打接口。
     from app.services.pan_owned_shares import refresh_tick as pan_owned_shares_tick
-    from app.services.lead_settlement import record_reminder_tick as recruit_reminder_tick
+    from app.services.recruit_reminder import recruit_reminder_job
 
     jobs = [
         # 阅读量采样(traffic_tick)已停用:2026-09-29 用户决策放弃 dajiala(不充值),
@@ -723,9 +723,9 @@ def build_jobs(scheduler: BackgroundScheduler) -> None:
         #    它的产出是飞书卡,看群即可;远程的板块健康卡(`health_push`)会覆盖到它。
         (cross_resonance_tick, _get_settings().cross_resonance_cron, {"minute": 30, "hour": 10},
          "cross_resonance", "hotspot"),
-        # 拉新周录提醒(2026-10-03):每周一提醒录上周拉新 —— `pan_recruit_weekly` 是转化回路
-        # **唯一的真值入口**(链接级真值不可得,已定案),却至今 0 行。**录了就不再提醒**。
-        (recruit_reminder_tick, _get_settings().recruit_reminder_cron, {"minute": 40, "hour": 9}, "recruit_reminder", "wechat"),
+        # 仅向管理员群汇总最近四个完整自然周的缺录，按实际送达更新心跳。
+        (recruit_reminder_job, _get_settings().recruit_reminder_cron,
+         {"day_of_week": "mon", "minute": 40, "hour": 9}, "recruit_reminder", "wechat"),
         # **本机 → 远程 单向同步**(2026-10-04):公众号监听必须在本机(微信读书 Cookie 绑出口 IP),
         # 而选题 Agent 在远程 —— 两边库独立,不同步的话远程 Agent 的"竞品供给"永远是旧快照。
         # ⚠️ 方向**单向**(本机→远程);没配 `remote_db_url` 时它是空转(不记运行记录)。
