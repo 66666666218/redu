@@ -51,6 +51,15 @@ def enabled_user_ids(db: Session) -> list[int]:
     return list(db.scalars(select(User.id).where(User.enabled.is_(True)).order_by(User.id)))
 
 
+def weekly_recipient_ids(db: Session) -> list[int]:
+    """先取收件候选 ID，逐用户生成周报时再复核，避免跨发送保留实体。"""
+    return list(db.scalars(select(User.id).where(User.enabled.is_(True), User.email != "").order_by(User.id)))
+
+
+def weekly_recipient(db: Session, uid: int) -> User | None:
+    return db.scalar(select(User).where(User.id == uid, User.enabled.is_(True), User.email != ""))
+
+
 # ---- 微博(热搜)----
 def weibo_items(db: Session, user_id: int, limit: int | None = None, desc: bool = True) -> list[WeiboHotItem]:
     """某用户微博热搜条目(可按时间倒序取最近 limit 条)。"""

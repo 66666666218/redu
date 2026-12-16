@@ -2,6 +2,7 @@
 
 本模块负责各平台的采集编排与判涨。
 已拆分的域:
+- 周报生成和邮件发送 → `weekly_summary.py`
 - 用户仪表盘与公众号概览 → `dashboard.py`
 - 闲鱼分析(每日快照/深度采集/涨跌)→ `xianyu_analytics.py`
 - 关键词监控 + 智能体预测 → `keyword_watch.py`
@@ -11,11 +12,13 @@
 """
 from __future__ import annotations
 
+import threading
 from datetime import datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.db import repository
 from app.db.models import (
     AlertRecord,
     BaiduHotItem,
@@ -28,23 +31,19 @@ from app.db.models import (
     WeiboTrend,
     XianyuItem,
 )
-from app.services import alert_service, baidu, collector, douhot, xianyu
+from app.services import alert_service, baidu, collector, douhot, weekly_summary, xianyu
 from app.services.cookie_store import get_cookies, set_cookie
-from app.services.dashboard import dashboard  # noqa: F401 - 兼容原有的 tenant.dashboard 入口
+from app.services.dashboard import dashboard
 from app.services.job_result import JobResult
-from app.services.push_result import PushTally
-from config.settings import Settings, get_settings
-
-# 闲鱼同会话互斥锁:mtop 会话不耐受并发(双 client 同 token 并发 → 服务端风控作废会话,
-# 2026-09-30 11:06 后全 ILLEGAL 的诱因之一)。进程内非阻塞,拿不到即跳过本轮。
-_XIANYU_ROUND_LOCK = __import__('threading').Lock()
-#: 过验证后那份 jar 已回写的时刻(与 `xianyu_verify.last_solved_at()` 同口径)——
-#: 同一个 `solved_at` 只导一次,避免每轮重复读档案。
-_JAR_PERSISTED_AT: datetime | None = None
+from app.services.keyword_watch import (
+    _record_douhot_watch_snaps,
+    add_douhot_watch,
+    douhot_watch_analytics,
+    list_douhot_watch,
+    platform_agent,
+)
 from app.services.notifier import get_user_notifier
-from app.db import repository
-from app.services.trend_analyzer import compute_slope, recent_growth
-from app.services.tenant_base import (  # noqa: F401  (供外部/测试引用)
+from app.services.tenant_base import (
     _base,
     _record_run,
     persist_refreshed_cookie,
@@ -52,7 +51,8 @@ from app.services.tenant_base import (  # noqa: F401  (供外部/测试引用)
     verify_cooldown_active,
     xianyu_cookie_missing,
 )
-from app.services.xianyu_analytics import (  # noqa: F401
+from app.services.trend_analyzer import compute_slope, recent_growth
+from app.services.xianyu_analytics import (
     record_search_snapshot,
     run_xianyu_deep,
     xianyu_analytics,
@@ -60,16 +60,25 @@ from app.services.xianyu_analytics import (  # noqa: F401
     xianyu_deep_due,
     xianyu_market,
 )
-from app.services.keyword_watch import (  # noqa: F401
-    _record_douhot_watch_snaps,
-    add_douhot_watch,
-    douhot_watch_analytics,
-    list_douhot_watch,
-    platform_agent,
-)
 from app.utils import get_logger
+from app.utils.timeutil import local_now
+from config.settings import Settings, get_settings
+
+__all__ = [
+    "add_douhot_watch", "build_weekly_summary", "dashboard", "douhot_watch_analytics", "list_douhot_watch",
+    "platform_agent", "record_search_snapshot", "run_baidu", "run_douhot", "run_weekly_summary", "run_weibo",
+    "run_xianyu", "run_xianyu_deep", "weekly_summary_job", "xianyu_analytics", "xianyu_daily", "xianyu_deep_due",
+    "xianyu_market",
+]
 
 logger = get_logger(__name__)
+
+# 闲鱼同会话互斥锁:mtop 会话不耐受并发(双 client 同 token 并发 → 服务端风控作废会话,
+# 2026-09-30 11:06 后全 ILLEGAL 的诱因之一)。进程内非阻塞,拿不到即跳过本轮。
+_XIANYU_ROUND_LOCK = threading.Lock()
+#: 过验证后那份 jar 已回写的时刻(与 `xianyu_verify.last_solved_at()` 同口径)——
+#: 同一个 `solved_at` 只导一次,避免每轮重复读档案。
+_JAR_PERSISTED_AT: datetime | None = None
 
 
 def _record_watch(session: Session, user_id: int, section: str, items: list[dict]) -> None:
@@ -95,7 +104,7 @@ def run_weibo(session: Session, user_id: int, settings: Settings | None = None) 
     s = settings.model_copy(update={"weibo_cookie": weibo_cookie})
     try:
         items = collector.fetch_hot_search(s)
-        now = datetime.now()
+        now = local_now()
         # 72h 窗口:与 xianyu prev_titles/_latest_batch 同类"无界加载"修复。
         # 高频档 10min × 30d 保留期下 WeiboHotItem 单用户可 20 万行,每轮全量拉
         # 会打爆内存。评估"新上榜"只需近 3 天基线,更早的历史不改变当下判定。
@@ -115,14 +124,14 @@ def run_weibo(session: Session, user_id: int, settings: Settings | None = None) 
         _record_run(session, user_id, "weibo", "success", f"items={len(items)}")
         session.commit()
         return {"platform": "weibo", "count": len(items), "rising": rising}
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         session.rollback()
         _record_run(session, user_id, "weibo", "failed", f"{type(exc).__name__}: {exc}")
         session.commit()
         raise
 
 
-def _weibo_rising(session, user_id: int, settings: Settings, now) -> list[dict]:
+def _weibo_rising(session: Session, user_id: int, settings: Settings, now: datetime) -> list[dict]:
     """基于该用户的历史热搜热度,判定微博上涨词。"""
     latest = repository.weibo_items(session, user_id, limit=200)
     by_word: dict[str, list[tuple]] = {}
@@ -146,7 +155,7 @@ def run_baidu(session: Session, user_id: int, settings: Settings | None = None) 
     settings = _base(settings)
     try:
         items = baidu.fetch_hot(settings)
-        now = datetime.now()
+        now = local_now()
         # 72h 窗口:同 run_weibo prev_keys 类无界加载修复
         prev_keys = set(session.scalars(select(BaiduHotItem.title).where(
             BaiduHotItem.user_id == user_id,
@@ -162,14 +171,14 @@ def run_baidu(session: Session, user_id: int, settings: Settings | None = None) 
         _record_run(session, user_id, "baidu", "success", f"items={len(items)}")
         session.commit()
         return {"platform": "baidu", "count": len(items), "rising": rising}
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         session.rollback()
         _record_run(session, user_id, "baidu", "failed", f"{type(exc).__name__}: {exc}")
         session.commit()
         raise
 
 
-def _baidu_rising(session, user_id: int, settings: Settings, now) -> list[dict]:
+def _baidu_rising(session: Session, user_id: int, settings: Settings, now: datetime) -> list[dict]:
     """基于该用户历史百度热搜热度,判定上涨词(与微博一致的双重校验)。"""
     series = repository.baidu_heat_series(session, user_id)
     rising = []
@@ -250,7 +259,7 @@ def _write_jar_if_complete(session: Session | None, user_id: int, client: object
         return False
     try:
         jar = exporter()
-    except Exception:  # noqa: BLE001 - 读档案失败不该影响已经采到的数据
+    except Exception:
         logger.debug("闲鱼导出 jar 失败(%s)", why, exc_info=True)
         return False
     if not jar or xianyu_cookie_missing(jar):
@@ -260,7 +269,7 @@ def _write_jar_if_complete(session: Session | None, user_id: int, client: object
     try:
         set_cookie(session, user_id, "goofish", jar)
         session.commit()
-    except Exception:  # noqa: BLE001 - 写库失败同样不该毁掉本轮已采数据
+    except Exception:
         logger.warning("闲鱼 jar 回写失败(%s)", why, exc_info=True)
         session.rollback()
         return False
@@ -360,7 +369,7 @@ def run_xianyu(session: Session, user_id: int, settings: Settings | None = None)
         prev_keys_before = set(prev_keys)
         prev_titles = {xianyu.resource_key(t) for t in session.scalars(select(XianyuItem.title).where(
             XianyuItem.user_id == user_id,
-            XianyuItem.created_at >= datetime.now() - timedelta(hours=24))).all()}
+            XianyuItem.created_at >= local_now() - timedelta(hours=24))).all()}
         for it in hot:
             # 跨轮去重:同 item_id 或 24h 内同资源键(重上架换ID/换发货话术)只插一次,不刷重复条目
             rk = xianyu.resource_key(it["title"])
@@ -384,7 +393,7 @@ def run_xianyu(session: Session, user_id: int, settings: Settings | None = None)
         # 与"这商品是否新入库"无关。
         try:
             record_search_snapshot(session, user_id, hot)
-        except Exception:  # noqa: BLE001 - 行情落库失败不该让整轮采集算失败
+        except Exception:
             logger.warning("闲鱼搜索行情快照写入失败", exc_info=True)
             session.rollback()
         persist_refreshed_cookie(session, user_id, client)
@@ -412,7 +421,7 @@ def run_xianyu(session: Session, user_id: int, settings: Settings | None = None)
             fresh = client.cookie_header()
             if fresh and len(fresh) > 50:
                 set_cookie(session, user_id, "goofish", fresh)
-        except Exception:  # noqa: BLE001 - 回写失败不影响本轮采集
+        except Exception:
             logger.warning("闲鱼 Cookie 回写失败(不影响本轮)", exc_info=True)
         # 从失败中恢复:上一轮 xianyu 是 failed(滑块/整轮空返回)而本轮成功 → 发 ✅ 确认。
         # 失败时发过飞书的(滑块级)恢复也回飞书,让群里的「死了」有对应的「活了」
@@ -438,10 +447,10 @@ def run_xianyu(session: Session, user_id: int, settings: Settings | None = None)
                 #: 不传的话深采会重新 `pick_xianyu_client` 选回协议路 —— 搜索走浏览器兜底
                 #: 的那些天,深采就是这样一路零产出的(2026-11-26 查明)。
                 run_xianyu_deep(session, user_id, settings, hot=hot, client=client)
-            except Exception:  # noqa: BLE001 - 深采失败不影响搜索结果(已提交)
+            except Exception:  # noqa: BLE001 - 附加任务失败不影响主任务
                 session.rollback()
         return {"platform": "xianyu", "count": len(hot)}
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         session.rollback()
         _record_run(session, user_id, "xianyu", "failed", f"{type(exc).__name__}: {exc}")
         session.commit()
@@ -543,12 +552,12 @@ def run_douhot(session: Session, user_id: int, settings: Settings | None = None)
     platform = "douhot"
     try:
         words = _douhot_fetch_words(session, user_id, douyin_cookie, settings, platform)
-        now = datetime.now()
+        now = local_now()
         # 72h 窗口:与 weibo/baidu 同款(见上方注释),否则该表只增不减,
         # 每轮把用户全部历史词名载入内存。
         prev_keys = set(session.scalars(select(DouhotWord.title).where(
             DouhotWord.user_id == user_id,
-            DouhotWord.created_at >= datetime.now() - timedelta(hours=72))).all())
+            DouhotWord.created_at >= now - timedelta(hours=72))).all())
         for w in words:
             session.add(DouhotWord(user_id=user_id, created_at=now, **w))
         session.commit()
@@ -582,14 +591,14 @@ def run_douhot(session: Session, user_id: int, settings: Settings | None = None)
         session.commit()
         return {"platform": "douhot", "count": len(words), "rising": rising,
                 "lists_degraded": sorted(degraded)}
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         session.rollback()
         _record_run(session, user_id, "douhot", "failed", f"{type(exc).__name__}: {exc}")
         session.commit()
         raise
 
 
-def _douhot_rising(session, user_id: int, settings: Settings, now) -> list[dict]:
+def _douhot_rising(session: Session, user_id: int, settings: Settings, now: datetime) -> list[dict]:
     rows = repository.douhot_words(session, user_id, limit=500)
     by_word: dict[str, list[tuple]] = {}
     for w in reversed(rows):
@@ -626,45 +635,8 @@ def _douhot_rising(session, user_id: int, settings: Settings, now) -> list[dict]
 
 
 def build_weekly_summary(db: Session, user_id: int, settings: Settings) -> str:
-    """生成某用户的周度洞察摘要(近 7 天):统计 + 爆发/上升词 + 预测。"""
-    from datetime import datetime, timedelta
-
-    from app.services import keyword_agent
-
-    since = datetime.now() - timedelta(days=7)
-    lines = ["📊 本周热点洞察(近 7 天)", ""]
-
-    # 关注词智能体(近 7 天快照)
-    burst, rising = [], []
-    from app.db.watch_repository import watch_histories
-
-    for w, snaps in watch_histories(db, user_id, since=since):
-        values = [s.score for s in snaps]
-        if len(values) >= 2:
-            a = keyword_agent.analyze(w.keyword, values)
-            (burst if a["burst"] else rising).append({
-                "keyword": w.keyword, "forecast_next": a["forecast_next"], "growth": a["growth"],
-            })
-    if burst:
-        lines.append("🔥 可能爆发:")
-        for a in sorted(burst, key=lambda r: r["forecast_next"] or 0, reverse=True):
-            lines.append(f"  · {a['keyword']} 环比+{(a['growth'] or 0)*100:.0f}% 预测{int(a['forecast_next'] or 0)}")
-    if rising:
-        lines.append("📈 上升:")
-        lines.append("  " + ", ".join(a["keyword"] for a in rising[:8]))
-    if not burst and not rising:
-        lines.append("本周暂无爆发/上升词(需关注词并积累多轮采集)")
-
-    # 微博/闲鱼预测
-    from app.services import tenant
-
-    pa = tenant.platform_agent(db, user_id, top_n=6)
-    for label, items in (("微博", pa["weibo"]), ("闲鱼", pa["xianyu"])):
-        if items:
-            lines.append(f"📈 {label}热点预测:")
-            for it in items[:5]:
-                lines.append(f"  · {it['title'][:20]} {it['trend_label']} 环比+{(it['growth'] or 0)*100:.0f}%")
-    return "\n".join(lines)
+    """保留现有调用签名，周报与页面共用平台预测。"""
+    return weekly_summary.build(db, user_id, platform_agent)
 
 
 def run_weekly_summary() -> int:
@@ -673,23 +645,4 @@ def run_weekly_summary() -> int:
 
 
 def weekly_summary_job(settings: Settings | None = None) -> JobResult:
-    """每周邮件总结:给每个启用用户发本周洞察摘要(走其 SMTP 或全局 SMTP)。"""
-    settings = settings or get_settings()
-    from app.db import get_session_local
-    from app.services.notifier import NullNotifier
-
-    db = get_session_local()()
-    tally = PushTally()
-    try:
-        for user in repository.list_enabled_users(db):
-            if not (user.email or ""):
-                continue
-            notify = get_user_notifier(user, settings)
-            if isinstance(notify, NullNotifier):  # 未配置 SMTP 时不外发
-                continue
-            body = build_weekly_summary(db, user.id, settings)
-            tally.send(notify.send, "本周热点洞察", body)
-        logger.info("周度邮件总结推送完成,发送=%s", tally.sent)
-        return tally.result()
-    finally:
-        db.close()
+    return weekly_summary.send_all(settings or get_settings(), get_user_notifier, build_weekly_summary)

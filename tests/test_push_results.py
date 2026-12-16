@@ -89,3 +89,43 @@ def test_legacy_numbers(sessions: sessionmaker[Session], channel: Mock, monkeypa
     assert tenant.run_weekly_summary() == 1
     assert hot_sources.push_hot_rank_card_all_users(settings) == 0
     assert feishu.run_feishu_wechat_analysis(settings) == 0
+
+
+def test_weekly_continues_after_preparation_and_channel_failure(
+    sessions: sessionmaker[Session], channel: Mock, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with sessions.begin() as db:
+        for uid in range(2, 6):
+            db.add(User(id=uid, username=str(uid), password_hash="x", enabled=uid != 4,
+                        email=f"{uid}@example.test" if uid != 5 else None))
+    prepared: list[tuple[int, Session]] = []
+    active: list[bool] = []
+
+    def prepare(db: Session, uid: int, _: Settings) -> str:
+        prepared.append((uid, db))
+        if uid == 1:
+            raise ValueError("模拟准备失败")
+        return str(uid)
+
+    def deliver(_subject: str, body: str) -> bool:
+        active.append(any(db.in_transaction() for _, db in prepared))
+        return body == "3"
+
+    monkeypatch.setattr(tenant, "build_weekly_summary", prepare)
+    channel.send.side_effect = deliver
+    outcome = tenant.weekly_summary_job(Settings(_env_file=None))
+    assert outcome == JobResult(False, "周报准备失败 1，渠道调用失败 1/2", 1)
+    assert [uid for uid, _ in prepared] == [1, 2, 3]
+    assert active == [False, False]
+
+
+def test_weekly_rechecks_recipient_and_handles_list_failure(
+    sessions: sessionmaker[Session], channel: Mock, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with sessions.begin() as db:
+        db.add(User(id=2, username="two", password_hash="x", enabled=False, email="two@example.test"))
+    monkeypatch.setattr(tenant.repository, "weekly_recipient_ids", Mock(return_value=[2, 3]))
+    assert tenant.weekly_summary_job(Settings(_env_file=None)) == JobResult(None)
+    monkeypatch.setattr(tenant.repository, "weekly_recipient_ids", Mock(side_effect=RuntimeError("模拟异常")))
+    assert tenant.weekly_summary_job(Settings(_env_file=None)) == JobResult(False, "读取周报收件人失败")
+    channel.send.assert_not_called()

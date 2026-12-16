@@ -13,6 +13,7 @@ from app.db.database import Base
 from app.db.models import DouhotWatch, DouhotWatchSnap, User
 from app.services import feishu, tenant
 from app.services.feishu import _cards, _jobs, _watch_alerts
+from app.utils.timeutil import local_now
 from config.settings import Settings
 
 
@@ -144,3 +145,33 @@ def test_alert_finishes_reading_before_cooldown_and_send(db: Session, reads: lis
     assert func(1, Settings(_env_file=None, feishu_webhook="mock"), db=db) == 1
     assert len(reads) == 1
     assert "目标主题" in str(client.mock_calls) and "无关主题" not in str(client.mock_calls)
+
+
+def test_weekly_excludes_declining_and_flat_watches(db: Session, settings: Settings,
+                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    for name, scores in (("回落词", [80, 50]), ("横盘词", [10, 10]), ("上升词", [10, 20])):
+        _add_watch(db, name)
+        for value in scores:
+            _point(db, name, value)
+    db.commit()
+    monkeypatch.setattr(tenant, "platform_agent", Mock(return_value={
+        "weibo": [{"title": "平台词", "growth": -0.25, "trend_label": "回落期"}],
+        "xianyu": [{"title": "无基数", "growth": None, "trend_label": "平稳"}],
+    }))
+    body = tenant.build_weekly_summary(db, 1, settings)
+    assert "上升词" in body and "回落词" not in body and "横盘词" not in body
+    assert "环比-25%" in body and "环比+-" not in body and "环比暂无" in body
+
+
+def test_weekly_separates_titles_and_repeated_batches(db: Session, settings: Settings) -> None:
+    _add_watch(db, "总词", kind="topic")
+    first = local_now() - timedelta(hours=3)
+    for title, score in (("甲", 10), ("乙", 30), ("乙", 100)):
+        _point(db, "总词", score, kind="topic", entry_title=title, captured_at=first)
+    db.commit()
+    assert "本周暂无" in tenant.build_weekly_summary(db, 1, settings)
+    for title, score in (("甲", 22), ("乙", 90)):
+        _point(db, "总词", score, kind="topic", entry_title=title, captured_at=first + timedelta(hours=1))
+    db.commit()
+    body = tenant.build_weekly_summary(db, 1, settings)
+    assert "总词（甲）" in body and "乙" not in body
