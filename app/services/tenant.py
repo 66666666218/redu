@@ -30,6 +30,8 @@ from app.db.models import (
 )
 from app.services import alert_service, baidu, collector, douhot, xianyu
 from app.services.cookie_store import get_cookies, set_cookie
+from app.services.job_result import JobResult
+from app.services.push_result import PushTally
 
 # 闲鱼同会话互斥锁:mtop 会话不耐受并发(双 client 同 token 并发 → 服务端风控作废会话,
 # 2026-09-30 11:06 后全 ILLEGAL 的诱因之一)。进程内非阻塞,拿不到即跳过本轮。
@@ -709,13 +711,18 @@ def build_weekly_summary(db: Session, user_id: int, settings: Settings) -> str:
 
 
 def run_weekly_summary() -> int:
+    """兼容原调用方，返回邮件渠道报告成功的次数。"""
+    return weekly_summary_job().count
+
+
+def weekly_summary_job(settings: Settings | None = None) -> JobResult:
     """每周邮件总结:给每个启用用户发本周洞察摘要(走其 SMTP 或全局 SMTP)。"""
-    settings = get_settings()
+    settings = settings or get_settings()
     from app.db import get_session_local
     from app.services.notifier import NullNotifier
 
     db = get_session_local()()
-    sent = 0
+    tally = PushTally()
     try:
         for user in repository.list_enabled_users(db):
             if not (user.email or ""):
@@ -724,9 +731,8 @@ def run_weekly_summary() -> int:
             if isinstance(notify, NullNotifier):  # 未配置 SMTP 时不外发
                 continue
             body = build_weekly_summary(db, user.id, settings)
-            if notify.send("本周热点洞察", body):
-                sent += 1
-        logger.info("周度邮件总结推送完成,发送=%s", sent)
-        return sent
+            tally.send(notify.send, "本周热点洞察", body)
+        logger.info("周度邮件总结推送完成,发送=%s", tally.sent)
+        return tally.result()
     finally:
         db.close()

@@ -59,36 +59,36 @@ def _posix_dow(when: datetime) -> int:
     return (when.weekday() + 1) % 7
 
 
-def _run(kind: str, settings: Settings | None) -> int | JobResult:
+def _run(kind: str, settings: Settings | None) -> JobResult:
     """执行一次推送。runner 一律懒加载——这些模块多数反向依赖调度器,顶部 import 会成环。"""
     if kind == "daily":
-        from app.services.feishu import run_feishu_daily
+        from app.services.feishu import feishu_daily_job
 
-        return run_feishu_daily(settings)
+        return feishu_daily_job(settings)
     if kind == "hotrank":
-        from app.services.hot_sources import push_hot_rank_card_all_users
+        from app.services.hot_sources import hot_rank_card_job
 
-        return push_hot_rank_card_all_users(settings)
+        return hot_rank_card_job(settings)
     if kind == "analysis":
-        from app.services.feishu import run_feishu_wechat_analysis
+        from app.services.feishu import feishu_wechat_analysis_job
 
-        return run_feishu_wechat_analysis(settings)
+        return feishu_wechat_analysis_job(settings)
     if kind == "agent":
         from app.services.hotspot_agent import hotspot_agent_job
 
         return hotspot_agent_job(settings)
     if kind == "insight":
-        from app.services.feishu import run_feishu_insight_digest
+        from app.services.feishu import feishu_insight_digest_job
 
-        return run_feishu_insight_digest(settings)
+        return feishu_insight_digest_job(settings)
     if kind == "review":
         from app.services.weekly_review import weekly_review_job
 
         return weekly_review_job(settings)
     if kind == "weekly":
-        from app.services.tenant import run_weekly_summary
+        from app.services.tenant import weekly_summary_job
 
-        return run_weekly_summary()
+        return weekly_summary_job(settings)
     raise KeyError(f"未知推送类型:{kind}")
 
 

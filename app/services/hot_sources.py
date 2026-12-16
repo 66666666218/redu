@@ -23,6 +23,9 @@ from curl_cffi import requests as creq
 from sqlalchemy import func, select
 
 from app.utils import get_logger
+from app.services.job_result import JobResult
+from app.services.push_result import PushTally
+from config.settings import Settings
 from app.services.hot_time import parse_published   # 发布时刻统一解析(见该模块:6 种时间形状)
 
 logger = get_logger(__name__)
@@ -1041,16 +1044,21 @@ _PLAT_LABEL = {
 }
 
 
-def push_hot_rank_card_all_users(settings=None, top_n: int | None = None) -> int:
+def push_hot_rank_card_all_users(settings: Settings | None = None, top_n: int | None = None) -> int:
+    """兼容原调用方，返回成功发送的群数。"""
+    return hot_rank_card_job(settings, top_n).count
+
+
+def hot_rank_card_job(settings: Settings | None = None, top_n: int | None = None) -> JobResult:
     """多平台热榜速览卡 → **多平台专属群**(未配则回落总群)。
 
     ⚠️ 去向 **2026-10-06 变更**:原来固定推**总群**(2026-10-01 v2.2.0「新平台接入总群」),
     用户新建了「多平台监控」群并指定这张卡进那儿 ⇒ 改走 `multiplatform` 板块
     (专属群优先、未配回落总群,与其余板块同一条规矩,主群不会因此少收)。
 
-    每日 09:30/21:30 两次(定时),每平台取最新一轮 top N 拼接文本卡;
+    按推送时段表执行,每平台取最新一轮 top N 拼接文本卡;
     与 Agent 选题卡(命中新平台热点时另行推送)互补——本卡是「雷达」,选题卡是「弹药」。
-    返回成功发送的群数。
+    未配置或没有数据时跳过，渠道失败时上报失败。
 
     `top_n` 默认 3(2026-10-01 由 5 下调):平台数已从 11 涨到 **40**,再按每平台 5 条
     拼会撑出两千多行的卡。飞书文本消息本身能到 30KB,但**读的人不会翻那么久** ——
@@ -1065,7 +1073,7 @@ def push_hot_rank_card_all_users(settings=None, top_n: int | None = None) -> int
 
     hook = webhook_for(settings, "multiplatform")
     if not hook:
-        return 0
+        return JobResult(None)
     from app.db import get_session_local
     from app.db.models import HotSourceItem, User
 
@@ -1115,6 +1123,8 @@ def push_hot_rank_card_all_users(settings=None, top_n: int | None = None) -> int
     if len(lines) <= 1:
         logger.warning("多平台热榜速览:本轮没有任何源的数据,**不发空卡**"
                        "(查 hot_source 是否在采 / 库里有行没有)")
-        return 0
+        return JobResult(None)
     text = "".join(lines)[:8000]
-    return 1 if FeishuClient(hook, settings.feishu_secret).send(text) else 0
+    tally = PushTally()
+    tally.send(FeishuClient(hook, settings.feishu_secret).send, text)
+    return tally.result()

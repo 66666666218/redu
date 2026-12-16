@@ -7,6 +7,8 @@ from app.db import repository
 from app.db.models import FeishuAlert
 
 from app.services import douhot
+from app.services.job_result import JobResult
+from app.services.push_result import PushTally
 
 # ⚠️ **别在这里顶层 from ... import**:`platform_webhook` / `webhooks_for` 必须经包命名空间
 # `_pkg.` 运行时查找,否则 `monkeypatch.setattr(feishu, "platform_webhook", ...)` **不生效** ——
@@ -33,7 +35,12 @@ from app.services.feishu._cards import SECTIONS, SECTION_LABELS, _SERIES, _SHORT
 
 
 def run_feishu_daily(settings: Settings | None = None, db: Session | None = None) -> int:
-    """每日定时:给所有启用用户生成并推送日报。返回推送次数。
+    """兼容原调用方，返回渠道报告成功的消息数。"""
+    return feishu_daily_job(settings, db).count
+
+
+def feishu_daily_job(settings: Settings | None = None, db: Session | None = None) -> JobResult:
+    """每日定时:给所有启用用户生成并推送日报。逐条汇总渠道结果。
 
     分群:各平台专属群只收该平台日报段;总群收聚合段(活跃对比/跨板块上升)+
     未配专属群的平台段 + 关键词交互卡片。未配任何专属群时退化为原"总群一条全量日报"。
@@ -48,8 +55,8 @@ def run_feishu_daily(settings: Settings | None = None, db: Session | None = None
     if not has_any:
         if own_session:
             db.close()
-        return 0
-    sent = 0
+        return JobResult(None)
+    tally = PushTally()
     try:
         for user in repository.list_enabled_users(db):
             # 主群(总群):完整日报(与原逻辑一致)+ 关键词卡 —— 主群"保持不变、不停止"
@@ -58,11 +65,10 @@ def run_feishu_daily(settings: Settings | None = None, db: Session | None = None
                 text = build_daily(db, user.id, settings, include_keywords=False)
                 for chunk in _split_messages(text):
                     time.sleep(1.0)  # 飞书应用级频控(11232)防护:相邻消息 ≥1s
-                    if client.send(chunk):
-                        sent += 1
+                    tally.send(client.send, chunk)
                 card = build_keyword_card(db, user.id, settings)
-                if card and client.send_card(card):
-                    sent += 1
+                if card:
+                    tally.send(client.send_card, card)
             # 各平台专属群:该平台日报段(主群之外的"加料",互不替代)
             for sec in SECTIONS:
                 wh = _pkg.platform_webhook(settings, sec)
@@ -73,18 +79,24 @@ def run_feishu_daily(settings: Settings | None = None, db: Session | None = None
                 c = _pkg.FeishuClient(wh, settings.feishu_secret)
                 for chunk in _split_messages(text):
                     time.sleep(1.0)  # 飞书应用级频控防护
-                    if c.send(chunk):
-                        sent += 1
+                    tally.send(c.send, chunk)
                 # 该板块的关键词监控卡(含名次变化 ↑N名/↓N名)推专属群
                 kcard = build_keyword_card(db, user.id, settings, section=sec)
-                if kcard and c.send_card(kcard):
-                    sent += 1
-        logger.info("飞书日报推送完成,消息数=%s", sent)
-        return sent
+                if kcard:
+                    tally.send(c.send_card, kcard)
+        logger.info("飞书日报推送完成,消息数=%s", tally.sent)
+        return tally.result()
     finally:
         if own_session:
             db.close()
+
+
 def run_feishu_wechat_analysis(settings: Settings | None = None, db: Session | None = None) -> int:
+    """兼容原调用方，返回渠道报告成功的消息数。"""
+    return feishu_wechat_analysis_job(settings, db).count
+
+
+def feishu_wechat_analysis_job(settings: Settings | None = None, db: Session | None = None) -> JobResult:
     """公众号内容选题分析:把分析结论推送到公众号专属群。
 
     无文章/未配公众号群则跳过(不推"暂无文章");`settings`/`db` 供测试注入。
@@ -96,10 +108,10 @@ def run_feishu_wechat_analysis(settings: Settings | None = None, db: Session | N
     settings = settings or get_settings()
     wh = _pkg.webhook_for(settings, "wechat")
     if not wh:
-        return 0
+        return JobResult(None)
     own_session = db is None
     db = db or get_session_local()()
-    sent = 0
+    tally = PushTally()
     try:
         client = _pkg.FeishuClient(wh, settings.feishu_secret)
         for user in repository.list_enabled_users(db):
@@ -119,13 +131,14 @@ def run_feishu_wechat_analysis(settings: Settings | None = None, db: Session | N
             lines = [f"📊 公众号 · 内容选题分析(近 {report['count']} 篇)",
                      mask_own(report["summary"], settings)]
             lines += [f"  · {mask_own(s, settings)}" for s in report["suggestions"]]
-            if client.send("\n".join(lines)):
-                sent += 1
-        logger.info("公众号分析推送完成,条数=%s", sent)
-        return sent
+            tally.send(client.send, "\n".join(lines))
+        logger.info("公众号分析推送完成,条数=%s", tally.sent)
+        return tally.result()
     finally:
         if own_session:
             db.close()
+
+
 def _in_cooldown(db: Session, user_id: int, section: str, title: str, settings: Settings) -> bool:
     now = datetime.now()
     title = title[:200]  # 与 gate/mark 的截断口径一致
@@ -166,7 +179,14 @@ def _section_weekly_tally(db: Session, now: datetime | None = None) -> list[str]
         arrow = f"+{d}" if d > 0 else (str(d) if d < 0 else "=")
         out.append(f"{_SHORT[section]} {len(this_week)}↔{len(last_week)}({arrow})")
     return out
+
+
 def run_feishu_insight_digest(settings: Settings | None = None) -> int:
+    """兼容原调用方，返回渠道报告成功的消息数。"""
+    return feishu_insight_digest_job(settings).count
+
+
+def feishu_insight_digest_job(settings: Settings | None = None) -> JobResult:
     """每周一次"近7天爆点回顾"——跨用户聚合,推送到飞书群。
 
     统计最近 7 天(按快照 captured_at)里关注词的爆发/上升情况,附历史回溯
@@ -174,7 +194,7 @@ def run_feishu_insight_digest(settings: Settings | None = None) -> int:
     """
     settings = settings or get_settings()
     if not settings.feishu_webhook:
-        return 0
+        return JobResult(None)
     from app.services import keyword_agent
     from app.db import get_session_local
     since = datetime.now() - timedelta(days=7)
@@ -213,9 +233,13 @@ def run_feishu_insight_digest(settings: Settings | None = None) -> int:
             rising_rows.sort(key=lambda r: r["growth"] or 0, reverse=True)
             lines.append(f"📈 上升词({len(rising_rows)}):")
             lines.append("  " + ", ".join(r["keyword"] for r in rising_rows[:10]))
-        return 1 if client.send("\n".join(lines)) else 0
+        tally = PushTally()
+        tally.send(client.send, "\n".join(lines))
+        return tally.result()
     finally:
         db.close()
+
+
 def run_feishu_keyword_alerts(user_id: int, settings: Settings | None = None, db: Session | None = None) -> int:
     """智能体预警:把"预测可能爆发"的关注词推送到群里。
 
