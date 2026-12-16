@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from app.db import repository
+from app.db.watch_repository import watch_histories
 
 from app.db.models import BaiduHotItem, DouhotWord, WeiboHotItem, XianyuDaily, XianyuItem
 
@@ -410,30 +411,26 @@ def _keyword_entries_rows(db: Session, user_id: int, w: dict, snaps: list) -> tu
     - 每条带 趋势(↑上升期/↓回落期/→平稳) + 环比 + 预测。
     """
     from app.services import keyword_agent
-    from collections import defaultdict
 
-    batches: dict = defaultdict(list)
-    for s in snaps:
-        if getattr(s, "entry_title", ""):
-            batches[s.captured_at.replace(microsecond=0)].append(s)
-    if not batches:
+    # 先定位最新两批，再按主题一次分组。迟到批次按采集时间判归属，趋势沿用快照 ID 顺序。
+    times = sorted({s.captured_at.replace(microsecond=0) for s in snaps if s.entry_title})[-2:]
+    if not times:
         return [], {}, {}
-    ts = sorted(batches)
-    latest_ts, prev_ts = ts[-1], (ts[-2] if len(ts) >= 2 else None)
-    latest, prev = batches[latest_ts], (batches[prev_ts] if prev_ts is not None else [])
-
-    def last_of(blist: list) -> dict:
-        m: dict = {}
-        for s in blist:
-            if s.entry_title:
-                m[s.entry_title] = s
-        return m
-
-    latest_map, prev_map = last_of(latest), last_of(prev)
+    batches: dict[datetime, dict] = {ts: {} for ts in times}
+    for snap in snaps:
+        if snap.entry_title:
+            batch = batches.get(snap.captured_at.replace(microsecond=0))
+            if batch is not None:
+                batch[snap.entry_title] = snap
+    latest_map = batches[times[-1]]
+    prev_map = batches[times[-2]] if len(times) > 1 else {}
+    series: dict[str, list] = {title: [] for title in latest_map}
+    for snap in snaps:
+        if snap.entry_title in series:
+            series[snap.entry_title].append(snap)
     rows = []
     for title, s in latest_map.items():
-        es = sorted([x for x in snaps if x.entry_title == title], key=lambda x: x.id)
-        vals = [e.score for e in es]
+        vals = [e.score for e in sorted(series[title], key=lambda x: x.id)]
         a = keyword_agent.analyze(title, vals)
         tg = getattr(s, "trend_growth", None)  # 用 trends 序列算出的真实趋势
         growth = tg if tg is not None else a.get("growth")
@@ -499,18 +496,13 @@ def _keyword_watch_lines(db: Session, user_id: int, top_n: int = 8) -> list[str]
     榜单搜索类(话题/搜索/视频,逐条记录):列出当前 Top 相关主题,每条带趋势 + 🆕新增。
     """
     from app.services import keyword_agent
-    from app.services.keyword_watch import list_watch
     from config.settings import get_settings
 
-    watches = list_watch(db, user_id)
-    if not watches:
-        return []
     entry_top = getattr(get_settings(), "douhot_watch_daily_top", None) or 100
     lines = ["【关键词关注 · 智能体】"]
-    for w in watches:
-        snaps = repository.watch_snap_series(db, user_id, w["keyword"], section=w.get("section"))
-        entries = [s for s in snaps if getattr(s, "entry_title", "")]
-        if entries:
+    for watch, snaps in watch_histories(db, user_id):
+        w = watch._asdict()
+        if any(s.entry_title for s in snaps):
             lines += _keyword_entries_lines(db, user_id, w, snaps, entry_top)
             continue
         values = [s.score for s in snaps]
@@ -535,17 +527,13 @@ def build_keyword_card(db: Session, user_id: int, settings: Settings,
     `section` 非空时只出该板块的词(供推送到板块专属群;None=全部,推总群)。
     """
     from app.services import keyword_agent
-    from app.services.keyword_watch import list_watch
 
     entry_top = getattr(settings, "douhot_watch_daily_top", None) or 100
     elements = []
-    for w in list_watch(db, user_id):
-        if section and w.get("section") != section:
-            continue
-        snaps = repository.watch_snap_series(db, user_id, w["keyword"], section=w.get("section"))
-        label = SECTION_LABELS.get(w.get("section", ""), w.get("section", ""))
-        entries = [s for s in snaps if getattr(s, "entry_title", "")]
-        if entries:
+    for watch, snaps in watch_histories(db, user_id, section=section or None):
+        w = watch._asdict()
+        label = SECTION_LABELS.get(watch.section, watch.section)
+        if any(s.entry_title for s in snaps):
             rows, prev_map, latest_map = _keyword_entries_rows(db, user_id, w, snaps)
             if not rows:
                 continue

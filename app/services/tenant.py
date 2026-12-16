@@ -679,15 +679,15 @@ def build_weekly_summary(db: Session, user_id: int, settings: Settings) -> str:
 
     # 关注词智能体(近 7 天快照)
     burst, rising = [], []
-    from app.db.models import DouhotWatch
+    from app.db.watch_repository import watch_histories
 
-    watches = db.scalars(select(DouhotWatch).where(DouhotWatch.user_id == user_id)).all()
-    for w in watches:
-        snaps = repository.watch_snap_series(db, user_id, w.keyword, since)
+    for w, snaps in watch_histories(db, user_id, since=since):
         values = [s.score for s in snaps]
         if len(values) >= 2:
             a = keyword_agent.analyze(w.keyword, values)
-            (burst if a["burst"] else rising).append(a)
+            (burst if a["burst"] else rising).append({
+                "keyword": w.keyword, "forecast_next": a["forecast_next"], "growth": a["growth"],
+            })
     if burst:
         lines.append("🔥 可能爆发:")
         for a in sorted(burst, key=lambda r: r["forecast_next"] or 0, reverse=True):

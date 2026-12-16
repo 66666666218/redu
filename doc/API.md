@@ -1848,9 +1848,19 @@ GET `/api/admin/pan/self-check?user_id=1`(perm `logs.view`)
 
 ## 19. 关键词监控 · 手动推卡
 
-- POST `/api/watch/{section}/digest`(section ∈ weibo/baidu/douhot/xianyu/...)
-  立即把该板块「关键词监控」卡片推到飞书(含名次变化 ↑N/↓N);平时每日 08:00 日报自动推。
-  → `{"ok": true, "pushed": true}`(未配飞书 webhook 时 pushed 为 false)。
+2026-12-16 更新。手动推卡、定时日报和实时提醒按当前用户、板块、榜单类型和关键词读取快照，名次对比取该关注最近两批数据。
+
+| 接口名称 | 请求方式 | URL 路径 | 请求参数 |
+| --- | --- | --- | --- |
+| 手动发送关键词监控卡片 | POST | `/api/watch/{section}/digest` | 需登录，路径参数 `section` 为 `weibo`、`baidu`、`douhot` 或 `xianyu`，无 Body 或 Query |
+
+推送成功的响应示例如下。
+
+```json
+{"status":"success"}
+```
+
+无关注时返回 `{"status":"skipped","reason":"no_watch"}`，未配置渠道时返回 `{"status":"skipped","reason":"no_webhook"}`，渠道报告失败时返回 `{"status":"failed"}`。
 
 ### 16b.3 ~~闲鱼扫码登录~~ → **已删除(2026-10-03)**
 

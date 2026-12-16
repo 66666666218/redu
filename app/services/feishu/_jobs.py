@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from app.db import repository
+from app.db.watch_repository import all_watch_histories
 
 from app.db.models import FeishuAlert
 
-from app.services import douhot
 from app.services.job_result import JobResult
 from app.services.push_result import PushTally
 
@@ -31,7 +31,8 @@ from app.utils import get_logger
 from app.utils.sql_order import desc_nulls_last
 logger = get_logger(__name__)
 import app.services.feishu as _pkg  # 兼容 monkeypatch:FeishuClient 等经包命名空间运行时查找
-from app.services.feishu._cards import SECTIONS, SECTION_LABELS, _SERIES, _SHORT, _TABLES, _TS_COL, _agent_confidence_rank, _aligned_row, _batches, _col_set_row, _delta, _keyword_entries_rows, _md_safe, _section_lines, _split_messages, _w, build_daily, build_keyword_card, mask_own
+from app.services.feishu._cards import SECTIONS, SECTION_LABELS, _SERIES, _SHORT, _TABLES, _TS_COL, _batches, _col_set_row, _delta, _md_safe, _section_lines, _split_messages, build_daily, build_keyword_card, mask_own
+from app.services.feishu._watch_alerts import burst_candidates, realtime_cards
 
 
 def run_feishu_daily(settings: Settings | None = None, db: Session | None = None) -> int:
@@ -207,19 +208,18 @@ def feishu_insight_digest_job(settings: Settings | None = None) -> JobResult:
             lines.append(f"📊 板块活跃对比(本周↔上周):{' | '.join(tally)}")
         lines.append("")
         burst_rows, rising_rows = [], []
-        for user in repository.list_enabled_users(db):
-            from app.services.keyword_watch import list_watch
-            for w in list_watch(db, user.id):
-                snaps = repository.watch_snap_series(db, user.id, w["keyword"], since,
-                                                     section=w.get("section"), list_type=w.get("list_type"))
-                values = [s.score for s in snaps]
-                if len(values) < 2:
-                    continue
-                agent = keyword_agent.analyze(w["keyword"], values)
+        for watch, snaps in all_watch_histories(db, enabled_only=True, since=since):
+            values = [s.score for s in snaps]
+            if len(values) < 2:
+                continue
+            agent = keyword_agent.analyze(watch.keyword, values)
+            row = {"keyword": watch.keyword, "growth": agent["growth"]}
+            if agent["burst"]:
                 hist = keyword_agent.history(values, [s.captured_at for s in snaps])
-                row = {**agent, "duration_hours": hist.get("duration_hours"),
-                       "first_rise": hist.get("first_rise"), "peak_value": hist.get("peak_value")}
-                (burst_rows if agent["burst"] else rising_rows).append(row)
+                row.update(forecast_next=agent["forecast_next"], duration_hours=hist.get("duration_hours"))
+                burst_rows.append(row)
+            else:
+                rising_rows.append(row)
         if not burst_rows and not rising_rows:
             lines.append("本周暂无爆点/上升词(需先有关注词并积累多轮采集)")
         if burst_rows:
@@ -250,61 +250,17 @@ def run_feishu_keyword_alerts(user_id: int, settings: Settings | None = None, db
     settings = settings or get_settings()
     if not _pkg.webhook_for(settings, "douhot"):
         return 0
-    from app.services import keyword_agent
     from app.db import get_session_local
 
     own_session = db is None
     db = db or get_session_local()()
     pushed = 0
     try:
-        from app.services.keyword_watch import list_watch
-        watches = list_watch(db, user_id)
-        if not watches:
-            return 0
-        client = _pkg.FeishuClient(_pkg.webhook_for(settings, "douhot"), settings.feishu_secret)
-        hits: list[dict] = []
-        for w in watches:
-            snaps = repository.watch_snap_series(db, user_id, w["keyword"], section=w.get("section"),
-                                                 list_type=w.get("list_type"))
-            entries = [s for s in snaps if getattr(s, "entry_title", "")]
-            if entries:
-                # 逐条类(话题/搜索/视频):每个相关主题独立判爆发,推具体哪个主题,而非整个词聚合
-                by_entry: dict[str, list] = {}
-                for s in entries:
-                    by_entry.setdefault(s.entry_title, []).append(s)
-                for title, es in by_entry.items():
-                    vals = [e.score for e in es]
-                    if not vals:
-                        continue
-                    a = keyword_agent.analyze(title, vals)
-                    tg = getattr(es[-1], "trend_growth", None)
-                    boom = a["burst"] or (tg is not None and tg >= 1.0)  # 预测爆发 或 趋势暴涨
-                    if not boom:
-                        continue
-                    if not (tg is not None and tg >= 1.0):  # 趋势暴涨客观爆发,免置信度门槛
-                        if a.get("confidence") not in ("高", "中"):
-                            continue
-                        if _agent_confidence_rank(a.get("confidence")) < _agent_confidence_rank(settings.feishu_burst_min_confidence):
-                            continue
-                    if _in_cooldown(db, user_id, "keyword_burst", title, settings):
-                        continue
-                    hits.append({"keyword": title, "forecast_next": a.get("forecast_next"),
-                                 "growth": tg if tg is not None else a.get("growth")})
-            else:
-                values = [s.score for s in snaps]
-                if not values:
-                    continue
-                agent = keyword_agent.analyze(w["keyword"], values)
-                if not agent["burst"]:
-                    continue
-                if agent.get("confidence") not in ("高", "中"):
-                    continue
-                if _agent_confidence_rank(agent.get("confidence")) < _agent_confidence_rank(settings.feishu_burst_min_confidence):
-                    continue
-                if _in_cooldown(db, user_id, "keyword_burst", w["keyword"], settings):
-                    continue
-                hits.append(agent)
+        candidates = burst_candidates(db, user_id, settings)
+        hits = [hit for hit in candidates
+                if not _in_cooldown(db, user_id, "keyword_burst", hit["keyword"], settings)]
         if hits:
+            client = _pkg.FeishuClient(_pkg.webhook_for(settings, "douhot"), settings.feishu_secret)
             lines = ["🔮 智能体预测 · 可能爆发"]
             for a in hits:
                 fc = f"预测 {a['forecast_next']:.0f} " if a.get("forecast_next") is not None else ""
@@ -318,6 +274,8 @@ def run_feishu_keyword_alerts(user_id: int, settings: Settings | None = None, db
     finally:
         if own_session:
             db.close()
+
+
 def _mark_alerted(db: Session, user_id: int, section: str, title: str, reason: str) -> None:
     title = title[:200]  # 与 feishu_alert_gate 的 title[:200] 截断一致,否则冷却查不到
     row = db.scalar(
@@ -521,6 +479,8 @@ def run_feishu_realtime(
     finally:
         if own_session:
             db.close()
+
+
 def run_feishu_keyword_realtime(user_id: int, settings: Settings | None = None, db: Session | None = None) -> int:
     """话题词(榜单搜索类)实时提醒:检测到 新进/上升/预测爆发 主题即推一条(冷却去重,不刷屏)。
 
@@ -530,7 +490,6 @@ def run_feishu_keyword_realtime(user_id: int, settings: Settings | None = None, 
     settings = settings or get_settings()
     if not _pkg.webhook_for(settings, "douhot"):
         return 0
-    from app.services.keyword_watch import list_watch
     from app.db import get_session_local
 
     own_session = db is None
@@ -538,55 +497,12 @@ def run_feishu_keyword_realtime(user_id: int, settings: Settings | None = None, 
     pushed = 0
     try:
         client = _pkg.FeishuClient(_pkg.webhook_for(settings, "douhot"), settings.feishu_secret)
-        for w in list_watch(db, user_id):
-            if w.get("section") != "douhot" or w.get("list_type") not in ("search", "video", "topic"):
+        # 先读完流式结果。每次发送前再查冷却，同一轮已送达的同名词仍可拦截。
+        for keyword, card in realtime_cards(db, user_id):
+            if _in_cooldown(db, user_id, "kw_realtime", keyword, settings):
                 continue
-            snaps = repository.watch_snap_series(db, user_id, w["keyword"], section="douhot")
-            if not any(getattr(s, "entry_title", "") for s in snaps):
-                continue
-            rows, prev_map, _ = _keyword_entries_rows(db, user_id, w, snaps)
-            if not rows:
-                continue
-            # 汇总有变化的主题(去重:一个主题只显示一次,标最优先信号 🔴重点>↑上升>🆕新进)
-            prio = {"重点": 0, "上升": 1, "新进": 2}
-
-            def sig_of(r: dict) -> tuple[int, str] | None:
-                if r.get("burst"):
-                    g = f"+{r['growth'] * 100:.0f}%" if r.get("growth") is not None and r["growth"] > 0 else ""
-                    return (prio["重点"], f"🔴重点 {g}".rstrip())
-                if r["trend"] == "上升期" and r.get("growth") is not None and r["growth"] > 0:
-                    return (prio["上升"], f"↑上升 +{r['growth'] * 100:.0f}%")
-                if r["marker"] == "🆕":
-                    return (prio["新进"], "🆕新进")
-                return None
-
-            changed: dict[str, tuple[int, str, dict]] = {}
-            for r in rows:
-                s = sig_of(r)
-                if s:
-                    changed[r["title"]] = (s[0], s[1], r)
-            if not changed:
-                continue
-            if _in_cooldown(db, user_id, "kw_realtime", w["keyword"], settings):
-                continue
-            items = sorted(changed.values(), key=lambda x: (x[0], -x[2]["score"]))[:12]
-            fk = w.get("filter_keyword") or ""
-            fks = (f"·只含「{fk}」" if fk else "")
-            dw = w.get("date_window") or douhot._default_window(w["list_type"])
-            # 左对齐列(全角空格补齐),缺省填 —
-            cols = [("名称", 28), ("热度值", 12), ("变化", 12)]
-            table = [_aligned_row("  ", cols)]
-            for p, sig, r in items:
-                table.append(_aligned_row("  ", [(r['title'][:12], 28), (_w(r['score']), 12), (sig, 12)]))
-            card = {
-                "config": {"wide_screen_mode": True},
-                "header": {"template": "blue",
-                           "title": {"tag": "plain_text",
-                                     "content": f"📌 话题词监控 · {w['keyword']}({douhot._window_label(dw)}){fks}"}},
-                "elements": [{"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(table)}}],
-            }
             if client.send_card(card):
-                _mark_alerted(db, user_id, "kw_realtime", w["keyword"], "话题词变化")
+                _mark_alerted(db, user_id, "kw_realtime", keyword, "话题词变化")
                 pushed += 1
         return pushed
     finally:
