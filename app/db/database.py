@@ -360,8 +360,8 @@ def get_db() -> Generator[Session, None, None]:
         db.close()
 
 
-def init_db() -> None:
-    """按当前 metadata 建表(幂等)。
+def init_db(*, migrate: bool = True) -> None:
+    """按当前 metadata 补建缺失的表。独立调度只建表，历史列和数据迁移仍由 API 入口负责。
 
     连不上库时不阻断启动(等 MySQL 就绪后重启即可),但**必须把完整堆栈记成 ERROR**:
     早前只打一行 WARNING,加上生产日志未初始化,结果建表失败被静默吞掉——
@@ -371,7 +371,8 @@ def init_db() -> None:
 
     try:
         Base.metadata.create_all(bind=get_engine())
-        _migrate()
+        if migrate:
+            _migrate()
     except Exception:  # noqa: BLE001
         import logging
 

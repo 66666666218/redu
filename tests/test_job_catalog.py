@@ -8,6 +8,8 @@ import pytest
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.schedulers.base import BaseScheduler
 from apscheduler.schedulers.blocking import BlockingScheduler
+from sqlalchemy import create_engine, inspect, select
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.services import scheduler
 from config.settings import Settings
@@ -59,3 +61,42 @@ def test_catalog_takes_one_settings_snapshot(monkeypatch: pytest.MonkeyPatch, se
     snapshot.assert_called_once_with()
     assert (jobs["disk_guard"]["hour"], jobs["disk_guard"]["minute"]) == ("2", "11")
     assert (jobs["douhot_window_tick"]["hour"], jobs["douhot_window_tick"]["minute"]) == ("13", "14")
+
+
+def test_standalone_creates_tables_before_registration(monkeypatch: pytest.MonkeyPatch,
+                                                       settings: Settings) -> None:
+    """用真实的作业注册流程验证独立启动顺序，不启动调度线程或外发消息。"""
+    from app import main
+    from app.db import database
+    from app.db.models import JobHeartbeat, SystemConfig, User, UserSchedule
+
+    engine = create_engine("sqlite://")
+    sessions = sessionmaker(engine, autoflush=False, expire_on_commit=False)
+    monkeypatch.setattr(database, "get_engine", lambda: engine)
+    monkeypatch.setattr(database, "get_session_local", lambda: sessions)
+    monkeypatch.setattr(scheduler, "get_settings", lambda: settings)
+    monkeypatch.setattr("config.settings.get_settings", lambda: settings)
+    for method in ("setup_logging", "disable_env_proxies", "_disable_dead_proxy"):
+        monkeypatch.setattr(main, method, Mock())
+    monkeypatch.setattr(scheduler, "_scheduler_kwargs", lambda: {"timezone": "Asia/Shanghai"})
+    started = Mock()
+    monkeypatch.setattr(BlockingScheduler, "start", started)
+    try:
+        for model in (User, SystemConfig, UserSchedule):
+            model.__table__.create(engine)
+        with sessions.begin() as db:
+            db.add(User(id=1, username="test", email="test@example.test", password_hash="x"))
+            db.add(UserSchedule(user_id=1, section="wechat", interval_minutes=360))
+            db.add(SystemConfig(key="push_timeline_last_tick", value="2026-12-16 07:30:00"))
+        assert not inspect(engine).has_table("push_tasks")
+        for _ in range(2):
+            main.run_scheduler()
+            assert inspect(engine).has_table("push_tasks")
+            with Session(engine) as db:
+                beat = db.get(JobHeartbeat, "push_timeline")
+                assert beat is not None and beat.first_seen_at and beat.run_count == 0
+                assert db.scalar(select(UserSchedule.interval_minutes)) == 360
+                assert db.get(SystemConfig, "push_timeline_last_tick").value == "2026-12-16 07:30:00"
+        assert started.call_count == 2
+    finally:
+        engine.dispose()

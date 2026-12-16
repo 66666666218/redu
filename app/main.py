@@ -19,6 +19,7 @@ import sys
 from apscheduler.schedulers.blocking import BlockingScheduler
 
 from config.settings import get_settings
+from app.db import init_db
 from app.services.scheduler import build_jobs
 from app.utils import disable_env_proxies, get_logger, setup_logging
 
@@ -50,6 +51,8 @@ def run_scheduler() -> None:
 
     from app.services.scheduler import _scheduler_kwargs
 
+    # 独立进程可能先于 API 启动。作业注册会立即写心跳，首次检查也需要推送任务表。
+    init_db(migrate=False)
     # 参数与 API 内嵌调度器完全一致(线程池 24/合并/5min 补跑),两模式行为不漂移
     scheduler = BlockingScheduler(**_scheduler_kwargs())
     build_jobs(scheduler)
