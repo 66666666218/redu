@@ -1,0 +1,78 @@
+"""板块趋势的窄列查询，页面可只读取参与展示的标题。"""
+from __future__ import annotations
+
+from collections.abc import Collection
+from datetime import datetime, timedelta
+from typing import TypeVar
+
+from sqlalchemy import Select, case, func, select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import InstrumentedAttribute, Session
+from sqlalchemy.sql.elements import ColumnElement
+
+from app.db.models import BaiduHotItem, DouhotWord, WeiboHotItem, XianyuDaily
+
+_Time = TypeVar("_Time", datetime, str)
+_Score = TypeVar("_Score", int, float)
+
+
+def _cutoff(days: int) -> datetime:
+    # 这四张表沿用采集端写入的本地无时区时间。
+    return datetime.now() - timedelta(days=days)  # noqa: DTZ005
+
+
+def _series(db: Session, stmt: Select[tuple[str, _Time, _Score]],
+            key: InstrumentedAttribute[str] | ColumnElement[str],
+            titles: Collection[str] | None) -> dict[str, list[tuple[_Time, _Score]]]:
+    """None 表示整个窗口，空集合直接返回。历史记录分批取回，避免加载完整 ORM 实体。"""
+    names = None if titles is None else tuple(dict.fromkeys(titles))
+    if names == ():
+        return {}
+    if names is not None:
+        stmt = stmt.where(key.in_(names))
+    data: dict[str, list[tuple[_Time, _Score]]] = {}
+    try:
+        with db.execute(stmt.execution_options(yield_per=512)) as rows:
+            for title, timestamp, score in rows:
+                data.setdefault(title, []).append((timestamp, score))
+    except SQLAlchemyError as exc:
+        raise RuntimeError("读取板块趋势失败") from exc
+    return data
+
+
+def weibo_heat_series(db: Session, user_id: int, days: int = 7, *,
+                      titles: Collection[str] | None = None) -> dict[str, list[tuple[datetime, int]]]:
+    m = WeiboHotItem
+    stmt = select(m.title, m.captured_at, m.heat).where(
+        m.user_id == user_id, m.captured_at >= _cutoff(days),
+    ).order_by(m.id)
+    return _series(db, stmt, m.title, titles)
+
+
+def baidu_heat_series(db: Session, user_id: int, days: int = 7, *,
+                      titles: Collection[str] | None = None) -> dict[str, list[tuple[datetime, int]]]:
+    m = BaiduHotItem
+    stmt = select(m.title, m.captured_at, m.heat).where(
+        m.user_id == user_id, m.captured_at >= _cutoff(days),
+    ).order_by(m.id)
+    return _series(db, stmt, m.title, titles)
+
+
+def douhot_score_series(db: Session, user_id: int, days: int = 7, *,
+                        titles: Collection[str] | None = None) -> dict[str, list[tuple[datetime, float]]]:
+    m = DouhotWord
+    stmt = select(m.title, m.created_at, m.score).where(
+        m.user_id == user_id, m.created_at >= _cutoff(days),
+    ).order_by(m.id)
+    return _series(db, stmt, m.title, titles)
+
+
+def xianyu_want_series(db: Session, user_id: int, days: int = 30, *,
+                       titles: Collection[str] | None = None) -> dict[str, list[tuple[str, float]]]:
+    m = XianyuDaily
+    # 与商品页的 title or item_id 一致。保留只含空格的非空标题。
+    key = case((func.length(m.title) > 0, m.title), else_=m.item_id)
+    stmt = select(key, m.snap_date, m.want_count).where(
+        m.user_id == user_id, m.snap_date >= _cutoff(days).date().isoformat(),
+    ).order_by(m.snap_date, m.id)
+    return _series(db, stmt, key, titles)

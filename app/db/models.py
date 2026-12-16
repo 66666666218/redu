@@ -264,6 +264,15 @@ class XianyuDaily(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
 
 
+# 与各板块的时间窗口、最近两批榜单和每日快照查询共用。主键索引仍用于取最近记录。
+TREND_WINDOW_INDEXES = (
+    Index("ix_weibo_user_captured", WeiboHotItem.user_id, WeiboHotItem.captured_at),
+    Index("ix_baidu_user_captured", BaiduHotItem.user_id, BaiduHotItem.captured_at),
+    Index("ix_douhot_user_created", DouhotWord.user_id, DouhotWord.created_at),
+    Index("ix_xianyu_user_date", XianyuDaily.user_id, XianyuDaily.snap_date),
+)
+
+
 class DouhotWatch(Base):
     """关键词监控:用户自选板块 + 榜单类型 + 关键词(微博/闲鱼/抖音/百度通用)。
 

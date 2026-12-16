@@ -6,7 +6,7 @@
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -23,6 +23,12 @@ from app.db.models import (
     WeiboTrend,
     XianyuDaily,
     XianyuItem,
+)
+from app.db.trend_repository import (  # noqa: F401 - 保留现有业务模块使用的查询入口
+    baidu_heat_series,
+    douhot_score_series,
+    weibo_heat_series,
+    xianyu_want_series,
 )
 
 
@@ -59,38 +65,12 @@ def weibo_rising(db: Session, user_id: int, limit: int = 20) -> list[WeiboTrend]
     ).all()
 
 
-def weibo_heat_series(db: Session, user_id: int, days: int = 7) -> dict[str, list[tuple[datetime, int]]]:
-    """每热搜词的 (captured_at, heat) 序列,按采集时间升序。
-
-    只取近 `days` 天:趋势/Agent 只需近几轮,全量加载随库龄线性劣化(旧库拖慢每轮告警)。
-    """
-    cutoff = datetime.now() - timedelta(days=days)
-    rows = db.scalars(select(WeiboHotItem).where(
-        WeiboHotItem.user_id == user_id, WeiboHotItem.captured_at >= cutoff
-    ).order_by(WeiboHotItem.id.asc())).all()
-    series: dict[str, list[tuple[datetime, int]]] = {}
-    for r in rows:
-        series.setdefault(r.title, []).append((r.captured_at, r.heat))
-    return series
-
-
 def baidu_items(db: Session, user_id: int, limit: int | None = None, desc: bool = True) -> list[BaiduHotItem]:
     stmt = select(BaiduHotItem).where(BaiduHotItem.user_id == user_id)
     stmt = stmt.order_by(BaiduHotItem.id.desc()) if desc else stmt.order_by(BaiduHotItem.id.asc())
     if limit:
         stmt = stmt.limit(limit)
     return db.scalars(stmt).all()
-
-
-def baidu_heat_series(db: Session, user_id: int, days: int = 7) -> dict[str, list[tuple[datetime, int]]]:
-    cutoff = datetime.now() - timedelta(days=days)
-    rows = db.scalars(select(BaiduHotItem).where(
-        BaiduHotItem.user_id == user_id, BaiduHotItem.captured_at >= cutoff
-    ).order_by(BaiduHotItem.id.asc())).all()
-    series: dict[str, list[tuple[datetime, int]]] = {}
-    for r in rows:
-        series.setdefault(r.title, []).append((r.captured_at, r.heat))
-    return series
 
 
 # ---- 抖音(内容词)----
@@ -106,17 +86,6 @@ def douhot_top_words(db: Session, user_id: int, limit: int = 100) -> list[Douhot
     return db.scalars(
         select(DouhotWord).where(DouhotWord.user_id == user_id).order_by(DouhotWord.score.desc()).limit(limit)
     ).all()
-
-
-def douhot_score_series(db: Session, user_id: int, days: int = 7) -> dict[str, list[tuple[datetime, float]]]:
-    cutoff = datetime.now() - timedelta(days=days)
-    rows = db.scalars(select(DouhotWord).where(
-        DouhotWord.user_id == user_id, DouhotWord.created_at >= cutoff
-    ).order_by(DouhotWord.id.asc())).all()
-    series: dict[str, list[tuple[datetime, float]]] = {}
-    for r in rows:
-        series.setdefault(r.title, []).append((r.created_at, r.score))
-    return series
 
 
 # ---- 闲鱼 ----
@@ -139,19 +108,6 @@ def get_xianyu_daily(db: Session, user_id: int, item_id: str, snap_date: str) ->
             XianyuDaily.user_id == user_id, XianyuDaily.item_id == item_id, XianyuDaily.snap_date == snap_date
         )
     )
-
-
-def xianyu_want_series(db: Session, user_id: int, days: int = 30) -> dict[str, list[tuple[str, float]]]:
-    cutoff = (datetime.now() - timedelta(days=days)).date().isoformat()
-    series: dict[str, list[tuple[str, float]]] = {}
-    rows = db.scalars(
-        select(XianyuDaily).where(
-            XianyuDaily.user_id == user_id, XianyuDaily.snap_date >= cutoff
-        ).order_by(XianyuDaily.snap_date.asc())
-    ).all()
-    for r in rows:
-        series.setdefault(r.title or r.item_id, []).append((r.snap_date, r.want_count))
-    return series
 
 
 # ---- 关键词监控 ----

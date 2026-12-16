@@ -1,6 +1,8 @@
 """用户数据与采集频率路由:dashboard / platform-agent / xianyu / schedules / push-timeline。"""
 from __future__ import annotations
 
+from typing import Annotated
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
@@ -22,19 +24,29 @@ def dashboard(user: User = Depends(get_current_user), db: Session = Depends(get_
 
 
 @router.get("/api/platform-agent")
-def platform_agent(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """多平台智能体预测:微博/闲鱼热点趋势 + 预测(与抖音同一套逻辑)。"""
-    return tenant.platform_agent(db, user.id)
+def platform_agent(user: Annotated[User, Depends(get_current_user)],
+                   db: Annotated[Session, Depends(get_db)]) -> dict:
+    """微博和闲鱼热点趋势预测。"""
+    try:
+        return tenant.platform_agent(db, user.id)
+    except Exception as exc:
+        logger.exception("读取多平台预测失败")
+        raise HTTPException(500, "读取多平台预测失败，请稍后重试") from exc
 
 
 @router.get("/api/platform/{platform}")
-def platform_view(platform: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def platform_view(platform: str, user: Annotated[User, Depends(get_current_user)],
+                  db: Annotated[Session, Depends(get_db)]) -> dict:
     """某板块独立页数据:最新榜单 + 每词智能体趋势/预测。"""
     if platform not in ("weibo", "xianyu", "douhot", "baidu"):
         raise HTTPException(400, "不支持的平台")
     from app.services.keyword_watch import platform_view as _view
 
-    return _view(db, user.id, platform)
+    try:
+        return _view(db, user.id, platform)
+    except Exception as exc:
+        logger.exception("读取板块趋势失败 platform=%s", platform)
+        raise HTTPException(500, "读取板块趋势失败，请稍后重试") from exc
 
 
 @router.get("/api/cross/rising")

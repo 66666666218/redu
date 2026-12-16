@@ -7,15 +7,16 @@
 """
 from __future__ import annotations
 
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime
+from heapq import nlargest
 
 from sqlalchemy.orm import Session
 
-from config.settings import Settings
 from app.db import repository
 from app.db.models import DouhotWatch, DouhotWatchSnap
 from app.services import douhot, xianyu
-
+from config.settings import Settings
 
 _WORD_TYPES = ("word", "search", "subscribe", "video", "topic")
 _SECTIONS = ("weibo", "xianyu", "douhot", "baidu")
@@ -163,75 +164,63 @@ def douhot_watch_analytics(session: Session, user_id: int) -> list[dict]:
     return watch_analytics("douhot", session, user_id)  # 兼容旧调用
 
 
-def platform_view(session: Session, user_id: int, platform: str, top_n: int = 50) -> dict:
-    """某板块的独立页数据:最新榜单条目 + 每词智能体趋势/预测。
+def _leaderboard(session: Session, user_id: int, platform: str, limit: int) -> list[tuple[str, float]]:
+    """保留原榜单的名次和重复条目。闲鱼先折叠同一资源的不同商品 ID。"""
+    if platform == "weibo":
+        return [(r.title, r.heat) for r in repository.weibo_items(session, user_id, limit=limit)]
+    if platform == "baidu":
+        return [(r.title, r.heat) for r in repository.baidu_items(session, user_id, limit=limit)]
+    if platform == "douhot":
+        return [(r.title, r.score) for r in repository.douhot_words(session, user_id, limit=limit)]
+    if platform == "xianyu":
+        items = repository.xianyu_items(session, user_id, limit=limit * 4)
+        return [(r.title or r.item_id, 0) for r in xianyu.dedupe_resources(items, limit)]
+    return []
 
-    platform ∈ weibo/baidu(xianyu/douhot)。返回
-    {items:[{name, score, trend_label, growth, forecast_next, burst}], count}.
-    """
+
+def platform_view(session: Session, user_id: int, platform: str, top_n: int = 50) -> dict:
+    """先取榜单，再一次读取其中各词的历史。每个词只做一次预测。"""
     from app.services import keyword_agent
 
-    if platform == "weibo":
-        series = repository.weibo_heat_series(session, user_id)
-        latest = repository.weibo_items(session, user_id, limit=top_n)
-        name = lambda r: r.title  # noqa: E731
-        val = lambda r: r.heat  # noqa: E731
-    elif platform == "baidu":
-        series = repository.baidu_heat_series(session, user_id)
-        latest = repository.baidu_items(session, user_id, limit=top_n)
-        name = lambda r: r.title  # noqa: E731
-        val = lambda r: r.heat  # noqa: E731
-    elif platform == "douhot":
-        series = repository.douhot_score_series(session, user_id)
-        latest = repository.douhot_words(session, user_id, limit=top_n)
-        name = lambda r: r.title  # noqa: E731
-        val = lambda r: r.score  # noqa: E731
-    elif platform == "xianyu":
-        series = repository.xianyu_want_series(session, user_id)
-        # 多取 4 倍再按资源键折叠:同一商品重上架换 ID 会有多行,榜单只留一条
-        latest = xianyu.dedupe_resources(
-            repository.xianyu_items(session, user_id, limit=top_n * 4), top_n)
-        name = lambda r: r.title or r.item_id  # noqa: E731
-        val = lambda r: 0  # noqa: E731
-    else:
+    latest = _leaderboard(session, user_id, platform, top_n) if top_n > 0 else []
+    if not latest:
         return {"platform": platform, "count": 0, "items": []}
-
+    loaders = {
+        "weibo": repository.weibo_heat_series, "baidu": repository.baidu_heat_series,
+        "douhot": repository.douhot_score_series, "xianyu": repository.xianyu_want_series,
+    }
+    names = list(dict.fromkeys(title for title, _ in latest))
+    series = loaders[platform](session, user_id, titles=names)
+    analyses = {name: keyword_agent.analyze(name, [v for _, v in series.get(name, [])]) for name in names}
     out = []
-    for idx, r in enumerate(latest, start=1):
-        n = name(r)
-        pts = series.get(n, [])
-        a = keyword_agent.analyze(n, [v for _, v in pts])
+    for idx, (name, score) in enumerate(latest, start=1):
+        agent = analyses[name]
         out.append({
-            "name": n, "score": val(r), "rank": idx,
-            "trend_label": a["trend_label"], "growth": a["growth"],
-            "forecast_next": a["forecast_next"], "burst": a["burst"], "points": a["points"],
-            "hot": idx <= 3,   # 实时大热点:当前榜单前3(不管是否预测爆发)——吃瓜大瓜也能标出
+            "name": name, "score": score, "rank": idx,
+            "trend_label": agent["trend_label"], "growth": agent["growth"],
+            "forecast_next": agent["forecast_next"], "burst": agent["burst"], "points": agent["points"],
+            "hot": idx <= 3,
         })
-    return {"platform": platform, "count": len(out), "items": out[:top_n]}
+    return {"platform": platform, "count": len(out), "items": out}
+
+
+def _top_predictions(data: Mapping[str, Sequence[tuple[datetime | str, float]]], top_n: int) -> list[dict]:
+    """只保留入榜结果。相同分数按序列首次出现的次序排列。"""
+    from app.services import keyword_agent
+
+    def predictions() -> Iterator[dict]:
+        for title, series in data.items():
+            if len(series) >= 2:
+                values = [v for _, v in series]
+                agent = keyword_agent.analyze(title, values)
+                yield {**agent, "title": title, "series": values}
+
+    return nlargest(top_n, predictions(), key=lambda a: (a["burst"], a["forecast_next"] or 0))
 
 
 def platform_agent(session: Session, user_id: int, top_n: int = 8) -> dict:
-    """多平台智能体:把微博热度 / 闲鱼想要数 的历史序列喂给 `keyword_agent`,
-    产出各平台的热点趋势 + 预测(与抖音同一套逻辑)。返回 {weibo, xianyu}。
-
-    - weibo:按 微博热搜词 的 heat 序列(多轮采集)判定趋势并预测下一轮热度
-    - xianyu:按 商品 的 want_count 序列(每日快照)判定趋势并预测
-    """
-    from app.services import keyword_agent
-
-    def run(maker: object) -> list[dict]:
-        out = []
-        for title, series in maker:  # type: ignore[attr-defined]
-            if len(series) < 2:
-                continue
-            a = keyword_agent.analyze(title, [v for _, v in series])
-            a["title"] = title
-            a["series"] = [v for _, v in series]
-            out.append(a)
-        out.sort(key=lambda x: (x["burst"], x["forecast_next"] or 0), reverse=True)
-        return out[:top_n]
-
-    weibo = run(repository.weibo_heat_series(session, user_id).items())  # type: ignore[arg-type]
-    xy = run(repository.xianyu_want_series(session, user_id).items())  # type: ignore[arg-type]
-
-    return {"weibo": weibo, "xianyu": xy}
+    """多平台预测使用整个时间窗口内的微博热度和闲鱼想要数，各取前 top_n 条。"""
+    return {
+        "weibo": _top_predictions(repository.weibo_heat_series(session, user_id), top_n),
+        "xianyu": _top_predictions(repository.xianyu_want_series(session, user_id), top_n),
+    }
