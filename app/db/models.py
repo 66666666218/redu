@@ -273,6 +273,15 @@ TREND_WINDOW_INDEXES = (
 )
 
 
+# 榜单查询和索引使用相同的排序规则，同分时保留先入库的记录在前。
+DOUHOT_SCORE_ORDER = (DouhotWord.score.desc(), DouhotWord.id.asc())
+XIANYU_HOT_ORDER = (XianyuItem.hit_keywords.desc(), XianyuItem.best_rank.asc(), XianyuItem.id.asc())
+DASHBOARD_INDEXES = (
+    Index("ix_douhot_user_score", DouhotWord.user_id, *DOUHOT_SCORE_ORDER),
+    Index("ix_xianyu_user_rank", XianyuItem.user_id, *XIANYU_HOT_ORDER),
+)
+
+
 class DouhotWatch(Base):
     """关键词监控:用户自选板块 + 榜单类型 + 关键词(微博/闲鱼/抖音/百度通用)。
 

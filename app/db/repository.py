@@ -12,6 +12,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.models import (
+    DOUHOT_SCORE_ORDER,
+    XIANYU_HOT_ORDER,
     AlertRecord,
     BaiduHotItem,
     DouhotWatch,
@@ -84,7 +86,7 @@ def douhot_words(db: Session, user_id: int, limit: int | None = None, desc: bool
 
 def douhot_top_words(db: Session, user_id: int, limit: int = 100) -> list[DouhotWord]:
     return db.scalars(
-        select(DouhotWord).where(DouhotWord.user_id == user_id).order_by(DouhotWord.score.desc()).limit(limit)
+        select(DouhotWord).where(DouhotWord.user_id == user_id).order_by(*DOUHOT_SCORE_ORDER).limit(limit)
     ).all()
 
 
@@ -92,7 +94,7 @@ def douhot_top_words(db: Session, user_id: int, limit: int = 100) -> list[Douhot
 def xianyu_items(db: Session, user_id: int, limit: int = 30) -> list[XianyuItem]:
     return db.scalars(
         select(XianyuItem).where(XianyuItem.user_id == user_id)
-        .order_by(XianyuItem.hit_keywords.desc(), XianyuItem.best_rank.asc()).limit(limit)
+        .order_by(*XIANYU_HOT_ORDER).limit(limit)
     ).all()
 
 

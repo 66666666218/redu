@@ -19,8 +19,14 @@ router = APIRouter()
 
 
 @router.get("/api/dashboard")
-def dashboard(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return tenant.dashboard(db, user.id)
+def dashboard(user: Annotated[User, Depends(get_current_user)],
+              db: Annotated[Session, Depends(get_db)]) -> dict:
+    """当前用户的热榜和公众号概览。"""
+    try:
+        return tenant.dashboard(db, user.id)
+    except Exception as exc:
+        logger.exception("读取用户仪表盘失败")
+        raise HTTPException(500, "读取用户仪表盘失败，请稍后重试") from exc
 
 
 @router.get("/api/platform-agent")

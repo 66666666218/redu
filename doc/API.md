@@ -1779,7 +1779,28 @@ GET `/api/admin/pan/self-check?user_id=1`(perm `logs.view`)
 ```
 
 ### 16.5 用户仪表盘
-- GET `/api/dashboard` → 微博上涨 + 闲鱼热榜(24h 资源去重) + 抖音热词,按 user 隔离。
+| 接口名称 | 请求方式 | URL 路径 | 请求参数（Body / Query） | 权限 |
+|---|---|---|---|---|
+| 用户仪表盘 | GET | `/api/dashboard` | 均无 | 登录后仅返回当前用户的数据 |
+
+2026-12-16 更新。响应字段保持兼容。微博取最近 20 条趋势记录。闲鱼按命中词数降序、最佳排名升序取累计榜前 120 条，再按资源去重，最多返回 30 条。抖音按分数降序取前 100 条。两榜同分同排名时按记录 ID 升序排列。
+
+`wechat_overview.benchmarks` 为启用的对标号总数。其余概览限最近入库的 60 篇文章，入库时间相同按 ID 降序。`burst` 统计所有标为“爆点苗头”的文章，`pan_articles` 统计有网盘类型的文章。`top_pan` 从后者按阅读数降序取前 5 篇，阅读数相同保留最近入库的在前。`my_link` 取首条非空转存链接，没有时为空字符串。
+
+**响应示例（200）**
+```json
+{
+  "weibo_trends": [{"keyword": "春游", "growth": 0.52, "slope": 21.0, "decided_at": "2026-12-16T08:00:00"}],
+  "xianyu_hot": [{"item_id": "123", "title": "摄影教程", "price": "12.5", "hit_keywords": 6, "best_rank": 2}],
+  "douhot_words": [{"title": "雪景", "score": 800.0, "trend_delta": 2.0}],
+  "wechat_overview": {
+    "benchmarks": 2, "burst": 1, "pan_articles": 1,
+    "top_pan": [{"title": "摄影教程", "pan_types": "夸克", "read_num": 750, "my_link": "", "trend_flag": "爆点苗头"}]
+  }
+}
+```
+
+读取失败返回 HTTP 500，响应为 `{"detail":"读取用户仪表盘失败，请稍后重试"}`。
 
 ### 16.6 用户 SMTP(邮件通知自配)
 - GET `/api/user/smtp` → `{"host","port","user","from_name"}`(**不含密码**)

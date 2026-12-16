@@ -1,7 +1,8 @@
 """多租户服务:用【该用户自己】的 Cookie 采集,结果按 user_id 隔离存 MySQL。
 
-本模块 = **采集编排 + 仪表盘 + 判涨**(每个平台的运行器与大屏数据)。
+本模块负责各平台的采集编排与判涨。
 已拆分的域:
+- 用户仪表盘与公众号概览 → `dashboard.py`
 - 闲鱼分析(每日快照/深度采集/涨跌)→ `xianyu_analytics.py`
 - 关键词监控 + 智能体预测 → `keyword_watch.py`
 - 共享 `_base`/`_record_run` → `tenant_base.py`
@@ -12,10 +13,9 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from config.settings import Settings, get_settings
 from app.db.models import (
     AlertRecord,
     BaiduHotItem,
@@ -30,8 +30,10 @@ from app.db.models import (
 )
 from app.services import alert_service, baidu, collector, douhot, xianyu
 from app.services.cookie_store import get_cookies, set_cookie
+from app.services.dashboard import dashboard  # noqa: F401 - 兼容原有的 tenant.dashboard 入口
 from app.services.job_result import JobResult
 from app.services.push_result import PushTally
+from config.settings import Settings, get_settings
 
 # 闲鱼同会话互斥锁:mtop 会话不耐受并发(双 client 同 token 并发 → 服务端风控作废会话,
 # 2026-09-30 11:06 后全 ILLEGAL 的诱因之一)。进程内非阻塞,拿不到即跳过本轮。
@@ -621,51 +623,6 @@ def _douhot_rising(session, user_id: int, settings: Settings, now) -> list[dict]
         session.add(AlertRecord(user_id=user_id, keyword=r["title"],
                                 reason=f"抖音内容词飙升指数环比 {r['growth']:.0%}", triggered_at=now))
     return kept
-
-
-def dashboard(session: Session, user_id: int) -> dict:
-    """用户仪表盘:微博上涨 + 闲鱼热榜 + 抖音热词(按 user 隔离)。"""
-    trends = [
-        {
-            "keyword": r.keyword,
-            "growth": r.growth,
-            "slope": r.slope,
-            "decided_at": r.decided_at.isoformat() if r.decided_at else None,
-        }
-        for r in repository.weibo_rising(session, user_id, limit=20)
-    ]
-    # 多取 4 倍再按资源键折叠:同一商品在 24h 去重窗口外重上架会留下多行,大盘只留一条
-    xianyu_rows = xianyu.dedupe_resources(
-        repository.xianyu_items(session, user_id, limit=120), 30)
-    douhot_rows = repository.douhot_top_words(session, user_id, limit=100)
-    # 公众号概览:盘链文 Top5(按阅读)+爆点/苗头计数
-    from app.db.models import WechatArticle, WechatBenchmark
-    wechat_rows = session.scalars(select(WechatArticle).where(
-        WechatArticle.user_id == user_id).order_by(
-        WechatArticle.created_at.desc()).limit(60)).all()
-    wechat_pan = [r for r in wechat_rows if r.pan_types]
-    wechat_top = sorted(wechat_pan, key=lambda r: -(r.read_num or 0))[:5]
-    wechat_overview = {
-        "benchmarks": session.scalar(select(func.count()).select_from(WechatBenchmark).where(
-            WechatBenchmark.user_id == user_id, WechatBenchmark.active.is_(True))) or 0,
-        "burst": sum(1 for r in wechat_rows if r.trend_flag == "爆点苗头"),
-        "pan_articles": len(wechat_pan),
-        "top_pan": [{"title": r.title, "pan_types": r.pan_types, "read_num": r.read_num,
-                     "my_link": next((x.strip() for x in (r.my_pan_urls or "").splitlines() if x.strip()), ""),
-                     "trend_flag": r.trend_flag or ""} for r in wechat_top],
-    }
-    return {
-        "weibo_trends": trends,
-        "xianyu_hot": [
-            {"item_id": r.item_id, "title": r.title, "price": r.price, "hit_keywords": r.hit_keywords, "best_rank": r.best_rank}
-            for r in xianyu_rows
-        ],
-        "douhot_words": [
-            {"title": r.title, "score": r.score, "trend_delta": r.trend_delta}
-            for r in douhot_rows
-        ],
-        "wechat_overview": wechat_overview,
-    }
 
 
 def build_weekly_summary(db: Session, user_id: int, settings: Settings) -> str:

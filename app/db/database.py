@@ -699,6 +699,10 @@ def _migrate() -> None:
             except Exception:  # noqa: BLE001 - 索引不存在/已删则忽略
                 pass
 
-    from app.db.models import TREND_WINDOW_INDEXES, WATCH_SERIES_INDEX
+    from app.db.models import (
+        DASHBOARD_INDEXES,
+        TREND_WINDOW_INDEXES,
+        WATCH_SERIES_INDEX,
+    )
 
-    _ensure_query_indexes(get_engine(), (WATCH_SERIES_INDEX, *TREND_WINDOW_INDEXES))
+    _ensure_query_indexes(get_engine(), (WATCH_SERIES_INDEX, *TREND_WINDOW_INDEXES, *DASHBOARD_INDEXES))
