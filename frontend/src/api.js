@@ -163,27 +163,41 @@ export const api = {
     (limit == null ? '' : '?limit=' + encodeURIComponent(limit)), undefined, signal),
   userSmtpGet: () => req('GET', '/api/user/smtp'),
   userSmtpPut: (o) => req('PUT', '/api/user/smtp', o),
-  adminMe: () => req('GET', '/api/admin/me'),
-  adminDashboard: () => req('GET', '/api/admin/dashboard'),
-  adminInsights: () => req('GET', '/api/admin/insights'),
-  adminHealth: () => req('GET', '/api/admin/health'),
+  /** @param {{signal?: AbortSignal}} [options] */
+  adminMe: ({ signal } = {}) => req('GET', '/api/admin/me', undefined, signal),
+  /** @param {{signal?: AbortSignal}} [options] */
+  adminDashboard: ({ signal } = {}) => req('GET', '/api/admin/dashboard', undefined, signal),
+  /** @param {{signal?: AbortSignal}} [options] */
+  adminInsights: ({ signal } = {}) => req('GET', '/api/admin/insights', undefined, signal),
+  /** @param {{signal?: AbortSignal}} [options] */
+  adminHealth: ({ signal } = {}) => req('GET', '/api/admin/health', undefined, signal),
   /** @param {number} limit @param {boolean} attentionOnly */
   adminPushTasks: (limit, attentionOnly) => req('GET',
     `/api/admin/push-tasks?${new URLSearchParams({ limit: String(limit), attention_only: String(attentionOnly) })}`),
-  adminUsers: (q) => req('GET', '/api/admin/users' + (q ? '?q=' + encodeURIComponent(q) : '')),
+  /** @param {string} [q] @param {{signal?: AbortSignal}} [options] */
+  adminUsers: (q, { signal } = {}) => req('GET', '/api/admin/users' + (q ? '?q=' + encodeURIComponent(q) : ''), undefined, signal),
   adminUserToggle: (id) => req('POST', `/api/admin/users/${id}/toggle`),
   adminUserDel: (id) => req('DELETE', `/api/admin/users/${id}`),
-  adminUserDetail: (id) => req('GET', `/api/admin/users/${id}`),
+  /** @param {number} id @param {{signal?: AbortSignal}} [options] */
+  adminUserDetail: (id, { signal } = {}) => req('GET', `/api/admin/users/${id}`, undefined, signal),
   adminImportUsers: (text) => req('POST', '/api/admin/import/users', { text }),
-  adminLogins: () => req('GET', '/api/admin/logins'),
-  adminLogs: () => req('GET', '/api/admin/logs'),
-  adminConfig: () => req('GET', '/api/admin/config'),
+  /** @param {{signal?: AbortSignal}} [options] */
+  adminLogins: ({ signal } = {}) => req('GET', '/api/admin/logins', undefined, signal),
+  /** @param {{signal?: AbortSignal}} [options] */
+  adminLogs: ({ signal } = {}) => req('GET', '/api/admin/logs', undefined, signal),
+  /** @param {{signal?: AbortSignal}} [options] */
+  adminConfig: ({ signal } = {}) => req('GET', '/api/admin/config', undefined, signal),
   adminConfigSet: (key, value) => req('PUT', `/api/admin/config/${key}`, { value }),
-  adminData: (section, userId) => req('GET', `/api/admin/data/${section}` + (userId ? `?user_id=${userId}` : '')),
-  adminCategories: () => req('GET', '/api/admin/categories'),
-  adminAlertTrend: (days) => req('GET', '/api/admin/alert-trend' + (days ? `?days=${days}` : '')),
-  adminCategoryPie: () => req('GET', '/api/admin/category-pie'),
-  adminFailedRuns: () => req('GET', '/api/admin/runs/failed'),
+  /** @param {string} section @param {number} [userId] @param {{signal?: AbortSignal}} [options] */
+  adminData: (section, userId, { signal } = {}) => req('GET', `/api/admin/data/${section}` + (userId ? `?user_id=${userId}` : ''), undefined, signal),
+  /** @param {{signal?: AbortSignal}} [options] */
+  adminCategories: ({ signal } = {}) => req('GET', '/api/admin/categories', undefined, signal),
+  /** @param {number} [days] @param {{signal?: AbortSignal}} [options] */
+  adminAlertTrend: (days, { signal } = {}) => req('GET', '/api/admin/alert-trend' + (days ? `?days=${days}` : ''), undefined, signal),
+  /** @param {{signal?: AbortSignal}} [options] */
+  adminCategoryPie: ({ signal } = {}) => req('GET', '/api/admin/category-pie', undefined, signal),
+  /** @param {{signal?: AbortSignal}} [options] */
+  adminFailedRuns: ({ signal } = {}) => req('GET', '/api/admin/runs/failed', undefined, signal),
   adminRunRetry: (runId) => req('POST', `/api/admin/runs/${runId}/retry`),
   adminExportUsers: () => fetch('/api/admin/export/users', { headers: { Authorization: 'Bearer ' + getToken() } }),
   adminExportAlerts: () => fetch('/api/admin/export/alerts', { headers: { Authorization: 'Bearer ' + getToken() } }),
