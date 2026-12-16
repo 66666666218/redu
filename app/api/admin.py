@@ -1,7 +1,9 @@
 """管理后台路由:/api/admin/*(require_admin + 按钮级权限)。"""
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import PlainTextResponse
 from sqlalchemy.orm import Session
 
@@ -10,7 +12,10 @@ from app.db import get_db
 from app.db.models import User
 from app import admin as admin_svc
 from app.api.deps import ConfigIn, require_perm
+from app.services.push_task_history import push_task_history
+from app.utils import get_logger
 
+logger = get_logger(__name__)
 router = APIRouter()
 
 
@@ -33,6 +38,18 @@ def admin_insights(user: User = Depends(require_perm("data.view")), db: Session 
 def admin_collection_health(user: User = Depends(require_perm("logs.view")), db: Session = Depends(get_db)):
     """采集健康度:各平台最近采集状态 + 数据写入 + 飞书推送 + Cookie 配置(运维一键看)。"""
     return admin_svc.collection_health(db)
+
+
+@router.get("/api/admin/push-tasks")
+def admin_push_tasks(user: Annotated[User, Depends(require_perm("logs.view"))],
+                     db: Annotated[Session, Depends(get_db)],
+                     limit: Annotated[int, Query(ge=1, le=100)] = 20, attention_only: bool = False) -> dict:
+    """只读查询本实例推送任务。异常筛选在截取最近记录之前执行。"""
+    try:
+        return push_task_history(db, limit, attention_only)
+    except Exception as exc:
+        logger.exception("读取推送执行记录失败")
+        raise HTTPException(500, "读取推送执行记录失败，请稍后重试") from exc
 
 
 @router.get("/api/admin/pan/self-check")

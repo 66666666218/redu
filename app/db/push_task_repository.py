@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import NamedTuple
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, case, select, update
 from sqlalchemy.orm import Session
 
 from app.db.models import PushTask
@@ -54,3 +54,19 @@ def finish_task(db: Session, key: TaskKey, now: datetime, status: str, count: in
     result = db.execute(stmt.values(status=status, finished_at=now, result_count=count))
     if result.rowcount != 1:
         raise RuntimeError("推送任务状态已变化，无法确认执行结果")
+
+
+def recent_tasks(db: Session, *, limit: int, attention_only: bool, expired_before: datetime,
+                 unconfirmed_before: datetime) -> list[tuple[PushTask, str]]:
+    """按展示状态先筛选再限制条数。只读计算超期状态，不阻止耗时任务随后写回。"""
+    task = PushTask
+    status = case(
+        (and_(task.status == "running", task.started_at <= unconfirmed_before), "unknown"),
+        (and_(task.status == "pending", task.scheduled_at <= expired_before), "expired"),
+        else_=task.status,
+    )
+    stmt = select(task, status).order_by(task.scheduled_at.desc(), task.kind.desc()).limit(limit)
+    if attention_only:
+        stmt = stmt.where(status.in_(("failed", "partial", "expired", "unknown")))
+    rows = db.execute(stmt.execution_options(populate_existing=True))
+    return [(row, state) for row, state in rows]

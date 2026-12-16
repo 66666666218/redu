@@ -3,6 +3,7 @@ import { ref, onMounted } from 'vue'
 import { api } from '../api'
 import { toastError, toastOk } from '../toast'
 import HealthCard from '../components/HealthCard.vue'
+import PushTaskHistory from '../components/PushTaskHistory.vue'
 
 const tab = ref('dashboard')
 const dash = ref({ counts: {}, today_runs: 0, trend: [], trend30: [], pending_users: 0, failed_runs: 0 })
@@ -366,6 +367,7 @@ onMounted(load)
     </template>
 
     <template v-if="tab==='ops'">
+      <PushTaskHistory v-if="can('logs.view')" />
       <HealthCard />
       <div class="card">
         <h3>采集失败运行(近24h 自动重试≤3次,可手动)</h3>

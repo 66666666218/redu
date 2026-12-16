@@ -36,7 +36,7 @@ from app.services.timeline_config import (
 from app.utils import get_logger
 from config.settings import Settings, get_settings
 
-__all__ = ["PUSH_KINDS", "due_kinds", "load", "minutes_since", "save", "tick"]
+__all__ = ["PUSH_KINDS", "backfill_cutoff", "due_kinds", "load", "local_time", "minutes_since", "save", "tick"]
 
 logger = get_logger(__name__)
 
@@ -140,8 +140,8 @@ def due_kinds(when: datetime, cfg: dict, role: str | None = None) -> list[str]:
             and _role_allows(spec.get("role", "both"), cur)]
 
 
-def _local_time(when: datetime | None) -> datetime:
-    """时段表与调度器共用上海时间，保留旧库无偏移量的分钟格式。"""
+def local_time(when: datetime | None = None) -> datetime:
+    """时段表与调度器共用上海时间。任务和游标使用无偏移量的本地时间。"""
     moment = when or datetime.now(_ZONE)
     if moment.tzinfo is not None:
         moment = moment.astimezone(_ZONE)
@@ -149,7 +149,12 @@ def _local_time(when: datetime | None) -> datetime:
 
 
 def _local_minute(when: datetime | None) -> datetime:
-    return _local_time(when).replace(second=0)
+    return local_time(when).replace(second=0)
+
+
+def backfill_cutoff(now: datetime) -> datetime:
+    """补查窗口左边界，恰好到达边界的任务已过期。"""
+    return _local_minute(now) - timedelta(minutes=_MAX_BACKFILL_MIN)
 
 
 def _last_minute(value: str, now: datetime) -> datetime:
@@ -190,7 +195,7 @@ def _claim_window(db: Session, now: datetime, role: str) -> list[TaskKey]:
                 for kind in due_kinds(moment, cfg, role):
                     tasks.enqueue(db, TaskKey(moment, kind), now)
             cursor.value = minute.isoformat(sep=" ", timespec="seconds")
-        cutoff = minute - timedelta(minutes=_MAX_BACKFILL_MIN)
+        cutoff = backfill_cutoff(minute)
         pending = tasks.pending_tasks(db, cutoff, now) if last <= minute else []
         db.commit()
     except Exception:
@@ -203,9 +208,9 @@ def _claim_window(db: Session, now: datetime, role: str) -> list[TaskKey]:
 def _start_task(db: Session, key: TaskKey, role: str, when: datetime | None) -> bool:
     """锁住排期后复核，前一项执行过久或等待期间用户改了排期都不再发送。"""
     cfg = _decode(lock_config(db, _KEY).value)
-    now = _local_time(when)
+    now = local_time(when)
     cancel = None
-    if key.scheduled_at <= _local_minute(now) - timedelta(minutes=_MAX_BACKFILL_MIN):
+    if key.scheduled_at <= backfill_cutoff(now):
         cancel = "expired"
     elif key.kind not in due_kinds(key.scheduled_at, cfg, role):
         cancel = "cancelled"
@@ -238,7 +243,7 @@ def _dispatch(db: Session, key: TaskKey, role: str, settings: Settings | None, w
         if not _start_task(db, key, role, when):
             return "skipped"
         status, count = _execute_task(key, settings)
-        tasks.finish_task(db, key, _local_time(when), status, count)
+        tasks.finish_task(db, key, local_time(when), status, count)
         db.commit()
         return status
     except Exception:
@@ -256,7 +261,7 @@ def tick(settings: Settings | None = None, db: Session | None = None,
     ran: list[str] = []
     failed: list[str] = []
     with (get_session_local()() if db is None else nullcontext(db)) as session:
-        for key in _claim_window(session, _local_time(when), role):
+        for key in _claim_window(session, local_time(when), role):
             status = _dispatch(session, key, role, settings, when)
             if status in ("failed", "partial"):
                 failed.append(key.kind)

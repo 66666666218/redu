@@ -162,6 +162,9 @@ export const api = {
   adminDashboard: () => req('GET', '/api/admin/dashboard'),
   adminInsights: () => req('GET', '/api/admin/insights'),
   adminHealth: () => req('GET', '/api/admin/health'),
+  /** @param {number} limit @param {boolean} attentionOnly */
+  adminPushTasks: (limit, attentionOnly) => req('GET',
+    `/api/admin/push-tasks?${new URLSearchParams({ limit: String(limit), attention_only: String(attentionOnly) })}`),
   adminUsers: (q) => req('GET', '/api/admin/users' + (q ? '?q=' + encodeURIComponent(q) : '')),
   adminUserToggle: (id) => req('POST', `/api/admin/users/${id}/toggle`),
   adminUserDel: (id) => req('DELETE', `/api/admin/users/${id}`),
