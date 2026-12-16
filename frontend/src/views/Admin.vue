@@ -149,7 +149,7 @@ onMounted(load)
       <HealthCard />
       <div class="grid" style="margin-bottom:14px">
         <div class="card"><h3>用户</h3><div class="price" style="font-size:26px">{{ c('users') }}</div><span class="empty">启用 {{ c('enabled_users') }} · 管理员 {{ c('admins') }}</span></div>
-        <div class="card"><h3>今日运行</h3><div class="up" style="font-size:26px">{{ dash.today_runs }}</div><span class="empty">累计 {{ c('runs') }} · 近2天失败 {{ dash.failed_runs }}</span></div>
+        <div class="card"><h3>今日运行</h3><div class="up" style="font-size:26px">{{ dash.today_runs }}</div><span class="empty">累计 {{ c('runs') }} · 近 48 小时失败 {{ dash.failed_runs }}</span></div>
         <div class="card"><h3>告警</h3><div class="price" style="font-size:26px">{{ c('alerts') }}</div><span class="empty">微博{{ c('weibo_items') }}/闲鱼{{ c('xianyu_items') }}/抖音{{ c('douhot_words') }}/百度{{ c('baidu_items') }}</span></div>
         <div class="card"><h3>公众号</h3><div class="price" style="font-size:26px">{{ c('wechat_articles') }}</div><span class="empty">在监对标号 {{ c('wechat_benchmarks') }} · 具体时刻见采集设置</span></div>
         <div class="card"><h3>待办</h3><div class="price" style="font-size:26px">{{ dash.pending_users }}</div><span class="empty">未配闲鱼Cookie用户 · 需引导</span></div>

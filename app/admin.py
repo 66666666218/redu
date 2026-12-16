@@ -4,14 +4,13 @@ from __future__ import annotations
 import csv
 import io
 import logging
-from datetime import date, datetime, timedelta
+from datetime import timedelta
 
 from fastapi import HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, aliased
 
 from app.db import repository
-from app.utils.net import redact_proxy_creds
 from app.db.models import (
     AdminLog,
     AlertRecord,
@@ -31,83 +30,15 @@ from app.db.models import (
     XianyuDaily,
     XianyuItem,
 )
+from app.services import admin_dashboard
+from app.utils.net import redact_proxy_creds
+from app.utils.timeutil import local_now
 
 logger = logging.getLogger(__name__)
 
 
 def dashboard(db: Session) -> dict:
-    today = date.today().isoformat()
-    counts = {
-        "users": db.scalar(select(func.count(User.id))) or 0,
-        "enabled_users": db.scalar(select(func.count(User.id)).where(User.enabled.is_(True))) or 0,
-        "admins": db.scalar(select(func.count(User.id)).where(User.role.in_(["admin", "operator"]))) or 0,
-        "runs": db.scalar(select(func.count(RunRecord.id))) or 0,
-        "alerts": db.scalar(select(func.count(AlertRecord.id))) or 0,
-        "weibo_items": db.scalar(select(func.count(WeiboHotItem.id))) or 0,
-        "xianyu_items": db.scalar(select(func.count(XianyuItem.id))) or 0,
-        "douhot_words": db.scalar(select(func.count(DouhotWord.id))) or 0,
-        # 工作台卡片原只列这三类,百度与公众号(在监号/新文)在首页完全不可见
-        "baidu_items": db.scalar(select(func.count(BaiduHotItem.id))) or 0,
-        "wechat_articles": db.scalar(select(func.count(WechatArticle.id))) or 0,
-        "wechat_benchmarks": db.scalar(select(func.count(WechatBenchmark.id)).where(
-            WechatBenchmark.active.is_(True))) or 0,
-    }
-    # 每日运行/告警(近 7 天)
-    days = [(date.today() - timedelta(days=i)).isoformat() for i in range(6, -1, -1)]
-    runs_by_day = dict(
-        db.execute(
-            select(func.date(RunRecord.started_at), func.count(RunRecord.id))
-            .where(RunRecord.started_at >= date.today() - timedelta(days=7))
-            .group_by(func.date(RunRecord.started_at))
-        ).all()
-    )
-    alerts_by_day = dict(
-        db.execute(
-            select(func.date(AlertRecord.triggered_at), func.count(AlertRecord.id))
-            .where(AlertRecord.triggered_at >= date.today() - timedelta(days=7))
-            .group_by(func.date(AlertRecord.triggered_at))
-        ).all()
-    )
-    today_runs = db.scalar(select(func.count(RunRecord.id)).where(func.date(RunRecord.started_at) == today)) or 0
-    # 近 30 天趋势
-    days30 = [(date.today() - timedelta(days=i)).isoformat() for i in range(29, -1, -1)]
-    runs30 = dict(
-        db.execute(
-            select(func.date(RunRecord.started_at), func.count(RunRecord.id))
-            .where(RunRecord.started_at >= date.today() - timedelta(days=30))
-            .group_by(func.date(RunRecord.started_at))
-        ).all()
-    )
-    alerts30 = dict(
-        db.execute(
-            select(func.date(AlertRecord.triggered_at), func.count(AlertRecord.id))
-            .where(AlertRecord.triggered_at >= date.today() - timedelta(days=30))
-            .group_by(func.date(AlertRecord.triggered_at))
-        ).all()
-    )
-    # 待办:未配置闲鱼Cookie的用户数、近 48h 失败的运行数
-    from app.db.models import UserCookie
-
-    users_with_cookie = db.scalar(select(func.count(func.distinct(UserCookie.user_id))).where(UserCookie.platform == "goofish")) or 0
-    pending_users = max(counts["users"] - users_with_cookie, 0)
-    failed_runs = db.scalar(
-        select(func.count(RunRecord.id)).where(RunRecord.status == "failed", RunRecord.started_at >= date.today() - timedelta(days=2))
-    ) or 0
-    return {
-        "counts": counts,
-        "today_runs": today_runs,
-        "pending_users": pending_users,
-        "failed_runs": failed_runs,
-        "breakdown": _kind_breakdown(db),
-        "trend": [
-            {"date": d, "runs": int(runs_by_day.get(d, 0)), "alerts": int(alerts_by_day.get(d, 0))}
-            for d in days
-        ],
-        "trend30": [
-            {"date": d, "runs": int(runs30.get(d, 0)), "alerts": int(alerts30.get(d, 0))}
-            for d in days30
-        ],
-    }
+    return admin_dashboard.dashboard(db)
 
 
 def list_users(db: Session, q: str = "") -> list[dict]:
@@ -123,7 +54,7 @@ def list_users(db: Session, q: str = "") -> list[dict]:
     ]
 
 
-def toggle_user(db: Session, user_id: int, operator: "User | None" = None) -> dict | None:
+def toggle_user(db: Session, user_id: int, operator: User | None = None) -> dict | None:
     u = db.get(User, user_id)
     if not u:
         return None
@@ -272,7 +203,7 @@ def import_users(db: Session, text: str) -> dict:
         except HTTPException as exc:  # 邮箱/用户名冲突、校验失败等,记原因便于排查
             skipped += 1
             logger.warning("导入用户跳过 %s:%s", email, exc.detail)
-        except Exception:  # noqa: BLE001 - 单行脏数据不阻断整批
+        except Exception:
             skipped += 1
             logger.exception("导入用户失败 %s", email)
     return {"created": created, "skipped": skipped}
@@ -318,24 +249,7 @@ def category_dist(db: Session) -> list[dict]:
 
 
 def alert_trend(db: Session, days: int = 30) -> list[dict]:
-    """告警趋势:近 N 天每天各板块告警数(来自 AlertRecord,无需外部令牌)。"""
-    # days 钳制:days=700000 会建同规模 days_list 与 dict、响应数十 MB 撑爆内存;
-    # days=10**9 则 date.today()-timedelta 直接 OverflowError → 500。
-    days = min(max(int(days or 30), 1), 365)
-    start = date.today() - timedelta(days=days)
-    rows = db.execute(
-        select(func.date(AlertRecord.triggered_at), AlertRecord.section, func.count(AlertRecord.id))
-        .where(AlertRecord.triggered_at >= start)
-        .group_by(func.date(AlertRecord.triggered_at), AlertRecord.section)
-    ).all()
-    days_list = [(date.today() - timedelta(days=i)).isoformat() for i in range(days - 1, -1, -1)]
-    # 板块键取自告警本身:原来硬编码 {weibo,xianyu,douhot},百度/公众号的告警被
-    # `if sec in out[d]` 静默丢弃 → 工作台"近30天告警"里这两类永久为 0(2026-09-22)。
-    seen: dict[str, dict[str, int]] = {}
-    for d, sec, n in rows:
-        if d in days_list and n:
-            seen.setdefault(d, {})[sec or "?"] = n
-    return [{"date": d, **seen.get(d, {}), "total": sum(seen.get(d, {}).values())} for d in days_list]
+    return admin_dashboard.alert_trend(db, days)
 
 
 def category_pie(db: Session) -> dict:
@@ -376,21 +290,12 @@ def perms_list(role: str) -> list[str]:
     return sorted(p)
 
 
-def _kind_breakdown(db: Session) -> dict:
-    runs_by_kind = dict(db.execute(select(RunRecord.kind, func.count(RunRecord.id)).group_by(RunRecord.kind)).all())
-    alerts_by_section = dict(db.execute(select(AlertRecord.section, func.count(AlertRecord.id)).group_by(AlertRecord.section)).all())
-    return {
-        "runs_by_kind": [{"kind": k or "?", "count": v} for k, v in runs_by_kind.items()],
-        "alerts_by_section": [{"section": k or "?", "count": v} for k, v in alerts_by_section.items()],
-    }
-
-
 def collection_health(db: Session) -> dict:
     """采集健康度:各平台最近一次采集状态 + 近24h运行/失败 + 数据写入 + 飞书推送 + Cookie 配置。
 
     供运维一键看"哪些平台在采、是否失败、有没有推",无需手查 MySQL。
     """
-    since = datetime.now() - timedelta(hours=24)
+    since = local_now() - timedelta(hours=24)
 
     def last_of(kind: str) -> dict:
         row = db.execute(
@@ -451,7 +356,7 @@ def collection_health(db: Session) -> dict:
     # 夸克转存覆盖率(近 30 天带盘链的文章):飞书是给员工看的,标题必须点得进"我们自己的
     # 转存链",落在 pending 里的那些点进去是公众号原文。运维据此判断是否缺 quark Cookie、
     # 补转存队列是否在追。coalesce 是为了让 NULL 与 "" 在 MySQL/SQLite 上同一语义。
-    win30 = datetime.now() - timedelta(days=30)
+    win30 = local_now() - timedelta(days=30)
     empty_mine = func.coalesce(WechatArticle.my_pan_urls, "") == ""
 
     def _pan_count(*conds) -> int:
@@ -470,7 +375,7 @@ def collection_health(db: Session) -> dict:
     })
 
     return {
-        "generated_at": datetime.now().isoformat(),
+        "generated_at": local_now().isoformat(),
         "platforms": platforms,
         "data": data_health,
         "wechat_monitor": wechat_monitor,
@@ -611,7 +516,7 @@ def retry_run(db: Session, run_id: str, settings=None) -> dict:
         run.detail = f"{run.detail} → manual_retry_ok"
         db.commit()
         return {"ok": True}
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - 记录单次重试失败
         run.retry_count = (run.retry_count or 0) + 1
         db.commit()
         # 代理链(xianyu/weibo)异常文本内嵌 http://user:pass@host,msg 会回给
@@ -641,7 +546,7 @@ def _douyin_retry_no_login(run, db) -> bool:
         if browser_capable():
             return False
         return not dps.has_login(db, run.user_id)
-    except Exception:  # noqa: BLE001 - 判不出来就照旧重试
+    except Exception:
         logger.info("重试:查抖音登录凭据失败,按「有凭据」处理", exc_info=True)
         return False
 
@@ -664,7 +569,7 @@ def _douyin_verify_cooldown_active(db, user_id: int, settings) -> bool:
         from app.services import douyin_protocol_source as dps
 
         return bool(dps.in_verify_cooldown(db, user_id))
-    except Exception:  # noqa: BLE001 - 判不出来就照旧重试(宁可多试一次)
+    except Exception:
         logger.info("重试:查抖音验证冷却失败,按「不在冷却」处理", exc_info=True)
         return False
 
@@ -683,11 +588,9 @@ def _douyin_risk_control_failure(run) -> bool:
 
 def retry_failed_runs(max_retry: int = 3) -> dict:
     """调度器自动重试:重试近 24h 失败且重试次数 < max_retry 的运行。"""
-    from datetime import datetime, timedelta
-
-    from config.settings import get_settings
     from app.db import get_session_local
     from app.services.role_scope import kind_allowed as _kind_allowed
+    from config.settings import get_settings
 
     settings = get_settings()
     db = get_session_local()()
@@ -718,7 +621,7 @@ def retry_failed_runs(max_retry: int = 3) -> dict:
         recent = db.scalars(
             select(RunRecord).where(
                 RunRecord.status == "failed",
-                RunRecord.started_at >= datetime.now() - timedelta(hours=24),
+                RunRecord.started_at >= local_now() - timedelta(hours=24),
                 RunRecord.id == latest_id,
                 # 排除被管理员禁用用户的失败记录:封禁即停推。run_* → alert_service.evaluate
                 # 按用户启用的 AlertRule 发实时提醒,并可能 notify_incident 推飞书;若不剔除,
@@ -735,7 +638,7 @@ def retry_failed_runs(max_retry: int = 3) -> dict:
             if (run.retry_count or 0) >= max_retry:
                 continue
             wait_h = min(2 ** min(run.retry_count or 0, 6), 24)  # 1h/2h/4h...上限24h
-            if datetime.now() - run.started_at >= timedelta(hours=wait_h):
+            if local_now() - run.started_at >= timedelta(hours=wait_h):
                 eligible.append(run)
         recent = eligible
         for run in recent:
@@ -826,7 +729,7 @@ def retry_failed_runs(max_retry: int = 3) -> dict:
                     logger.info("重试成功:%s 同链更早的 %d 条失败一并关闭(不再逐条重放)",
                                 run.kind, len(older))
                 n += 1
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - 隔离单次执行失败
                 db.rollback()
                 run.retry_count = (run.retry_count or 0) + 1
                 db.commit()

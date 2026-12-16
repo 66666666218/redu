@@ -7,11 +7,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import PlainTextResponse
 from sqlalchemy.orm import Session
 
+from app import admin as admin_svc
+from app.api.deps import ConfigIn, require_perm
 from app.auth import require_admin
 from app.db import get_db
 from app.db.models import User
-from app import admin as admin_svc
-from app.api.deps import ConfigIn, require_perm
 from app.services.push_task_history import push_task_history
 from app.utils import get_logger
 
@@ -25,8 +25,13 @@ def admin_me(user: User = Depends(require_admin)):
 
 
 @router.get("/api/admin/dashboard")
-def admin_dashboard(user: User = Depends(require_perm("dashboard.view")), db: Session = Depends(get_db)):
-    return admin_svc.dashboard(db)
+def admin_dashboard(user: Annotated[User, Depends(require_perm("dashboard.view"))],
+                    db: Annotated[Session, Depends(get_db)]) -> dict:
+    try:
+        return admin_svc.dashboard(db)
+    except Exception as exc:
+        logger.exception("读取管理工作台失败")
+        raise HTTPException(500, "读取管理工作台失败，请稍后重试") from exc
 
 
 @router.get("/api/admin/insights")
@@ -66,8 +71,8 @@ def admin_pan_self_check(user_id: int | None = None,
     不传 `user_id` 就查当前管理员自己的数据。与每天 05:10 的自动自检**同一套判据**
     (`app/services/pan_self_check.py`),不会另写一份 —— 两份判据迟早会飘。
     """
-    from config.settings import get_settings
     from app.services.pan_self_check import run_checks
+    from config.settings import get_settings
 
     return run_checks(db, int(user_id or user.id), get_settings())
 
@@ -165,8 +170,13 @@ def admin_runs_failed(user: User = Depends(require_perm("logs.view")), db: Sessi
 
 
 @router.get("/api/admin/alert-trend")
-def admin_alert_trend(days: int = 30, user: User = Depends(require_perm("dashboard.view")), db: Session = Depends(get_db)):
-    return admin_svc.alert_trend(db, days)
+def admin_alert_trend(user: Annotated[User, Depends(require_perm("dashboard.view"))],
+                      db: Annotated[Session, Depends(get_db)], days: int = 30) -> list[dict]:
+    try:
+        return admin_svc.alert_trend(db, days)
+    except Exception as exc:
+        logger.exception("读取告警趋势失败")
+        raise HTTPException(500, "读取告警趋势失败，请稍后重试") from exc
 
 
 @router.get("/api/admin/category-pie")

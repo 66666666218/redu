@@ -1618,10 +1618,36 @@ PUT 的数组类型、开关、推送类型或版本格式错误时返回 400。
 GET `/api/admin/me` → `{ "role": "admin", "username": "admin", "perms": ["dashboard.view", "..."] }`
 
 ### 13.2 平台总览
-GET `/api/admin/dashboard`(perm `dashboard.view`)
+
+- 接口名称为管理工作台总览，需 `dashboard.view` 权限。
+- 请求方式为 `GET`，URL 路径为 `/api/admin/dashboard`，无需 Query 或 Body 参数。
+- **2026-12-16 变更**　`failed_runs` 统计截至查询时刻的连续 48 小时，`pending_users` 只统计实际存在的用户。`trend` 取 `trend30` 的最后 7 天，均包含服务器本地当天，缺少记录的日期补零。`today_runs` 与当天趋势共用同一计数。累计统计包含历史记录。修复 MySQL 日期键导致的图表缺数。
+
+响应示例（200，日期序列和分类节选）
 ```json
-{ "users": 2, "enabled_users": 1, "admins": 1, "...": "各板块今日采集/告警计数" }
+{
+  "counts": {"users": 2, "enabled_users": 1, "admins": 1, "runs": 3, "alerts": 1, "weibo_items": 2, "xianyu_items": 1, "douhot_words": 0, "baidu_items": 0, "wechat_articles": 0, "wechat_benchmarks": 0},
+  "today_runs": 2, "pending_users": 1, "failed_runs": 1,
+  "breakdown": {"runs_by_kind": [{"kind": "weibo", "count": 3}], "alerts_by_section": [{"section": "weibo", "count": 1}]},
+  "trend": [{"date": "2026-12-16", "runs": 2, "alerts": 1}],
+  "trend30": [{"date": "2026-12-16", "runs": 2, "alerts": 1}]
+}
 ```
+
+读取失败时返回 HTTP 500 和 `{"detail":"读取管理工作台失败，请稍后重试"}`。
+
+#### 分板块告警趋势
+
+- 接口名称为分板块告警趋势，需 `dashboard.view` 权限。
+- 请求方式为 `GET`，URL 路径为 `/api/admin/alert-trend`。Query 参数 `days` 为整数，默认 30，0 沿用默认值，其他值限制为 1 至 365，无 Body。
+- **2026-12-16 变更**　统一 MySQL 和 SQLite 返回的日期，按本地自然日升序补齐空缺，包含当天。板块字段按当日实际告警返回。
+
+响应示例（200，`days=2`）
+```json
+[{"date":"2026-12-15","total":0},{"date":"2026-12-16","weibo":1,"wechat":2,"total":3}]
+```
+
+读取失败时返回 HTTP 500 和 `{"detail":"读取告警趋势失败，请稍后重试"}`。
 
 ### 13.3 智能洞察
 GET `/api/admin/insights`(perm `data.view`)→ 跨用户关键词趋势/预测汇总,含 `burst`(可能爆发词,带置信度)。
