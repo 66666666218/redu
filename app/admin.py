@@ -857,12 +857,10 @@ def insights(db: Session) -> dict:
     # 威胁词:对每个用户的每个关注词跑智能体
     burst, rising, hot_words = [], [], []
 
-    # 跨用户的所有关注词
-    watch_rows = db.execute(
-        select(DouhotWatch.user_id, DouhotWatch.list_type, DouhotWatch.keyword).order_by(DouhotWatch.id)
-    ).all()
-    for user_id, list_type, keyword in watch_rows:
-        snaps = repository.watch_snap_series(db, user_id, keyword, list_type=list_type)
+    from app.db.watch_repository import all_watch_histories
+
+    for watch, snaps in all_watch_histories(db, enabled_only=False):
+        user_id, list_type, keyword = watch.user_id, watch.list_type, watch.keyword
         values = [s.score for s in snaps]
         if len(values) < 2:
             continue

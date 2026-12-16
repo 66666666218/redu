@@ -1,6 +1,8 @@
 """采集触发与关键词监控路由:collect / xianyu collect-deep / douhot watch。"""
 from __future__ import annotations
 
+from typing import Annotated
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
@@ -84,9 +86,20 @@ def douhot_watch_list(user: User = Depends(get_current_user), db: Session = Depe
     return tenant.list_douhot_watch(db, user.id)
 
 
+def _watch_analysis(db: Session, user_id: int, section: str) -> list[dict]:
+    from app.services.keyword_watch import watch_analytics
+
+    try:
+        return watch_analytics(section, db, user_id)
+    except Exception as exc:
+        logger.exception("读取关注趋势失败 user=%s", user_id)
+        raise HTTPException(500, "读取关注趋势失败，请稍后重试") from exc
+
+
 @router.get("/api/douhot/watch-analytics")
-def douhot_watch_analytics(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return tenant.douhot_watch_analytics(db, user.id)
+def douhot_watch_analytics(user: Annotated[User, Depends(get_current_user)],
+                           db: Annotated[Session, Depends(get_db)]) -> list[dict]:
+    return _watch_analysis(db, user.id, "douhot")
 
 
 @router.get("/api/douhot/watch-windows")
@@ -199,10 +212,9 @@ def douhot_watch_delete(payload: dict, user: User = Depends(get_current_user), d
 
 
 @router.get("/api/watch/{section}/analytics")
-def watch_analytics(section: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    from app.services.keyword_watch import watch_analytics as _wa
-
-    return _wa(section, db, user.id)
+def watch_analytics(section: str, user: Annotated[User, Depends(get_current_user)],
+                    db: Annotated[Session, Depends(get_db)]) -> list[dict]:
+    return _watch_analysis(db, user.id, section)
 
 
 @router.post("/api/watch/{section}/digest")

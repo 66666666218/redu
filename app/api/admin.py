@@ -30,8 +30,13 @@ def admin_dashboard(user: User = Depends(require_perm("dashboard.view")), db: Se
 
 
 @router.get("/api/admin/insights")
-def admin_insights(user: User = Depends(require_perm("data.view")), db: Session = Depends(get_db)):
-    return admin_svc.insights(db)
+def admin_insights(user: Annotated[User, Depends(require_perm("data.view"))],
+                   db: Annotated[Session, Depends(get_db)]) -> dict:
+    try:
+        return admin_svc.insights(db)
+    except Exception as exc:
+        logger.exception("读取智能体洞察失败")
+        raise HTTPException(500, "读取智能体洞察失败，请稍后重试") from exc
 
 
 @router.get("/api/admin/health")

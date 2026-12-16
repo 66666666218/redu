@@ -306,6 +306,12 @@ class DouhotWatchSnap(Base):
     captured_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
 
 
+WATCH_SERIES_INDEX = Index(
+    "ix_watch_snap_series", DouhotWatchSnap.user_id, DouhotWatchSnap.section,
+    DouhotWatchSnap.list_type, DouhotWatchSnap.keyword, DouhotWatchSnap.id,
+)
+
+
 class FeishuAlert(Base):
     """飞书实时提醒去重记录:同一 (用户, 板块, 话题) 在冷却期内只推一次,防刷屏。"""
 

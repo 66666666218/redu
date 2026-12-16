@@ -13,7 +13,7 @@ import time
 import traceback
 from collections.abc import Callable, Generator
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import Engine, Index, create_engine, event
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.utils import get_logger
@@ -603,6 +603,27 @@ def _coldef_for_mysql(coldef: str) -> tuple[str, bool]:
     return coldef, False
 
 
+def _ensure_query_indexes(engine: Engine, indexes: tuple[Index, ...]) -> None:
+    """新表由 metadata 建索引。旧表在补列后逐个核对，单个索引失败不阻塞其余迁移。"""
+    from sqlalchemy import inspect
+
+    inspector = inspect(engine)
+    for index in indexes:
+        table = index.table.name
+        try:
+            if not inspector.has_table(table):
+                continue
+            if any(i["name"] == index.name for i in inspector.get_indexes(table)):
+                continue
+            columns = {c["name"] for c in inspector.get_columns(table)}
+            if not set(index.columns.keys()).issubset(columns):
+                logger.warning("缺少列，暂缓创建查询索引 %s", index.name)
+                continue
+            index.create(engine)
+        except Exception:
+            logger.exception("无法创建查询索引 %s，保留原查询路径", index.name)
+
+
 def _migrate() -> None:
     """轻量迁移:为已存在的表补充缺失列(兼容旧库)。"""
     from sqlalchemy import inspect, text
@@ -677,3 +698,7 @@ def _migrate() -> None:
                     conn.execute(text("DROP INDEX IF EXISTS uq_watch"))
             except Exception:  # noqa: BLE001 - 索引不存在/已删则忽略
                 pass
+
+    from app.db.models import WATCH_SERIES_INDEX
+
+    _ensure_query_indexes(get_engine(), (WATCH_SERIES_INDEX,))

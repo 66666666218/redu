@@ -15,7 +15,6 @@ from config.settings import Settings
 from app.db import repository
 from app.db.models import DouhotWatch, DouhotWatchSnap
 from app.services import douhot, xianyu
-from app.services.trend_analyzer import compute_growth
 
 
 _WORD_TYPES = ("word", "search", "subscribe", "video", "topic")
@@ -154,106 +153,10 @@ def _record_douhot_watch_snaps(session: Session, user_id: int, lists: dict[str, 
 
 
 def watch_analytics(section: str, session: Session, user_id: int) -> list[dict]:
-    from app.services import keyword_agent
+    from app.db.watch_repository import watch_histories
+    from app.services.watch_analysis import analyze_watch
 
-    watches = repository.list_watches(session, user_id, section)
-    out = []
-    for w in watches:
-        snaps = repository.watch_snap_series(session, user_id, w.keyword, section=section,
-                                             list_type=w.list_type)
-        # 榜单定向搜索类关注:按 entry_title 逐条分组,每条算独立趋势;关键词卡顶层取最佳条目。
-        entries = [s for s in snaps if getattr(s, "entry_title", "")]
-        if entries:
-            by_entry: dict[str, list] = {}
-            for s in entries:
-                by_entry.setdefault(s.entry_title, []).append(s)
-            entry_agents = []
-            for title, es in by_entry.items():
-                vals = [e.score for e in es]
-                a = keyword_agent.analyze(title, vals)
-                tg = getattr(es[-1], "trend_growth", None)  # 用 trends 序列算出的真实趋势,而非相邻分数差
-                growth = tg if tg is not None else compute_growth(vals)
-                if growth is not None:
-                    label = "上升期" if growth > 0.05 else ("回落期" if growth < -0.05 else "平稳")
-                else:
-                    label = a["trend_label"]
-                burst = bool(a["burst"] or (growth is not None and growth >= 1.0))  # 趋势暴涨也算重点
-                entry_agents.append({
-                    "title": title, "last_score": vals[-1], "rank_now": es[-1].rank_now,
-                    "growth": growth, "trend_label": label,
-                    "forecast_next": a["forecast_next"], "confidence": a["confidence"],
-                    "burst": burst, "points": len(vals), "summary": a["summary"],
-                })
-            entry_agents.sort(key=lambda x: (x["burst"], x["last_score"]), reverse=True)
-            top = entry_agents[0]
-            # 概括不要笼统说"该词上升",应点名具体哪个主题在涨/新进(词内含多条主题,趋势各异)
-            risers = [e for e in entry_agents if e["trend_label"] == "上升期"]
-            new_ones = [e for e in entry_agents if e["points"] == 1]
-            bits = [f"追踪{len(entry_agents)}主题"]
-            if risers:
-                bit_str = "、".join(
-                    f"{e['title'][:12]}" + (f"+{e['growth'] * 100:.0f}%" if e.get("growth") is not None else "")
-                    for e in risers[:3]
-                )
-                bits.append("上升:" + bit_str)
-            elif new_ones:
-                bits.append("新增:" + "、".join(e["title"][:12] for e in new_ones[:3]))
-            else:
-                bits.append("走势平稳")
-            # 卡片标题的"趋势概览":升/降/新增 各多少(比单一"上升期"更明确)
-            ups = sum(1 for e in entry_agents if e["trend_label"] == "上升期")
-            downs = sum(1 for e in entry_agents if e["trend_label"] == "回落期")
-            news = sum(1 for e in entry_agents if e["points"] == 1)
-            ov_parts = [f"{len(entry_agents)}主题"]
-            if ups:
-                ov_parts.append(f"升{ups}")
-            if downs:
-                ov_parts.append(f"降{downs}")
-            if news:
-                ov_parts.append(f"新{news}")
-            out.append({
-                "section": section, "keyword": w.keyword, "list_type": w.list_type,
-                "filter_keyword": getattr(w, "filter_keyword", "") or "",
-                "date_window": getattr(w, "date_window", None) or None,
-                "last_score": top["last_score"], "rank_now": top["rank_now"],
-                "points": len(entry_agents), "growth": top["growth"],
-                "trend_label": "上升期" if risers else ("平稳" if not news else "新增"),
-                "trend_overview": " · ".join(ov_parts),   # 如 "3主题 · 升1 · 新1"
-                "forecast_next": top["forecast_next"],
-                "summary": " · ".join(bits), "confidence": top["confidence"],
-                "burst": top["burst"], "entries": entry_agents,  # 全部记录的相关主题(前100)
-            })
-            continue
-        values = [s.score for s in snaps]
-        agent = keyword_agent.analyze(w.keyword, values)
-        tg = getattr(snaps[-1], "trend_growth", None) if snaps else None  # 用 trends 序列算出的真实趋势
-        growth = tg if tg is not None else (compute_growth(values) if len(values) >= 2 else None)
-        label = agent["trend_label"]
-        if growth is not None:
-            label = "上升期" if growth > 0.05 else ("回落期" if growth < -0.05 else "平稳")
-        out.append(
-            {
-                "section": section,
-                "keyword": w.keyword,
-                "list_type": w.list_type,
-                "filter_keyword": getattr(w, "filter_keyword", "") or "",
-                "date_window": getattr(w, "date_window", None) or None,
-                "last_score": values[-1] if values else 0,
-                "rank_now": snaps[-1].rank_now if snaps else 0,
-                "points": len(values),
-                "growth": growth,
-                "trend_label": label,
-                "forecast_next": agent["forecast_next"],
-                "summary": agent["summary"],
-                "series": agent["series"],
-                "slope": agent["slope"],
-                "confidence": agent["confidence"],
-                "r2": agent["r2"],
-                "accel": agent["accel"],
-                "burst": agent["burst"],
-            }
-        )
-    return out
+    return [analyze_watch(w, snaps) for w, snaps in watch_histories(session, user_id, section=section)]
 
 
 def douhot_watch_analytics(session: Session, user_id: int) -> list[dict]:
