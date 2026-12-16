@@ -10,13 +10,16 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from itertools import pairwise
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.db import schedule_repository
 from app.db.models import User, UserCookie, UserSchedule
 from app.utils import get_logger
+from app.utils.timeutil import local_now
 
 logger = get_logger(__name__)
 
@@ -68,7 +71,7 @@ def _wechat_slot(now: datetime) -> datetime:
 
 def next_wechat_listen_at(now: datetime | None = None) -> datetime:
     """下一个监听定点:今天尚未到的最早定点,都没有则明天最早那个。"""
-    now = now or datetime.now()
+    now = now or local_now()
     for hour in sorted(WECHAT_LISTEN_HOURS):
         cand = now.replace(hour=hour, minute=WECHAT_LISTEN_MINUTE, second=0, microsecond=0)
         if cand > now:
@@ -84,7 +87,7 @@ def wechat_listen_gap_hours() -> float:
     会把正常的夜间空档算成"停滞 8.8h"而误标 DEGRADED。
     """
     hours = sorted(WECHAT_LISTEN_HOURS)
-    gaps = [b - a for a, b in zip(hours, hours[1:])] + [24 - hours[-1] + hours[0]]
+    gaps = [b - a for a, b in pairwise(hours)] + [24 - hours[-1] + hours[0]]
     return float(max(gaps))
 
 
@@ -134,7 +137,7 @@ def _next_run(row: UserSchedule) -> datetime:
     if row.section == "wechat":
         return next_wechat_listen_at()
     if row.last_run_at is None:
-        return datetime.now()
+        return local_now()
     return row.last_run_at + timedelta(minutes=row.interval_minutes)
 
 
@@ -184,7 +187,7 @@ def set_schedule(
 
 
 def ensure_all_users(db: Session) -> int:
-    """为所有用户补齐三个板块的频率记录,返回新建条数。
+    """为所有用户补齐各板块的频率记录,返回新建条数。
 
     调度器每轮开头调用:新注册用户、以及本功能上线前的老用户,都能自动纳入定时采集,
     不必等他们打开一次设置页。
@@ -194,16 +197,9 @@ def ensure_all_users(db: Session) -> int:
     (重试/手动采集/失败告警),那才是唯一事实源。此处若也按角色把 `enabled` 写死,
     一旦部署换角色(或本机手工放开某板块),旧行永远停在 `enabled=0`,反而更难查。
     """
-    user_ids = db.scalars(select(User.id)).all()
-    existing = {tuple(r) for r in db.execute(select(UserSchedule.user_id, UserSchedule.section)).all()}
-    created = 0
-    for uid in user_ids:
-        for section in SECTIONS:
-            if (uid, section) not in existing:
-                db.add(UserSchedule(user_id=uid, section=section, interval_minutes=section_default_interval(section), enabled=True))
-                created += 1
+    defaults = {section: section_default_interval(section) for section in SECTIONS}
+    created = schedule_repository.ensure_defaults(db, defaults)
     if created:
-        db.commit()
         logger.info("为用户补齐采集频率记录 %s 条", created)
     return created
 
@@ -241,7 +237,7 @@ def due_schedules(db: Session, now: datetime | None = None) -> list[UserSchedule
     用"不在停用用户集合"而非内联 User JOIN:无对应 User 行的孤儿频率记录维持旧行为(仍到期),
     只精确剔除显式停用者,避免依赖 FK 也便于既有单测(以 user_id 建频率、不建 User 行)。
     """
-    now = now or datetime.now()
+    now = now or local_now()
     disabled_ids = select(User.id).where(User.enabled.is_(False))
     rows = db.scalars(
         select(UserSchedule)
@@ -280,24 +276,8 @@ def claim_schedule(db: Session, row: UserSchedule, now: datetime | None = None,
     rowcount=0 = 已被抢占,调用方必须跳过。执行前抢占同时天然实现 mark_ran 的
     "无论成败都标记"(失败重试仍由 retry_failed_runs 负责)。
     """
-    from datetime import timedelta
-    from sqlalchemy import update
-
-    now = now or datetime.now()
-    if force:
-        # 每个用户/板块一行。由数据库比较时段起点，即使另一个进程重新读到了新值也不能重复领取。
-        slot = _wechat_slot(now)
-        guard = UserSchedule.last_run_at.is_(None) | (UserSchedule.last_run_at < slot)
-    else:
-        expiry = now - timedelta(minutes=row.interval_minutes or 1)
-        guard = (UserSchedule.last_run_at.is_(None)) | (UserSchedule.last_run_at <= expiry)
-    result = db.execute(
-        update(UserSchedule)
-        .where(UserSchedule.id == row.id, UserSchedule.enabled.is_(True), guard)
-        .values(last_run_at=now)
-    )
-    db.commit()
-    return result.rowcount > 0
+    now = now or local_now()
+    return schedule_repository.claim(db, row, now, slot=_wechat_slot(now) if force else None)
 
 
 def mark_ran(db: Session, row: UserSchedule, now: datetime | None = None) -> None:
@@ -306,5 +286,5 @@ def mark_ran(db: Session, row: UserSchedule, now: datetime | None = None) -> Non
     **无论成败都要标记**:否则失败的任务会每分钟重试一次,把三方接口打爆;
     失败重试交给 `app/admin.py::retry_failed_runs`(每 30 分钟、限 3 次)。
     """
-    row.last_run_at = now or datetime.now()
+    row.last_run_at = now or local_now()
     db.commit()

@@ -32,12 +32,16 @@ from app.services.role_scope import (
 )
 from app.services.user_jobs import run_user_job
 from app.utils import get_logger
+from app.utils.timeutil import local_now
 from config.settings import Settings, get_settings
 
 logger = get_logger(__name__)
 
 _scheduler: BackgroundScheduler | None = None
 _lock = threading.Lock()
+# 两个每分钟的推送检查共用专属线程池，避免采集高峰占满全部执行槽。
+_TIMED_PUSH = frozenset({"push_timeline", "alert_fixed_time"})
+_PUSH_EXECUTOR = "timed_push"
 
 
 def _runners() -> dict:
@@ -67,6 +71,30 @@ _section_allowed = section_allowed
 _kind_allowed = kind_allowed
 
 
+def _notify_collected(db: Session, uid: int, section: str, settings: Settings) -> None:
+    """推送失败不影响已完成的采集，也不把未提交的提醒状态带到下一次领取。"""
+    try:
+        from app.services.cross_platform import run_cross_platform_alert
+        from app.services.early_agent import agent_tick
+        from app.services.feishu import (
+            run_feishu_keyword_alerts,
+            run_feishu_keyword_realtime,
+            run_feishu_realtime,
+        )
+        from app.services.focus_alert import run_focus_alert
+
+        run_feishu_realtime(section, uid, settings)
+        if section == "douhot":
+            run_feishu_keyword_alerts(uid, settings)
+            run_feishu_keyword_realtime(uid, settings)
+        run_cross_platform_alert(uid, settings)
+        run_focus_alert(db, uid, settings)
+        agent_tick(db, uid, settings)
+    except Exception:
+        db.rollback()
+        logger.exception("飞书实时提醒失败 section=%s user=%s", section, uid)
+
+
 def collect_tick(settings: Settings | None = None, now: datetime | None = None) -> dict:
     """每分钟执行一次:把到期的 (用户, 板块) 采集跑掉。
 
@@ -77,70 +105,46 @@ def collect_tick(settings: Settings | None = None, now: datetime | None = None) 
 
     settings = settings or get_settings()
     runners = _runners()
-    now = now or datetime.now()
+    now = now or local_now()
     db = get_session_local()()
     ok = failed = skipped = 0
     try:
         schedule_service.ensure_all_users(db)
         due = schedule_service.due_schedules(db, now)
-        for row in due:
-            if row.section == "wechat":
+        # 失败回滚会使整批 ORM 对象过期，提前保存分派和异常日志所需的字段。
+        candidates = [(item, item.user_id, item.section) for item in due]
+        for row, uid, section in candidates:
+            if section == "wechat":
                 continue  # 公众号监听由 wechat_collect_tick 独立作业处理(长任务,勿阻塞其它板块)
-            if not _section_allowed(row.section, settings):
+            if not _section_allowed(section, settings):
                 skipped += 1
-                logger.debug("跳过不属于本实例的板块:%s(角色=%s)", row.section,
+                logger.debug("跳过不属于本实例的板块:%s(角色=%s)", section,
                              getattr(settings, "scheduler_role", "all"))
                 continue
-            runner = runners.get(row.section)
+            runner = runners.get(section)
             if runner is None:
                 continue
-            # 缺 Cookie 就跳过且**不标记**:用户配好 Cookie 后下一分钟即可开跑,
-            # 也不会每个周期刷一条"未配置 Cookie"的失败记录。
-            if schedule_service.missing_cookie(db, row.user_id, row.section):
-                skipped += 1
-                continue
-            # 原子抢占(执行前置标记):多进程/双模式部署时防止同一到期任务被重复执行
-            if not schedule_service.claim_schedule(db, row, now):
-                skipped += 1
-                continue
             try:
-                outcome = JobResult.from_return(runner(db, row.user_id, settings))
+                # 领取异常只影响当前条目。缺少配置时不标记，补齐后下一分钟即可执行。
+                if (schedule_service.missing_cookie(db, uid, section)
+                        or not schedule_service.claim_schedule(db, row, now)):
+                    skipped += 1
+                    continue
+                outcome = JobResult.from_return(runner(db, uid, settings))
                 if outcome.ok is None:
                     skipped += 1
                     continue
                 if not outcome.ok:
                     failed += 1
                     db.rollback()
-                    logger.warning("定时采集失败 用户=%s 板块=%s %s", row.user_id, row.section, outcome.error)
+                    logger.warning("定时采集失败 用户=%s 板块=%s %s", uid, section, outcome.error)
                     continue
                 ok += 1
-                # 采集成功后触发飞书实时提醒(新增/飙升话题立即推送到群里)。
-                # 异步、失败不影响本轮采集结果。
-                if row.section != "wechat":  # 公众号监听的新文推送在 run_wechat_listen 内部完成
-                    try:
-                        from app.services.cross_platform import run_cross_platform_alert
-                        from app.services.feishu import (
-                            run_feishu_keyword_alerts,
-                            run_feishu_keyword_realtime,
-                            run_feishu_realtime,
-                        )
-
-                        run_feishu_realtime(row.section, row.user_id, settings)
-                        if row.section == "douhot":
-                            run_feishu_keyword_alerts(row.user_id, settings)
-                            run_feishu_keyword_realtime(row.user_id, settings)  # 话题词新进/上升/爆发实时提醒
-                        run_cross_platform_alert(row.user_id, settings)  # ≥2板块上升的关键词
-                        from app.services.focus_alert import run_focus_alert
-                        run_focus_alert(db, row.user_id, settings)  # 跨板块共振/板块内反复 → 🔴重点
-                        from app.services.early_agent import agent_tick
-                        agent_tick(db, row.user_id, settings)  # 早期苗头评分(增速/新上榜/共振融合)
-                    except Exception:  # noqa: BLE001
-                        db.rollback()  # 半提交的告警冷却/Agent状态行一并丢弃,勿带脏session进 mark_ran
-                        logger.exception("飞书实时提醒失败 section=%s user=%s", row.section, row.user_id)
-            except Exception as exc:  # noqa: BLE001
+                _notify_collected(db, uid, section, settings)
+            except Exception as exc:
                 failed += 1
                 db.rollback()
-                logger.warning("定时采集失败 用户=%s 板块=%s:%s", row.user_id, row.section, exc)
+                logger.warning("定时采集失败 用户=%s 板块=%s:%s", uid, section, exc, exc_info=True)
     finally:
         db.close()
     if ok or failed:
@@ -158,23 +162,41 @@ def _beat(job_id: str, ok: bool | None, err: str = "", duration_ms: int | None =
         from app.db.heartbeat_repository import record_heartbeat
 
         with get_session_local()() as db, db.begin():
-            record_heartbeat(db, job_id, datetime.now(), ok, err, duration_ms)
-    except Exception:  # noqa: BLE001 - 见上:记不上就算了,不能连带作业
-        logger.warning("作业心跳写入失败:%s", job_id)
+            record_heartbeat(db, job_id, local_now(), ok, err, duration_ms)
+    except Exception:
+        logger.warning("作业心跳写入失败:%s", job_id, exc_info=True)
 
 
-def _safe(func, job_id: str = ""):  # type: ignore[no-untyped-def]
+def _slow_push_warning(job_id: str) -> threading.Timer | None:
+    """一分钟未完成会影响下一轮。仅告警，不提前释放执行权或重发。"""
+    if job_id not in _TIMED_PUSH:
+        return None
+    timer = threading.Timer(60, logger.warning, args=("推送检查超过 60 秒，仍在运行 job=%s", job_id))
+    timer.daemon = True
+    try:
+        timer.start()
+    except RuntimeError:
+        logger.warning("无法启动推送耗时监测 job=%s", job_id)
+        return None
+    return timer
+
+
+def _safe(func: Callable[[], object], job_id: str = "") -> Callable[[], None]:
     """包裹调度作业:异常只记日志,不杀死调度器;**并落一条心跳**。"""
 
     def wrapper() -> None:
         # ⚠️ `monotonic` 而不是 `now()`:系统时钟被校准时,`now()` 会把时长算成负数
         # (本机今天出现过时钟跳变 —— 多个作业在同一分钟里"提前"触发)。
         t0 = time.monotonic()
+        warning = _slow_push_warning(job_id)
         try:
             outcome = JobResult.from_return(func())
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             outcome = JobResult(False, f"{type(exc).__name__}: {exc}")
             logger.exception("调度作业执行失败:%s", getattr(func, "__name__", func))
+        finally:
+            if warning is not None:
+                warning.cancel()
         if job_id:
             _beat(job_id, outcome.ok, outcome.error,
                   duration_ms=int((time.monotonic() - t0) * 1000))
@@ -225,7 +247,7 @@ def douhot_window_tick(settings: Settings | None = None) -> dict:
 
                         burst_plan(db, uid, topics, settings, notify=True)
                     users_ok += 1
-            except Exception:  # noqa: BLE001 - 单用户失败不影响其余
+            except Exception:
                 failed += 1
                 db.rollback()
                 logger.exception("抖音多窗口对比失败 user=%s", uid)
@@ -237,7 +259,7 @@ def douhot_window_tick(settings: Settings | None = None) -> dict:
 
 
 def wechat_collect_tick(settings: Settings | None = None) -> dict:
-    """公众号监听专用 tick(每分钟,独立于 collect_tick)。
+    """公众号监听定点作业，独立于 collect_tick。
 
     为什么独立:一轮监听(平台分页+正文抓取+采样+转存)可能持续数分钟,
     与四个板块共用串行循环会互相阻塞。独立作业 + max_instances=1,
@@ -252,38 +274,39 @@ def wechat_collect_tick(settings: Settings | None = None) -> dict:
     ok = failed = skipped = 0
     try:
         schedule_service.ensure_all_users(db)
-        now = datetime.now()
+        now = local_now()
         # 定点作业:候选集必须无视用户间隔直接取所有启用的 wechat 设置。
         # 早期用 due_schedules(按 interval_minutes 过滤)导致间隔 ≥360min 的用户
         # 在 18:00 等"距上次不足间隔"的定点静默丢轮(2026-09-22 审计)。
         due = schedule_service.enabled_section_schedules(db, "wechat")
-        for row in due:
+        candidates = [(item, item.user_id) for item in due]
+        for row, uid in candidates:
             # 原子抢占:API 内嵌调度器与独立调度进程双跑时防重复监听
             # force=True: 定点作业自身即调度,不受用户间隔约束
-            if not schedule_service.claim_schedule(db, row, now, force=True):
-                skipped += 1
-                continue
             try:
+                if not schedule_service.claim_schedule(db, row, now, force=True):
+                    skipped += 1
+                    continue
                 # renewal 换出可用 Cookie 后的会话初期窗口:全量补采停更文章
                 from app.services.wechat_monitor import run_full_sync_if_pending
-                sync = JobResult.from_return(run_full_sync_if_pending(db, row.user_id, settings))
+                sync = JobResult.from_return(run_full_sync_if_pending(db, uid, settings))
                 listened = JobResult.from_return(run_wechat_listen(
-                    db, row.user_id, settings=settings, batch_index=None, batch_size=None))
+                    db, uid, settings=settings, batch_index=None, batch_size=None))
                 if listened.ok:
                     from app.services.focus_alert import run_focus_alert
-                    run_focus_alert(db, row.user_id, settings)
+                    run_focus_alert(db, uid, settings)
                 if sync.ok is False or listened.ok is False:
                     failed += 1
                     db.rollback()
-                    logger.warning("公众号采集失败 用户=%s %s", row.user_id, sync.error or listened.error)
+                    logger.warning("公众号采集失败 用户=%s %s", uid, sync.error or listened.error)
                 elif listened.ok is None and sync.ok is None:
                     skipped += 1
                 else:
                     ok += 1
-            except Exception as exc:  # noqa: BLE001 - 单用户失败不影响其余
+            except Exception as exc:
                 failed += 1
                 db.rollback()
-                logger.warning("公众号监听失败 用户=%s:%s", row.user_id, exc)
+                logger.warning("公众号监听失败 用户=%s:%s", uid, exc, exc_info=True)
     finally:
         db.close()
     if ok or failed:
@@ -363,9 +386,9 @@ def _register_beat(job_id: str) -> None:
         from app.db.heartbeat_repository import register_heartbeat
 
         with get_session_local()() as db, db.begin():
-            register_heartbeat(db, job_id, datetime.now())
-    except Exception:  # noqa: BLE001 - 见上:记不上就算了,不能连带调度
-        logger.debug("作业注册心跳写入失败:%s", job_id)
+            register_heartbeat(db, job_id, local_now())
+    except Exception:
+        logger.debug("作业注册心跳写入失败:%s", job_id, exc_info=True)
 
 
 def _add_job(scheduler: BaseScheduler, func: Callable[[], object], trigger: CronTrigger, job_id: str,
@@ -379,7 +402,8 @@ def _add_job(scheduler: BaseScheduler, func: Callable[[], object], trigger: Cron
                     getattr(get_settings(), "scheduler_role", "all"), job_id, role)
         return False
     kw.setdefault("misfire_grace_time", _DEFAULT_MISFIRE_GRACE)   # 见上:别用 1 秒默认值
-    scheduler.add_job(_safe(func, job_id), trigger, id=job_id, max_instances=1, coalesce=True, **kw)
+    executor = _PUSH_EXECUTOR if job_id in _TIMED_PUSH else "default"
+    scheduler.add_job(_safe(func, job_id), trigger, id=job_id, executor=executor, max_instances=1, coalesce=True, **kw)
     _register_beat(job_id)          # 注册即留痕(见该函数:这是"注册了却没执行"可判的前提)
     return True
 
@@ -457,7 +481,9 @@ def expected_jobs(settings: Settings | None = None) -> list[JobSpec]:
 
 def build_jobs(scheduler: BaseScheduler) -> None:
     """供 API 内嵌调度和独立调度进程共用。"""
-    for spec in job_specs():
+    specs = job_specs()
+    scheduler.add_executor("threadpool", alias=_PUSH_EXECUTOR, max_workers=len(_TIMED_PUSH))
+    for spec in specs:
         options = {} if spec.misfire_grace_time is None else {"misfire_grace_time": spec.misfire_grace_time}
         _add_job(scheduler, spec.func, spec.trigger, spec.id, spec.role, **options)
 
@@ -465,14 +491,14 @@ def build_jobs(scheduler: BaseScheduler) -> None:
 def _scheduler_kwargs() -> dict:
     """内嵌(API)与独立(python -m app.main)两种模式的调度器公共参数。
 
-    13+ 个作业共享默认 10 线程会互相饿死(采集/监听都是网络长任务),扩到 24;
+    总共 24 个线程，build_jobs 为每分钟的推送检查保留两个。
     misfire_grace_time=300:每日作业在重启/卡顿后 5 分钟内仍补跑(否则直接跳过)。
     """
     from apscheduler.executors.pool import ThreadPoolExecutor
 
     return {
         "timezone": SCHEDULER_TIMEZONE,
-        "executors": {"default": ThreadPoolExecutor(24)},
+        "executors": {"default": ThreadPoolExecutor(24 - len(_TIMED_PUSH))},
         "job_defaults": {
             "coalesce": True,
             "max_instances": 1,

@@ -10,7 +10,12 @@
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
+
+
+def local_now() -> datetime:
+    """沿用数据库的服务器本地时间约定，转换完成后再去掉时区。"""
+    return datetime.now(timezone.utc).astimezone().replace(tzinfo=None)
 
 
 def to_dt(value: object) -> datetime | None:
@@ -35,12 +40,12 @@ def to_dt(value: object) -> datetime | None:
         return value
     try:
         if isinstance(value, (int, float)):
-            return datetime.fromtimestamp(value)
+            return datetime.fromtimestamp(value, timezone.utc).astimezone().replace(tzinfo=None)
         s = str(value).strip()
         if not s:
             return None
         if s.isdigit():
-            return datetime.fromtimestamp(int(s))
+            return datetime.fromtimestamp(int(s), timezone.utc).astimezone().replace(tzinfo=None)
         try:
             return datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone().replace(tzinfo=None)
         except ValueError:
@@ -48,5 +53,5 @@ def to_dt(value: object) -> datetime | None:
             #: (2026-10-18 实测:`fromisoformat` 认不出来 ⇒ 微博那条链的发布时间**一直是空**,
             #:  也就让「只搬新的」在微博上完全不生效)。RFC-2822 风格单独认一档。
             return datetime.strptime(s, "%a %b %d %H:%M:%S %z %Y").astimezone().replace(tzinfo=None)
-    except (ValueError, OSError, TypeError):
+    except (ValueError, OverflowError, OSError, TypeError):
         return None
