@@ -42,6 +42,7 @@ from app.db.models import (
     WechatRewrite,
     WechatTrafficSample,
     PushLedger,
+    PushTask,
     AgentPush,
     AgentStage,
     XianyuDaily,
@@ -79,6 +80,7 @@ _TABLES = [
     # ⚠️ 保留期**必须 ≥ 8 天**:周结看的是"过去 7 天",而默认 30 天已经够宽
     # (清理按 `data_retention_days` 统一走,这里不需要单独一档)。
     (PushLedger, "pushed_at", False),
+    (PushTask, "finished_at", False),  # 仅清理已结束任务，待执行及结果未确认的记录为 NULL
 ]
 
 

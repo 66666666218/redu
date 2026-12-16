@@ -16,12 +16,15 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from sqlalchemy.orm import Session
 
+from app.db import push_task_repository as tasks
 from app.db.config_repository import lock_config, read_value
+from app.db.push_task_repository import TaskKey
 from app.services.job_cron import SCHEDULER_TIMEZONE
 from app.services.job_result import JobResult
 from app.services.timeline_config import (
@@ -48,10 +51,9 @@ def _instance_role() -> str:
     return (getattr(get_settings(), "scheduler_role", "all") or "all").strip().lower()
 
 
-def _role_allows(kind_role: str) -> bool:
+def _role_allows(kind_role: str, role: str) -> bool:
     """本实例该不该发这一类。`all`(单实例)全发;`both` 的类别两边都发。"""
-    cur = _instance_role()
-    return cur == "all" or kind_role in ("both", cur)
+    return role == "all" or kind_role in ("both", role)
 
 
 def _posix_dow(when: datetime) -> int:
@@ -135,15 +137,19 @@ def due_kinds(when: datetime, cfg: dict, role: str | None = None) -> list[str]:
     return [kind for kind, spec in (cfg.get("kinds") or {}).items()
             if spec.get("enabled") and hhmm in (spec.get("times") or [])
             and dow in (spec.get("days") or [])
-            and (cur == "all" or spec.get("role", "both") in ("both", cur))]
+            and _role_allows(spec.get("role", "both"), cur)]
 
 
-def _local_minute(when: datetime | None) -> datetime:
+def _local_time(when: datetime | None) -> datetime:
     """时段表与调度器共用上海时间，保留旧库无偏移量的分钟格式。"""
     moment = when or datetime.now(_ZONE)
     if moment.tzinfo is not None:
         moment = moment.astimezone(_ZONE)
-    return moment.replace(tzinfo=None, second=0, microsecond=0)
+    return moment.replace(tzinfo=None, microsecond=0)
+
+
+def _local_minute(when: datetime | None) -> datetime:
+    return _local_time(when).replace(second=0)
 
 
 def _last_minute(value: str, now: datetime) -> datetime:
@@ -172,53 +178,89 @@ def minutes_since(last: datetime, now: datetime, cap: int = _MAX_BACKFILL_MIN) -
     return out
 
 
-def _claim_window(db: Session, now: datetime, role: str) -> list[tuple[datetime, str, str]]:
-    """串行领取分钟窗口。配置读取和排期计算成功后才推进游标。"""
-    tasks: list[tuple[datetime, str, str]] = []
+def _claim_window(db: Session, now: datetime, role: str) -> list[TaskKey]:
+    """任务入库与游标推进原子提交。同一分钟重入也能找回尚未开始的任务。"""
+    minute = _local_minute(now)
     try:
         cursor = lock_config(db, _LAST_TICK_KEY)
-        last = _last_minute(cursor.value, now)
-        if last < now:
+        last = _last_minute(cursor.value, minute)
+        if last < minute:
             cfg = load(db)
-            for moment in minutes_since(last, now):
+            for moment in minutes_since(last, minute):
                 for kind in due_kinds(moment, cfg, role):
-                    tasks.append((moment, kind, cfg["kinds"][kind]["label"]))
-            cursor.value = now.isoformat(sep=" ", timespec="seconds")
+                    tasks.enqueue(db, TaskKey(moment, kind), now)
+            cursor.value = minute.isoformat(sep=" ", timespec="seconds")
+        cutoff = minute - timedelta(minutes=_MAX_BACKFILL_MIN)
+        pending = tasks.pending_tasks(db, cutoff, now) if last <= minute else []
         db.commit()
     except Exception:
         db.rollback()
         raise
-    return tasks
+    order = {kind: i for i, (kind, spec) in enumerate(PUSH_KINDS.items()) if _role_allows(spec["role"], role)}
+    return sorted((key for key in pending if key.kind in order), key=lambda key: (key.scheduled_at, order[key.kind]))
+
+
+def _start_task(db: Session, key: TaskKey, role: str, when: datetime | None) -> bool:
+    """锁住排期后复核，前一项执行过久或等待期间用户改了排期都不再发送。"""
+    cfg = _decode(lock_config(db, _KEY).value)
+    now = _local_time(when)
+    cancel = None
+    if key.scheduled_at <= _local_minute(now) - timedelta(minutes=_MAX_BACKFILL_MIN):
+        cancel = "expired"
+    elif key.kind not in due_kinds(key.scheduled_at, cfg, role):
+        cancel = "cancelled"
+    claimed = tasks.claim_task(db, key, now, cancel=cancel)
+    db.commit()
+    return claimed and cancel is None
+
+
+def _execute_task(key: TaskKey, settings: Settings | None) -> tuple[str, int | None]:
+    """执行阶段不持有调度事务。任务记录只保存枚举状态和数量，不写入异常正文。"""
+    try:
+        result = _run(key.kind, settings)
+        if isinstance(result, JobResult):
+            outcome = result
+        elif type(result) is int and result >= 0:  # 兼容仅返回成功计数的旧入口
+            outcome = JobResult(True if result else None, count=result)
+        else:
+            raise ValueError("未识别的推送任务返回值")
+    except Exception:
+        logger.exception("推送时段执行失败 %s", key.kind)
+        return "failed", None
+    if outcome.ok is False:
+        logger.warning("推送时段失败 %s %s", key.kind, outcome.error)
+        return ("partial" if outcome.count else "failed"), outcome.count
+    return ("succeeded" if outcome.ok else "skipped"), outcome.count
+
+
+def _dispatch(db: Session, key: TaskKey, role: str, settings: Settings | None, when: datetime | None) -> str:
+    try:
+        if not _start_task(db, key, role, when):
+            return "skipped"
+        status, count = _execute_task(key, settings)
+        tasks.finish_task(db, key, _local_time(when), status, count)
+        db.commit()
+        return status
+    except Exception:
+        db.rollback()
+        logger.exception("无法确认推送任务状态 %s @%s", key.kind, key.scheduled_at)
+        return "failed"
 
 
 def tick(settings: Settings | None = None, db: Session | None = None,
          when: datetime | None = None) -> dict[str, list[str]]:
-    """每分钟领取一次，最多补查最近十分钟。传入的会话专用于本轮调度。
-
-    领取提交后才执行推送，单类失败不影响其余类型。提交后进程中断也不会自动重发。
-    """
+    """每分钟补查最近十分钟。只恢复尚未开始的任务，已开始的任务不自动重发。"""
     from app.db import get_session_local
 
-    now = _local_minute(when)
-    role = settings.scheduler_role if settings else _instance_role()
-    if db is None:
-        with get_session_local()() as session:
-            tasks = _claim_window(session, now, role)
-    else:
-        tasks = _claim_window(db, now, role)
-
+    role = (settings.scheduler_role if settings else _instance_role()).strip().lower()
     ran: list[str] = []
     failed: list[str] = []
-    for moment, kind, label in tasks:
-        try:
-            outcome = JobResult.from_return(_run(kind, settings))
-            if outcome.ok is False:
-                failed.append(kind)
-                logger.warning("推送时段失败 %s %s", kind, outcome.error)
-            elif outcome.ok:
-                ran.append(kind)
-                logger.info("推送时段触发 %s(%s) @%s", kind, label, moment.strftime("%H:%M"))
-        except Exception:
-            failed.append(kind)
-            logger.exception("推送时段执行失败 %s", kind)
+    with (get_session_local()() if db is None else nullcontext(db)) as session:
+        for key in _claim_window(session, _local_time(when), role):
+            status = _dispatch(session, key, role, settings, when)
+            if status in ("failed", "partial"):
+                failed.append(key.kind)
+            elif status == "succeeded":
+                ran.append(key.kind)
+                logger.info("推送时段触发 %s @%s", key.kind, key.scheduled_at)
     return {"ran": ran, "failed": failed}

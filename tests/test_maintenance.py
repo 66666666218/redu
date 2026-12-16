@@ -9,12 +9,12 @@ from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import create_engine, select
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.db.database import Base
 from app.db import models  # noqa: F401
 from app.db.maintenance import cleanup_old_data
-from app.db.models import DouhotWatchSnap, DouhotWord, WeiboHotItem
+from app.db.models import DouhotWatchSnap, DouhotWord, PushTask, WeiboHotItem
 
 
 @pytest.fixture
@@ -417,3 +417,14 @@ def test_cleanup_failure_rolls_back_children(session, monkeypatch) -> None:
         cleanup_old_data(_settings(database_url="mysql://unused"), db=session)
     assert session.query(models.WechatPanLink).count() == 1
     assert session.query(models.WechatArticle).count() == 1
+
+
+def test_cleanup_only_removes_finished_push_tasks(session: Session) -> None:
+    old = datetime.fromisoformat("2020-01-01 07:30")
+    for kind, status in [("daily", "pending"), ("weekly", "running"), ("agent", "failed")]:
+        session.add(PushTask(scheduled_at=old, kind=kind, status=status, created_at=old,
+                             finished_at=old if status == "failed" else None))
+    session.commit()
+    counts = cleanup_old_data(_settings(database_url="mysql://unused"), db=session)
+    assert counts["push_tasks"] == 1
+    assert set(session.scalars(select(PushTask.status))) == {"pending", "running"}

@@ -1195,6 +1195,21 @@ class SystemConfig(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
 
 
+class PushTask(Base):
+    """本库每个排期分钟和推送类型至多一条任务。时间统一按上海本地时间保存。"""
+
+    __tablename__ = "push_tasks"
+    __table_args__ = (Index("ix_push_tasks_status_time", "status", "scheduled_at"),)
+
+    scheduled_at: Mapped[datetime] = mapped_column(DateTime, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32), primary_key=True)
+    status: Mapped[str] = mapped_column(String(16), default="pending")
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, index=True)
+    result_count: Mapped[int | None] = mapped_column(Integer)
+
+
 class JobHeartbeat(Base):
     """**每个调度作业的"上次真实执行"**(2026-10-04 加)。
 
