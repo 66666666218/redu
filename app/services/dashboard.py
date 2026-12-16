@@ -6,10 +6,8 @@ from collections.abc import Sequence
 from sqlalchemy import Row
 from sqlalchemy.orm import Session
 
-from app.db.dashboard_repository import read_dashboard
+from app.db.dashboard_repository import ITEM_LIMIT, read_dashboard
 from app.services.xianyu import dedupe_resources
-
-_ITEM_LIMIT = 30
 
 
 def _first_link(links: str | None) -> str:
@@ -33,8 +31,8 @@ def _wechat_overview(articles: Sequence[Row], benchmarks: int) -> dict:
 
 def dashboard(session: Session, user_id: int) -> dict:
     # 同一资源可能重复上架，先取四倍候选再保留每种资源的最高排名。
-    data = read_dashboard(session, user_id, item_limit=_ITEM_LIMIT * 4)
-    items = dedupe_resources(data.items, _ITEM_LIMIT)
+    data = read_dashboard(session, user_id)
+    items = dedupe_resources(data.items, ITEM_LIMIT)
     return {
         "weibo_trends": [
             {"keyword": row.keyword, "growth": row.growth, "slope": row.slope,

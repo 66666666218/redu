@@ -2,6 +2,32 @@
 
 > 2026-09-09 基于代码路径整理。按「症状 → 原因 → 处理」组织。
 
+## 只读检查查询计划（2026-12-16）
+
+对备份或独立只读库执行。使用数据量有代表性的用户 ID，以下的 `1` 仅为示例。命令没有默认数据库，不读取项目 `.env`，不启动应用或迁移。默认只查询索引元数据并解释 13 条固定 SELECT，覆盖用户仪表盘、四个平台时间窗口、抖音关注历史和三条管理洞察查询。
+
+```console
+python scripts/check_query_plans.py --sqlite backup.db --user-id 1
+python scripts/check_query_plans.py --mysql-env CHECK_DB_URL --user-id 1
+python scripts/check_query_plans.py --sqlite backup.db --user-id 1 --timings 5
+```
+
+`CHECK_DB_URL` 是另行设置的 MySQL 只读连接环境变量名。可选 `--timings` 接受 0 至 10，默认 0。正数会实际执行五条用户仪表盘读取并消费结果，报告每条的中位毫秒数，含首次执行和客户端取回时间。其他查询始终只做 EXPLAIN。结果行数有限，底层扫描量仍取决于数据和索引，请在低峰测试。工具不输出 SQL、绑定值、连接串或业务内容。
+
+- `indexes` 核对八个指定索引的表、列序、方向、前缀或部分索引，`missing` 表示缺失，`mismatch` 表示结构不符。退出码 0 表示这八项一致，1 表示至少一项异常，2 表示检查未完成或参数有误。命令不会自动建索引。
+- `plans` 的 `indexes` 是实际计划选择的索引，`scans` 统计扫描步骤（含全索引扫描），`extra_sort` 和 `temporary` 分别记录额外排序及临时结构。`estimated_rows` 按 MySQL 计划步骤列出估算行数，SQLite 留空。计划摘要不影响退出码。全站汇总和小表可能选择扫描。建议重点核对 `dashboard.words` 和 `dashboard.items` 的额外排序，结合相同备份、相同用户和相同采样次数比较。
+
+### 本地对照结果（2026-12-16）
+
+在临时 SQLite 库中，抖音和闲鱼各有 10 万条合成记录，均分给 4 个用户。对同一用户分别采样 9 次，下表展示两条榜单查询的中位耗时。对照组保留单列用户索引，另一组启用项目已有的榜单复合索引。两次只读检查前后，数据库文件的 SHA-256 均未改变。
+
+| 查询 | 单列索引 | 复合索引 | 复合索引名称 | 额外排序 |
+| --- | ---: | ---: | --- | --- |
+| `dashboard.words` | 15.846 ms | 0.074 ms | `ix_douhot_user_score` | 有 → 无 |
+| `dashboard.items` | 19.486 ms | 0.101 ms | `ix_xianyu_user_rank` | 有 → 无 |
+
+同一轮中，`trend.weibo`、`trend.baidu`、`trend.douhot` 和 `insights.hot_words` 的计划仍含额外排序。时间范围过滤后按 ID 排序和全站聚合都有这种可能。上表只反映本地单条查询，无法推算接口端到端耗时或线上 MySQL 性能。上线前应在具有代表性的数据副本上复核执行计划。
+
 ## 升级前核对历史记录（2026-12-15）
 
 先保留一致的数据库备份。对 SQLite 备份执行 `python scripts/check_upgrade.py --sqlite backup.db`。对于 MySQL，将只读账号的连接串放进独立环境变量 `CHECK_DB_URL`，执行 `python scripts/check_upgrade.py --mysql-env CHECK_DB_URL`。脚本没有默认目标，不加载项目 `.env`，不调用建表、迁移或数据修复。

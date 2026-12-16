@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import NamedTuple
 
-from sqlalchemy import Row, func, select
+from sqlalchemy import Row, Select, func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -18,6 +18,16 @@ from app.db.models import (
     XianyuItem,
 )
 
+ITEM_LIMIT = 30
+
+
+class DashboardQueries(NamedTuple):
+    trends: Select
+    items: Select
+    words: Select
+    articles: Select
+    benchmarks: Select
+
 
 class DashboardRows(NamedTuple):
     trends: Sequence[Row]
@@ -27,7 +37,7 @@ class DashboardRows(NamedTuple):
     benchmarks: int
 
 
-def read_dashboard(db: Session, user_id: int, *, item_limit: int) -> DashboardRows:
+def dashboard_queries(user_id: int, *, item_limit: int = ITEM_LIMIT * 4) -> DashboardQueries:
     """五条查询分别限定当前用户，文章按入库时间取最近 60 篇。"""
     trends = select(WeiboTrend.keyword, WeiboTrend.growth, WeiboTrend.slope, WeiboTrend.decided_at).where(
         WeiboTrend.user_id == user_id,
@@ -46,13 +56,18 @@ def read_dashboard(db: Session, user_id: int, *, item_limit: int) -> DashboardRo
     benchmarks = select(func.count()).select_from(WechatBenchmark).where(
         WechatBenchmark.user_id == user_id, WechatBenchmark.active.is_(True),
     )
+    return DashboardQueries(trends, items, words, articles, benchmarks)
+
+
+def read_dashboard(db: Session, user_id: int, *, item_limit: int = ITEM_LIMIT * 4) -> DashboardRows:
+    queries = dashboard_queries(user_id, item_limit=item_limit)
     try:
         return DashboardRows(
-            trends=db.execute(trends).all(),
-            items=list(db.execute(items)),
-            words=db.execute(words).all(),
-            articles=db.execute(articles).all(),
-            benchmarks=db.scalar(benchmarks) or 0,
+            trends=db.execute(queries.trends).all(),
+            items=list(db.execute(queries.items)),
+            words=db.execute(queries.words).all(),
+            articles=db.execute(queries.articles).all(),
+            benchmarks=db.scalar(queries.benchmarks) or 0,
         )
     except SQLAlchemyError as exc:
         raise RuntimeError("读取用户仪表盘失败") from exc

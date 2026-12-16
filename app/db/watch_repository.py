@@ -68,15 +68,20 @@ def _histories(db: Session, stmt: Select) -> Histories:
         raise RuntimeError("读取关键词快照失败") from exc
 
 
-def watch_histories(db: Session, user_id: int, *, section: str | None = None,
-                    since: datetime | None = None, list_types: tuple[str, ...] | None = None) -> Histories:
+def watch_query(user_id: int, *, section: str | None = None, since: datetime | None = None,
+                list_types: tuple[str, ...] | None = None) -> Select:
     """单用户入口，始终限定用户。按关注 ID 和快照 ID 升序返回。"""
     stmt = _history_query(since).where(Watch.user_id == user_id)
     if section is not None:
         stmt = stmt.where(Watch.section == section)
     if list_types is not None:
         stmt = stmt.where(Watch.list_type.in_(list_types))
-    return _histories(db, stmt)
+    return stmt
+
+
+def watch_histories(db: Session, user_id: int, *, section: str | None = None,
+                    since: datetime | None = None, list_types: tuple[str, ...] | None = None) -> Histories:
+    return _histories(db, watch_query(user_id, section=section, since=since, list_types=list_types))
 
 
 def all_watch_histories(db: Session, *, enabled_only: bool, since: datetime | None = None) -> Histories:

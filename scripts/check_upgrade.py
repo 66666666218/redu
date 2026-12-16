@@ -3,23 +3,20 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from sqlalchemy import Engine, make_url
+from sqlalchemy import Engine
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.db.readonly import mysql_reader, read_only_connection, sqlite_reader
+from app.db.readonly import read_only_connection, reader_engine
 from app.db.upgrade_checks import check_upgrade
 
 
 def _engine(path: Path | None, mysql_env: str | None) -> Engine:
-    if path is not None:
-        return sqlite_reader(path)
-    return mysql_reader(make_url(os.environ[mysql_env or ""]))
+    return reader_engine(path, mysql_env)
 
 
 def main(argv: list[str] | None = None) -> int:

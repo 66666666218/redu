@@ -49,38 +49,49 @@ def _series(db: Session, stmt: Select[tuple[str, _Time, _Score]],
     return data
 
 
-def weibo_heat_series(db: Session, user_id: int, days: int = WEIBO_DAYS, *,
-                      titles: Collection[str] | None = None) -> dict[str, list[tuple[datetime, int]]]:
+def weibo_query(user_id: int, days: int = WEIBO_DAYS) -> Select[tuple[str, datetime, int]]:
     m = WeiboHotItem
-    stmt = select(m.title, m.captured_at, m.heat).where(
+    return select(m.title, m.captured_at, m.heat).where(
         m.user_id == user_id, m.captured_at >= _cutoff(days),
     ).order_by(m.id)
-    return _series(db, stmt, m.title, titles)
+
+
+def baidu_query(user_id: int, days: int = 7) -> Select[tuple[str, datetime, int]]:
+    m = BaiduHotItem
+    return select(m.title, m.captured_at, m.heat).where(
+        m.user_id == user_id, m.captured_at >= _cutoff(days),
+    ).order_by(m.id)
+
+
+def douhot_query(user_id: int, days: int = 7) -> Select[tuple[str, datetime, float]]:
+    m = DouhotWord
+    return select(m.title, m.created_at, m.score).where(
+        m.user_id == user_id, m.created_at >= _cutoff(days),
+    ).order_by(m.id)
+
+
+def xianyu_query(user_id: int, days: int = XIANYU_DAYS) -> Select[tuple[str, str, int]]:
+    m = XianyuDaily
+    return select(xianyu_title(), m.snap_date, m.want_count).where(
+        m.user_id == user_id, m.snap_date >= _cutoff(days).date().isoformat(),
+    ).order_by(m.snap_date, m.id)
+
+
+def weibo_heat_series(db: Session, user_id: int, days: int = WEIBO_DAYS, *,
+                      titles: Collection[str] | None = None) -> dict[str, list[tuple[datetime, int]]]:
+    return _series(db, weibo_query(user_id, days), WeiboHotItem.title, titles)
 
 
 def baidu_heat_series(db: Session, user_id: int, days: int = 7, *,
                       titles: Collection[str] | None = None) -> dict[str, list[tuple[datetime, int]]]:
-    m = BaiduHotItem
-    stmt = select(m.title, m.captured_at, m.heat).where(
-        m.user_id == user_id, m.captured_at >= _cutoff(days),
-    ).order_by(m.id)
-    return _series(db, stmt, m.title, titles)
+    return _series(db, baidu_query(user_id, days), BaiduHotItem.title, titles)
 
 
 def douhot_score_series(db: Session, user_id: int, days: int = 7, *,
                         titles: Collection[str] | None = None) -> dict[str, list[tuple[datetime, float]]]:
-    m = DouhotWord
-    stmt = select(m.title, m.created_at, m.score).where(
-        m.user_id == user_id, m.created_at >= _cutoff(days),
-    ).order_by(m.id)
-    return _series(db, stmt, m.title, titles)
+    return _series(db, douhot_query(user_id, days), DouhotWord.title, titles)
 
 
 def xianyu_want_series(db: Session, user_id: int, days: int = XIANYU_DAYS, *,
-                       titles: Collection[str] | None = None) -> dict[str, list[tuple[str, float]]]:
-    m = XianyuDaily
-    key = xianyu_title()
-    stmt = select(key, m.snap_date, m.want_count).where(
-        m.user_id == user_id, m.snap_date >= _cutoff(days).date().isoformat(),
-    ).order_by(m.snap_date, m.id)
-    return _series(db, stmt, key, titles)
+                       titles: Collection[str] | None = None) -> dict[str, list[tuple[str, int]]]:
+    return _series(db, xianyu_query(user_id, days), xianyu_title(), titles)
