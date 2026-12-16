@@ -32,7 +32,7 @@ onMounted(loadHealth)
     <div v-if="!health" class="empty">加载中…</div>
     <template v-if="health">
       <table>
-        <tr><th>平台</th><th>状态</th><th>最近运行</th><th>近24h 成功/失败</th><th>最近详情</th></tr>
+        <tr><th>平台</th><th>状态</th><th>最近运行</th><th>近 24 小时总运行 / 失败</th><th>最近详情</th></tr>
         <tr v-for="(p, name) in health.platforms" :key="name">
           <td><b>{{ pname(name) }}</b></td>
           <td :class="{ up: p.last_status === 'success', error: p.last_status === 'failed' }">{{ p.last_status || '未运行' }}</td>

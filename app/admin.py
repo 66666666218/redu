@@ -18,19 +18,16 @@ from app.db.models import (
     BaiduHotItem,
     DouhotWatch,
     DouhotWord,
-    FeishuAlert,
     LoginLog,
     RunRecord,
     SystemConfig,
     User,
-    UserCookie,
     WechatArticle,
-    WechatBenchmark,
     WeiboHotItem,
     XianyuDaily,
     XianyuItem,
 )
-from app.services import admin_dashboard
+from app.services import admin_dashboard, admin_health
 from app.utils.net import redact_proxy_creds
 from app.utils.timeutil import local_now
 
@@ -291,100 +288,8 @@ def perms_list(role: str) -> list[str]:
 
 
 def collection_health(db: Session) -> dict:
-    """采集健康度:各平台最近一次采集状态 + 近24h运行/失败 + 数据写入 + 飞书推送 + Cookie 配置。
-
-    供运维一键看"哪些平台在采、是否失败、有没有推",无需手查 MySQL。
-    """
-    since = local_now() - timedelta(hours=24)
-
-    def last_of(kind: str) -> dict:
-        row = db.execute(
-            select(RunRecord).where(RunRecord.kind == kind).order_by(RunRecord.started_at.desc()).limit(1)
-        ).scalars().first()
-        return {
-            "last_run": row.started_at.isoformat() if row else None,
-            "last_status": row.status if row else None,
-            "last_detail": (row.detail or "")[:200] if row else None,
-            "runs_24h": db.scalar(select(func.count(RunRecord.id)).where(
-                RunRecord.kind == kind, RunRecord.started_at >= since)) or 0,
-            "failed_24h": db.scalar(select(func.count(RunRecord.id)).where(
-                RunRecord.kind == kind, RunRecord.started_at >= since, RunRecord.status == "failed")) or 0,
-        }
-
-    # 各平台最近采集运行(含闲鱼深采);公众号监听 kind 是细粒度的 wechat_listen
-    platforms = {k: last_of(k) for k in ("weibo", "baidu", "douhot", "xianyu", "xianyu_deep", "wechat_listen")}
-
-    # 各平台最近一次写入数据的时间(是否有新数据进账)
-    data_cols = {
-        "weibo": (WeiboHotItem, "captured_at"),
-        "baidu": (BaiduHotItem, "captured_at"),
-        "xianyu": (XianyuItem, "created_at"),
-        "douhot": (DouhotWord, "created_at"),
-        "wechat": (WechatArticle, "created_at"),
-    }
-    data_health = {}
-    for p, (model, col) in data_cols.items():
-        row = db.execute(select(model).order_by(getattr(model, col).desc()).limit(1)).scalars().first()
-        data_health[p] = getattr(row, col).isoformat() if row else None
-
-    # 飞书推送统计
-    pushes = dict(db.execute(
-        select(FeishuAlert.section, func.count(FeishuAlert.id)).group_by(FeishuAlert.section)
-    ).all())
-    last_alert = db.execute(select(FeishuAlert).order_by(FeishuAlert.alerted_at.desc()).limit(1)).scalars().first()
-
-    # Cookie 配置(各平台有用户配置 Cookie 的数量)
-    cookies = dict(db.execute(
-        select(UserCookie.platform, func.count(func.distinct(UserCookie.user_id))).group_by(UserCookie.platform)
-    ).all())
-
-    # 公众号监听的专属指标:它不是"每轮采一批"的热榜,运维要看在监面(对标号)、
-    # 进账(新文)和下一定点——这几项在 platforms/data 两栏里都体现不出来。
-    from app.services.schedule_service import next_wechat_listen_at, wechat_fixed_hours
-
-    wechat_monitor = {
-        "benchmarks": db.scalar(select(func.count(WechatBenchmark.id)).where(
-            WechatBenchmark.active.is_(True))) or 0,
-        "users": db.scalar(select(func.count(func.distinct(WechatBenchmark.user_id))).where(
-            WechatBenchmark.active.is_(True))) or 0,
-        "articles_24h": db.scalar(select(func.count(WechatArticle.id)).where(
-            WechatArticle.created_at >= since)) or 0,
-        "fixed_hours": wechat_fixed_hours(),
-        "next_point": next_wechat_listen_at().isoformat(timespec="minutes"),
-    }
-
-    # 夸克转存覆盖率(近 30 天带盘链的文章):飞书是给员工看的,标题必须点得进"我们自己的
-    # 转存链",落在 pending 里的那些点进去是公众号原文。运维据此判断是否缺 quark Cookie、
-    # 补转存队列是否在追。coalesce 是为了让 NULL 与 "" 在 MySQL/SQLite 上同一语义。
-    win30 = local_now() - timedelta(days=30)
-    empty_mine = func.coalesce(WechatArticle.my_pan_urls, "") == ""
-
-    def _pan_count(*conds) -> int:
-        return db.scalar(select(func.count(WechatArticle.id)).where(
-            WechatArticle.created_at >= win30, WechatArticle.pan_urls != "", *conds)) or 0
-
-    wechat_monitor.update({
-        "pan_30d": _pan_count(),
-        "transferred_30d": _pan_count(
-            func.coalesce(WechatArticle.my_pan_urls, "").like("%pan.quark.cn%")),
-        "pending_30d": _pan_count(empty_mine),
-        "dead_source_30d": _pan_count(
-            func.coalesce(WechatArticle.my_pan_urls, "").like("%41031%")),
-        "quark_cookie_users": db.scalar(select(func.count(func.distinct(UserCookie.user_id))).where(
-            UserCookie.platform == "quark")) or 0,
-    })
-
-    return {
-        "generated_at": local_now().isoformat(),
-        "platforms": platforms,
-        "data": data_health,
-        "wechat_monitor": wechat_monitor,
-        "feishu": {
-            "pushes_by_section": [{"section": s or "?", "count": c} for s, c in pushes.items()],
-            "last_push": last_alert.alerted_at.isoformat() if last_alert else None,
-        },
-        "cookies": {k: v for k, v in cookies.items()},
-    }
+    """兼容既有管理路由和调用方。"""
+    return admin_health.collection_health(db)
 
 
 def failed_runs(db: Session, limit: int = 50) -> list[dict]:

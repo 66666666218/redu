@@ -48,7 +48,11 @@ def admin_insights(user: Annotated[User, Depends(require_perm("data.view"))], db
 @router.get("/api/admin/health", response_model=None)
 def admin_collection_health(user: Annotated[User, Depends(require_perm("logs.view"))], db: DbSession) -> dict:
     """采集健康度:各平台最近采集状态 + 数据写入 + 飞书推送 + Cookie 配置(运维一键看)。"""
-    return admin_svc.collection_health(db)
+    try:
+        return admin_svc.collection_health(db)
+    except Exception as exc:
+        logger.exception("读取采集健康度失败")
+        raise HTTPException(500, "读取采集健康度失败，请稍后重试") from exc
 
 
 @router.get("/api/admin/push-tasks")

@@ -621,10 +621,12 @@
 - **请求参数**: 无
 - **用途**: 聚合各平台最近一次采集、近 24h 运行/失败、最新数据写入、飞书推送统计、公众号监听在监面、Cookie 配置——免手查 MySQL。
 
+2026-12-16 变更。接口仍为 GET `/api/admin/health`，无 Query 或 Body。平台运行、写入、飞书推送和文章统计以同一 `generated_at` 为截止时间，排除未来记录。`runs_24h` 为近 24 小时的运行总数，包含失败、部分完成等状态，`failed_24h` 仅计 `failed`。24 小时与 30 天窗口均包含起止时刻。最近运行可早于 24 小时，同一平台同一时刻取 ID 最大的记录，详情最多 200 字。监控账号和配置用户数仍按当前配置统计。读取失败返回 HTTP 500 和 `{"detail":"读取采集健康度失败，请稍后重试"}`。
+
 **响应示例 (200)**
 ```json
 {
-  "generated_at": "2026-09-06T13:00:00",
+  "generated_at": "2026-09-22T13:00:00",
   "platforms": {
     "douhot": { "last_run": "...", "last_status": "success", "last_detail": "ok", "runs_24h": 5, "failed_24h": 0 },
     "xianyu": { "last_run": "...", "last_status": "failed", "last_detail": "闲鱼人机验证(滑块),全部关键词均未采集", "runs_24h": 2, "failed_24h": 1 },
