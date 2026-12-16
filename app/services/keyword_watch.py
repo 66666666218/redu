@@ -7,16 +7,17 @@
 """
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
-from datetime import datetime
-from heapq import nlargest
-
 from sqlalchemy.orm import Session
 
 from app.db import repository
 from app.db.models import DouhotWatch, DouhotWatchSnap
 from app.services import douhot, xianyu
+from app.services.predictions import top_predictions
+from app.utils import get_logger
+from app.utils.timeutil import local_now
 from config.settings import Settings
+
+logger = get_logger(__name__)
 
 _WORD_TYPES = ("word", "search", "subscribe", "video", "topic")
 _SECTIONS = ("weibo", "xianyu", "douhot", "baidu")
@@ -101,7 +102,7 @@ def record_watch_snaps(
     """
     watches = repository.list_watches(session, user_id, section)
     # 同一次采集的所有快照用同一 captured_at,保证"一次采集=一批",批次分组才可靠
-    collect_ts = datetime.now()
+    collect_ts = local_now()
 
     def add_snap(list_type: str, keyword: str, title: str, score: float, rank: int,
                  trend_growth: float = 0) -> None:
@@ -118,7 +119,8 @@ def record_watch_snaps(
                 entries = douhot.fetch_keyword_items(cookie, w.list_type, w.keyword, settings, limit=cap,
                                                      filter_keyword=getattr(w, "filter_keyword", "") or "",
                                                      date_window=getattr(w, "date_window", None))
-            except Exception:  # noqa: BLE001 - 定向查询失败不中断采集
+            except Exception as exc:  # noqa: BLE001 - 单个关注词失败不中断采集
+                logger.debug("关注主题读取失败 user=%s error=%s", user_id, type(exc).__name__)
                 entries = []
             for idx, it in enumerate(entries[:cap], start=1):
                 add_snap(w.list_type, w.keyword, it["title"], it["score"] or 0, idx,
@@ -130,8 +132,9 @@ def record_watch_snaps(
                 heat = douhot.fetch_keyword_heat(cookie, w.keyword, settings)
                 add_snap(w.list_type, w.keyword, "", heat.get("score", 0), heat.get("rank_now", 0),
                          trend_growth=heat.get("trend_growth") or 0)
-            except Exception:  # noqa: BLE001 - 定向查询失败不落快照:假 0 分会污染
-                continue      # 趋势/爆发判定(0→恢复值会被算成 +∞ 误报爆发)
+            except Exception as exc:  # noqa: BLE001 - 失败时跳过快照，避免零值造成虚假上涨
+                logger.debug("关注词热度读取失败 user=%s error=%s", user_id, type(exc).__name__)
+                continue
             continue
         # 其余板块/订阅榜:从本次采集的 lists 里按"标题包含子串"找命中项。
         words = lists.get(w.list_type) or lists.get("word") or []
@@ -204,23 +207,9 @@ def platform_view(session: Session, user_id: int, platform: str, top_n: int = 50
     return {"platform": platform, "count": len(out), "items": out}
 
 
-def _top_predictions(data: Mapping[str, Sequence[tuple[datetime | str, float]]], top_n: int) -> list[dict]:
-    """只保留入榜结果。相同分数按序列首次出现的次序排列。"""
-    from app.services import keyword_agent
-
-    def predictions() -> Iterator[dict]:
-        for title, series in data.items():
-            if len(series) >= 2:
-                values = [v for _, v in series]
-                agent = keyword_agent.analyze(title, values)
-                yield {**agent, "title": title, "series": values}
-
-    return nlargest(top_n, predictions(), key=lambda a: (a["burst"], a["forecast_next"] or 0))
-
-
 def platform_agent(session: Session, user_id: int, top_n: int = 8) -> dict:
     """多平台预测使用整个时间窗口内的微博热度和闲鱼想要数，各取前 top_n 条。"""
     return {
-        "weibo": _top_predictions(repository.weibo_heat_series(session, user_id), top_n),
-        "xianyu": _top_predictions(repository.xianyu_want_series(session, user_id), top_n),
+        "weibo": top_predictions(repository.weibo_heat_series(session, user_id), top_n),
+        "xianyu": top_predictions(repository.xianyu_want_series(session, user_id), top_n),
     }

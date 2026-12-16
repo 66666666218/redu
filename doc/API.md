@@ -596,20 +596,22 @@
 - 接口名称为智能体洞察聚合。
 - **请求方式**: GET
 - **URL 路径**: `/api/admin/insights`(需 admin/operator,`data.view` 权限)
-- **请求参数**: 无
+- 请求不需要 Query 或 Body 参数。
 
-**响应示例 (200)**
+**2026-12-16 变更**　`burst` 和 `rising` 增加 `section` 和 `entry_title`，普通内容词的 `entry_title` 为空字符串。多主题关注分别计算各标题的涨幅，每条关注只计一次，优先选预测最高的爆发主题，其次选环比最高的上升主题。`hot_words` 的分数和趋势取自同一条记录，最高分并列时选 ID 最大的记录。今日告警按服务器本地日期统计。
+
+**响应示例（200，节选）**
 ```json
 {
-  "stats": { "users": 2, "watchers": 1, "watch_keywords": 1, "burst": 1, "rising": 2, "today_alerts": 1 },
-  "burst": [ { "keyword": "爆点", "user_id": 1, "trend_label": "上升期", "growth": 0.44, "forecast_next": 3050, "confidence": "高", "burst": true } ],
-  "rising": [ { "keyword": "世界杯", "user_id": 1, "trend_label": "上升期", "growth": 0.15 } ],
-  "hot_words": [ { "title": "黎巴嫩", "score": 5233450, "trend_delta": -1200 } ]
+  "stats": { "users": 2, "watchers": 1, "watch_keywords": 2, "burst": 1, "rising": 1, "today_alerts": 1 },
+  "burst": [{ "keyword": "春游", "section": "douhot", "list_type": "topic", "entry_title": "春游路线", "user_id": 1, "trend_label": "上升期", "growth": 0.44, "forecast_next": 3050, "confidence": "高", "burst": true }],
+  "rising": [{ "keyword": "世界杯", "section": "weibo", "list_type": "word", "entry_title": "", "user_id": 1, "trend_label": "上升期", "growth": 0.15, "burst": false }],
+  "hot_words": [{ "title": "春游路线", "score": 5233450, "trend_delta": -1200 }],
+  "weibo": [], "xianyu": []
 }
 ```
 
-> 跨用户聚合每个关注词的智能体分析:**爆发榜**(可能爆发的词,按预测热度排序)、**上升期榜**、
-> **抖音内容词 Top**。便于运维全局扫一眼哪些词值得跟进。
+全站统计覆盖所有用户和关注项。爆发榜最多 15 条，上升榜最多 10 条，抖音内容词按标题取前 20。微博与闲鱼只合并启用用户的预测，各平台每人先取前 5 条，同标题保留最高预测，再各取前 10 条。
 
 ### 7.4b 采集健康度(运维一键看各平台状态)
 

@@ -11,6 +11,10 @@ from sqlalchemy.orm import InstrumentedAttribute, Session
 from sqlalchemy.sql.elements import ColumnElement
 
 from app.db.models import BaiduHotItem, DouhotWord, WeiboHotItem, XianyuDaily
+from app.utils.timeutil import local_now
+
+WEIBO_DAYS = 7
+XIANYU_DAYS = 30
 
 _Time = TypeVar("_Time", datetime, str)
 _Score = TypeVar("_Score", int, float)
@@ -18,7 +22,12 @@ _Score = TypeVar("_Score", int, float)
 
 def _cutoff(days: int) -> datetime:
     # 这四张表沿用采集端写入的本地无时区时间。
-    return datetime.now() - timedelta(days=days)  # noqa: DTZ005
+    return local_now() - timedelta(days=days)
+
+
+def xianyu_title() -> ColumnElement[str]:
+    """与商品页的 title or item_id 一致。保留只含空格的非空标题。"""
+    return case((func.length(XianyuDaily.title) > 0, XianyuDaily.title), else_=XianyuDaily.item_id)
 
 
 def _series(db: Session, stmt: Select[tuple[str, _Time, _Score]],
@@ -40,7 +49,7 @@ def _series(db: Session, stmt: Select[tuple[str, _Time, _Score]],
     return data
 
 
-def weibo_heat_series(db: Session, user_id: int, days: int = 7, *,
+def weibo_heat_series(db: Session, user_id: int, days: int = WEIBO_DAYS, *,
                       titles: Collection[str] | None = None) -> dict[str, list[tuple[datetime, int]]]:
     m = WeiboHotItem
     stmt = select(m.title, m.captured_at, m.heat).where(
@@ -67,11 +76,10 @@ def douhot_score_series(db: Session, user_id: int, days: int = 7, *,
     return _series(db, stmt, m.title, titles)
 
 
-def xianyu_want_series(db: Session, user_id: int, days: int = 30, *,
+def xianyu_want_series(db: Session, user_id: int, days: int = XIANYU_DAYS, *,
                        titles: Collection[str] | None = None) -> dict[str, list[tuple[str, float]]]:
     m = XianyuDaily
-    # 与商品页的 title or item_id 一致。保留只含空格的非空标题。
-    key = case((func.length(m.title) > 0, m.title), else_=m.item_id)
+    key = xianyu_title()
     stmt = select(key, m.snap_date, m.want_count).where(
         m.user_id == user_id, m.snap_date >= _cutoff(days).date().isoformat(),
     ).order_by(m.snap_date, m.id)

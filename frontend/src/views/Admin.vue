@@ -254,8 +254,8 @@ onMounted(load)
       <div class="card" style="margin-bottom:16px">
         <h3>🔴重点 预测爆发关键词(跨用户)</h3>
         <table v-if="insights.burst.length"><tr><th>关键词</th><th>趋势</th><th>环比</th><th>预测</th><th>首次上涨</th><th>持续</th><th>峰值</th><th>置信</th></tr>
-          <tr v-for="b in insights.burst" :key="b.keyword+'-'+b.user_id">
-            <td>🔴 {{ b.keyword }}</td>
+          <tr v-for="(b,i) in insights.burst" :key="`${b.user_id}-${b.section}-${b.keyword}-${i}`">
+            <td>🔴 {{ b.keyword }}<small v-if="b.entry_title"> · {{ b.entry_title }}</small></td>
             <td :class="b.trend_label==='上升期'?'up':''">{{ b.trend_label }}</td>
             <td class="num" :class="{up:(b.growth||0)>0}">{{ b.growth!=null?(b.growth*100).toFixed(0)+'%':'—' }}</td>
             <td class="num">{{ b.forecast_next!=null?Math.round(b.forecast_next):'—' }}</td>
@@ -272,7 +272,7 @@ onMounted(load)
         <div class="card">
           <h3>📈 上升期关键词</h3>
           <table v-if="insights.rising.length"><tr><th>关键词</th><th>环比</th><th>预测</th></tr>
-            <tr v-for="r in insights.rising" :key="r.keyword+'-'+r.user_id"><td>{{ r.keyword }}</td><td class="num up">{{ r.growth!=null?(r.growth*100).toFixed(0)+'%':'—' }}</td><td class="num">{{ r.forecast_next!=null?Math.round(r.forecast_next):'—' }}</td></tr>
+            <tr v-for="(r,i) in insights.rising" :key="`${r.user_id}-${r.section}-${r.keyword}-${i}`"><td>{{ r.keyword }}<small v-if="r.entry_title"> · {{ r.entry_title }}</small></td><td class="num up">{{ r.growth!=null?(r.growth*100).toFixed(0)+'%':'—' }}</td><td class="num">{{ r.forecast_next!=null?Math.round(r.forecast_next):'—' }}</td></tr>
           </table>
           <div v-else class="empty">暂无</div>
         </div>
