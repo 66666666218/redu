@@ -1612,10 +1612,10 @@ PUT 的数组类型、开关、推送类型或版本格式错误时返回 400。
 
 ## 13. 管理后台(/api/admin/*)
 
-> 全部要求 `role ∈ {admin, operator}`,且按**按钮级权限**二次校验(`require_perm`,权限不足 403)。
+2026-12-16 更新。后台 23 个操作统一声明用户和数据库依赖，HTTP 方法、请求参数、权限要求和响应格式保持不变。所有接口要求 `admin` 或 `operator` 身份。除查询自身身份外，还需要对应的操作权限，权限不足返回 HTTP 403。下表中未列出的 Query 和 Body 均无须提供，JSON 示例仅展示部分字段。
 
 ### 13.1 我的后台身份
-GET `/api/admin/me` → `{ "role": "admin", "username": "admin", "perms": ["dashboard.view", "..."] }`
+GET `/api/admin/me` 无 Query 和 Body。响应示例为 `{"role":"admin","username":"admin","perms":["dashboard.view","users.view"]}`。
 
 ### 13.2 平台总览
 
@@ -1650,17 +1650,18 @@ GET `/api/admin/me` → `{ "role": "admin", "username": "admin", "perms": ["dash
 读取失败时返回 HTTP 500 和 `{"detail":"读取告警趋势失败，请稍后重试"}`。
 
 ### 13.3 智能洞察
-GET `/api/admin/insights`(perm `data.view`)→ 跨用户关键词趋势/预测汇总,含 `burst`(可能爆发词,带置信度)。
+GET `/api/admin/insights` 需要 `data.view`，无 Query 和 Body。跨用户关键词趋势、预测和 `burst` 的完整响应示例见 §7.4。
 
 ### 13.4 采集健康度
-GET `/api/admin/health`(perm `logs.view`)→ 各平台最近采集状态 + 数据写入 + 飞书推送 + Cookie 配置,运维一键看。
+GET `/api/admin/health` 需要 `logs.view`，无 Query 和 Body。采集、写入、推送及配置统计的响应示例见 §7.4b。
+
+推送执行记录使用 GET `/api/admin/push-tasks`，需要 `logs.view`。可选 Query 参数为 `limit=20` 和 `attention_only=false`，无 Body，响应示例见 §8.4。
 
 ### 13.4.1 网盘链路自检(2026-10-19)
 
 GET `/api/admin/pan/self-check?user_id=1`(perm `logs.view`)
 
-**只读**:不列盘、不转存、不删除,只查库/查文件/查配置。与每天 05:45 的自动自检
-(`pan_self_check` 作业)共用**同一套判据**。
+只读检查数据库、文件和配置，与 `pan_self_check` 作业共用同一套判据。2026-12-16 修正接口说明，定时自检由 `pan_self_check_cron` 配置，默认每天 05:45 执行。
 
 检查项:清理作业时效、最近一轮是否空转(没扫完/撞上限/撞预算)、盘容量(按**每个盘池里最空的号**判:
 ≥95% 警告、≥99% 错误)、资源库复用率、**资源库净增长**、百度清单是否缺失/过期/被测试数据覆盖、清理配置状态。
@@ -1696,39 +1697,43 @@ GET `/api/admin/pan/self-check?user_id=1`(perm `logs.view`)
 `status` ∈ `ok` / `warn` / `error`。不传 `user_id` 时查当前管理员自己的数据。
 
 ### 13.5 用户管理
-| 动作 | 方式 | 路径 | 说明 |
-|---|---|---|---|
-| 列表/搜索 | GET | `/api/admin/users?q=` | `[{"id","username","email","role","enabled",...}]` |
-| 详情 | GET | `/api/admin/users/{user_id}` | 404=不存在 |
-| 启停 | POST | `/api/admin/users/{user_id}/toggle` | 返回 `{"enabled": false, ...}`;不能停自己(403/400) |
-| 删除用户（2026-12-15） | DELETE | `/api/admin/users/{user_id}` | 路径参数 `user_id` 为整数，无 Body 或 Query。不能删自己。成功返回 `{"deleted": true}`，同事务清除该用户的 Agent 学习状态，保留旧版全局历史。 |
-| 批量导入 | POST | `/api/admin/import/users` | Body `{"text": "每行一个用户"}` → `{"created":N,"skipped":N}` |
-| 导出 | GET | `/api/admin/export/users` | CSV 纯文本(id,username,email,role,enabled,created) |
+
+| 接口名称 | 请求方式 | URL 路径 | 请求参数 | 响应示例或格式 |
+| --- | --- | --- | --- | --- |
+| 用户列表与搜索 | GET | `/api/admin/users` | Query `q` 默认为空字符串，匹配用户名或邮箱 | `[{"id":2,"username":"demo","role":"user","enabled":true}]` |
+| 用户详情 | GET | `/api/admin/users/{user_id}` | 路径 `user_id` 为整数 | `{"user":{"id":2,"username":"demo"},"cookies":[],"rules":[],"alerts":[]}`，不存在返回 404 |
+| 切换用户启停 | POST | `/api/admin/users/{user_id}/toggle` | 路径 `user_id` 为整数 | `{"id":2,"enabled":false}`，不能停用自己 |
+| 删除用户 | DELETE | `/api/admin/users/{user_id}` | 路径 `user_id` 为整数 | `{"deleted":true}`，不能删除自己。自 2026-12-15 起同事务清除该用户的 Agent 学习状态，保留旧版全局历史 |
+| 批量导入用户 | POST | `/api/admin/import/users` | JSON Body `{"text":""}`，每行使用 `email,password[,role]` 格式 | `{"created":0,"skipped":0}` |
+| 导出用户 | GET | `/api/admin/export/users` | 无 | `text/csv`，表头为 `id,username,email,role,enabled,created` |
 
 ### 13.6 日志
-| 动作 | 方式 | 路径 | 说明 |
-|---|---|---|---|
-| 登录日志 | GET | `/api/admin/logins` | `[{"username","ip","ua","ok","time"}]` |
-| 管理操作日志 | GET | `/api/admin/logs` | `[{"admin","action","target","time"}]` |
-| 失败采集 | GET | `/api/admin/runs/failed` | `[{"run_id","kind","user_id","detail","time","retry"}]` |
-| 重试失败采集 | POST | `/api/admin/runs/{run_id}/retry` | 路径参数 `run_id`，无 Body/Query；`{"ok": true}` 或 `{"ok": false, "msg": "..."}` |
+
+| 接口名称 | 请求方式 | URL 路径 | 请求参数 | JSON 响应示例 |
+| --- | --- | --- | --- | --- |
+| 登录日志 | GET | `/api/admin/logins` | 无 | `[{"username":"demo","ip":"192.0.2.1","ua":"browser","ok":true,"time":"2026-12-16T09:00:00"}]` |
+| 管理操作日志 | GET | `/api/admin/logs` | 无 | `[{"admin":"demo","action":"toggle_user","target":"user#2","time":"2026-12-16T09:00:00"}]` |
+| 失败采集 | GET | `/api/admin/runs/failed` | 无 | `[{"run_id":"r1","kind":"weibo","user_id":2,"detail":"超时","time":"2026-12-16T09:00:00","retry":0}]` |
+| 重试失败采集 | POST | `/api/admin/runs/{run_id}/retry` | 路径 `run_id` 为字符串 | `{"ok":true}` 或 `{"ok":false,"msg":"重试未完成"}` |
 
 2026-11-27：抖音资源主轮重试只跑已启用的抖音，不带跑其他平台。重试沿用失败记录中的类目（旧记录没有类目时取当前类目），不推进轮换。搜索完成但没有线索仍可恢复；平台未启用、零预算、冷却跳过或本轮失败时，保留原失败记录。响应示例：`{"ok": false, "msg": "抖音资源轮未成功完成，原失败记录保留"}`。
 
 ### 13.7 运行配置
-| 动作 | 方式 | 路径 | 说明 |
-|---|---|---|---|
-| 读全部 | GET | `/api/admin/config` | `[{"key","value"}]` |
-| 写单项 | PUT | `/api/admin/config/{key}` | Body `{"value": "..."}` → `{"key","value"}` |
+
+| 接口名称 | 请求方式 | URL 路径 | 请求参数 | JSON 响应示例 |
+| --- | --- | --- | --- | --- |
+| 读取配置 | GET | `/api/admin/config` | 无 | `[{"key":"example","value":"demo"}]` |
+| 写入单项 | PUT | `/api/admin/config/{key}` | 路径 `key` 为字符串，JSON Body `{"value":"demo"}` | `{"key":"example","value":"demo"}` |
 
 ### 13.8 数据浏览与图表
-| 动作 | 方式 | 路径 | 说明 |
-|---|---|---|---|
-| 数据表浏览 | GET | `/api/admin/data/{section}?user_id=&limit=50` | section ∈ weibo/baidu/xianyu/douhot/wechat |
-| 告警类目分布 | GET | `/api/admin/categories` | `[{"name","count","want"}]` |
-| 告警趋势 | GET | `/api/admin/alert-trend?days=30` | 按日聚合序列 |
-| 类目饼图 | GET | `/api/admin/category-pie` | `{"alerts_section":[{"name","value"}],"watch_types":[...]}` |
-| 告警导出 | GET | `/api/admin/export/alerts` | CSV 纯文本 |
+
+| 接口名称 | 请求方式 | URL 路径 | 请求参数 | 响应示例或格式 |
+| --- | --- | --- | --- | --- |
+| 数据表浏览 | GET | `/api/admin/data/{section}` | 路径 `section` 取 `weibo`、`baidu`、`xianyu`、`douhot` 或 `wechat`。Query `user_id` 可选，`limit` 默认 50 | `[{"user_id":2,"title":"示例","heat":15,"rank":1,"captured_at":"2026-12-16T09:00:00"}]` |
+| 闲鱼类目分布 | GET | `/api/admin/categories` | 无 | `[{"name":"未分类","count":5,"want":12}]` |
+| 分板块告警趋势 | GET | `/api/admin/alert-trend` | Query `days` 默认 30 | `[{"date":"2026-12-16","weibo":1,"total":1}]`，详见 §13.2 |
+| 类目饼图 | GET | `/api/admin/category-pie` | 无 | `{"alerts_section":[{"name":"weibo","value":1}],"watch_types":[]}` |
+| 导出告警 | GET | `/api/admin/export/alerts` | 无 | `text/csv`，表头为 `user_id,keyword,reason,time` |
 
 ---
 
