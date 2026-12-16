@@ -11,7 +11,8 @@ export function clearToken() {
   localStorage.removeItem('token')
 }
 
-async function req(method, path, body) {
+/** @param {string} method @param {string} path @param {unknown} [body] @param {AbortSignal} [signal] */
+async function req(method, path, body, signal) {
   const headers = { 'Content-Type': 'application/json' }
   const token = getToken()
   if (token) headers['Authorization'] = 'Bearer ' + token
@@ -19,10 +20,12 @@ async function req(method, path, body) {
   try {
     resp = await fetch(BASE + path, {
       method,
+      signal,
       headers,
       body: body ? JSON.stringify(body) : undefined
     })
-  } catch {
+  } catch (error) {
+    if (signal?.aborted) throw error
     // 断网/服务未启动时 fetch 直接抛 TypeError('Failed to fetch'),转成中文提示
     throw new Error('无法连接服务器,请检查网络或稍后重试')
   }
@@ -128,8 +131,8 @@ export const api = {
   pushTimeline: () => req('GET', '/api/push-timeline'),
   /** @param {Array<object>} kinds @param {string} revision */
   setPushTimeline: (kinds, revision) => req('PUT', '/api/push-timeline', { kinds, revision }),
-  dashboard: () => req('GET', '/api/dashboard'),
-  platformAgent: () => req('GET', '/api/platform-agent'),
+  dashboard: ({ signal } = {}) => req('GET', '/api/dashboard', undefined, signal),
+  platformAgent: ({ signal } = {}) => req('GET', '/api/platform-agent', undefined, signal),
   platformView: (platform) => req('GET', '/api/platform/' + platform),
   douhotList: (listType, keyword, filterKeyword, dateWindow) => {
     let q = ''
@@ -148,14 +151,16 @@ export const api = {
   // 价位行情:价格看供给(红海程度),想要数看需求(搜索免费带回),供需比才是真热度
   xianyuMarket: (days) => req('GET', '/api/xianyu/market?days=' + (days || 30)),
   douhotWatchAdd: (listType, keyword, filterKeyword, dateWindow) => req('POST', '/api/douhot/watch', { list_type: listType, keyword, filter_keyword: filterKeyword || '', date_window: dateWindow || null }),
-  douhotWatchAnalytics: () => req('GET', '/api/douhot/watch-analytics'),
+  douhotWatchAnalytics: ({ signal } = {}) => req('GET', '/api/douhot/watch-analytics', undefined, signal),
   douhotWatchWindows: () => req('GET', '/api/douhot/watch-windows'),
   douhotWatchWindowsRefresh: () => req('POST', '/api/douhot/watch-windows/refresh'),
   douhotWindowsQuery: (listType, keyword) => req('POST', '/api/douhot/windows/query', { list_type: listType, keyword }),
   alertRules: () => req('GET', '/api/alerts/rules'),
   alertRuleAdd: (rule) => req('POST', '/api/alerts/rules', rule),
   alertRuleDel: (id) => req('DELETE', `/api/alerts/rules/${id}`),
-  alertsList: () => req('GET', '/api/alerts/list'),
+  /** @param {number} [limit] @param {{signal?: AbortSignal}} [options] */
+  alertsList: (limit, { signal } = {}) => req('GET', '/api/alerts/list' +
+    (limit == null ? '' : '?limit=' + encodeURIComponent(limit)), undefined, signal),
   userSmtpGet: () => req('GET', '/api/user/smtp'),
   userSmtpPut: (o) => req('PUT', '/api/user/smtp', o),
   adminMe: () => req('GET', '/api/admin/me'),
