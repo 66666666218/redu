@@ -11,7 +11,7 @@ from unittest.mock import Mock
 import pytest
 from sqlalchemy import create_engine, inspect, select
 from sqlalchemy.dialects import mysql
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.db import database
@@ -330,3 +330,76 @@ def test_init_db_adds_tasks_to_old_database(monkeypatch: pytest.MonkeyPatch) -> 
             assert read_value(db, pt._LAST_TICK_KEY) == "2026-12-15 07:29:00"
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize(("error", "committed"), [
+    (OperationalError(None, None, RuntimeError("database is locked")), False),
+    (OperationalError(None, None, RuntimeError(1205, "lock wait")), False),
+    (OperationalError(None, None, RuntimeError(1213, "deadlock")), False),
+    (OperationalError(None, None, RuntimeError("invalidated"), connection_invalidated=True), True),
+])
+def test_retry_only_final_write_or_recognize_lost_receipt(
+    sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch, error: OperationalError, committed: bool,
+) -> None:
+    send = Mock(return_value=pt.JobResult(False, "部分失败", 2))
+    monkeypatch.setattr(pt, "_run", send)
+    finish = Mock(wraps=tasks.finish_task)
+    monkeypatch.setattr(tasks, "finish_task", finish)
+    with sessions() as db:
+        commit = db.commit
+
+        def check_released(_: float) -> None:
+            assert not db.in_transaction()
+
+        sleep = Mock(side_effect=check_released)
+        monkeypatch.setattr(tasks, "sleep", sleep)
+
+        def fail_on_result() -> None:
+            if not finish.called or committed:
+                commit()
+            if finish.called:
+                raise error
+
+        monkeypatch.setattr(db, "commit", fail_on_result)
+        assert pt.tick(db=db, when=NOW)["failed"] == ["daily"]
+        assert not db.in_transaction()
+    saved = _task(sessions)
+    assert (saved.status, saved.result_count, saved.finished_at) == ("partial", 2, NOW)
+    assert finish.call_count == (1 if committed else 2)
+    assert pt.tick(when=NOW) == {"ran": [], "failed": []}
+    sleep.assert_called_once()
+    send.assert_called_once()
+
+
+@pytest.mark.parametrize(("code", "tries"), [(1213, 2), (1054, 1)])
+def test_bounded_result_write_failure_never_repeats_send(
+    sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch, code: int, tries: int,
+) -> None:
+    send = Mock(return_value=1)
+    monkeypatch.setattr(pt, "_run", send)
+    monkeypatch.setattr(tasks, "sleep", Mock())
+    finish = Mock(side_effect=OperationalError(None, None, RuntimeError(code, "模拟写入失败")))
+    monkeypatch.setattr(tasks, "finish_task", finish)
+    assert pt.tick(when=NOW)["failed"] == ["daily"]
+    assert finish.call_count == tries
+    assert _task(sessions).status == "running"
+    assert pt.tick(when=NOW) == {"ran": [], "failed": []}
+    send.assert_called_once()
+
+
+def test_retry_cannot_overwrite_a_conflicting_result(
+    sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def conflict(_: float) -> None:
+        with sessions.begin() as other:
+            tasks.finish_task(other, tasks.TaskKey(NOW, "daily"), NOW, "partial", 4)
+
+    monkeypatch.setattr(tasks, "sleep", conflict)
+    with sessions() as db:
+        key, = pt._claim_window(db, NOW, "all")
+        assert pt._start_task(db, key, "all", NOW)
+        monkeypatch.setattr(db, "commit", Mock(side_effect=OperationalError(None, None, RuntimeError(1213))))
+        with pytest.raises(RuntimeError, match="状态已变化"):
+            tasks.commit_result(db, key, NOW, "succeeded", 1)
+        assert not db.in_transaction()
+    assert _task(sessions).result_count == 4

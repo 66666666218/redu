@@ -243,8 +243,7 @@ def _dispatch(db: Session, key: TaskKey, role: str, settings: Settings | None, w
         if not _start_task(db, key, role, when):
             return "skipped"
         status, count = _execute_task(key, settings)
-        tasks.finish_task(db, key, local_time(when), status, count)
-        db.commit()
+        tasks.commit_result(db, key, local_time(when), status, count)
         return status
     except Exception:
         db.rollback()

@@ -1,14 +1,21 @@
-"""时段任务的持久化和条件更新。调用方管理事务，任务主键始终使用上海时间。"""
+"""时段任务的持久化和条件更新。任务主键使用上海时间，仅 commit_result 自行提交。"""
 from __future__ import annotations
 
+import logging
 from datetime import datetime
+from time import sleep
 from typing import NamedTuple
 
+from pymysql.constants import ER
 from sqlalchemy import and_, case, select, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
+from app.db.database import _sqlite_busy
 from app.db.models import PushTask
 from app.db.upsert import upsert_statement
+
+logger = logging.getLogger(__name__)
 
 
 class TaskKey(NamedTuple):
@@ -54,6 +61,37 @@ def finish_task(db: Session, key: TaskKey, now: datetime, status: str, count: in
     result = db.execute(stmt.values(status=status, finished_at=now, result_count=count))
     if result.rowcount != 1:
         raise RuntimeError("推送任务状态已变化，无法确认执行结果")
+
+
+def _transient_write_error(exc: DBAPIError) -> bool:
+    if exc.connection_invalidated or _sqlite_busy(exc):
+        return True
+    codes = getattr(exc.orig, "args", ())
+    return bool(codes) and codes[0] in (ER.LOCK_DEADLOCK, ER.LOCK_WAIT_TIMEOUT)
+
+
+def _same_result(db: Session, key: TaskKey, now: datetime, status: str, count: int | None) -> bool:
+    col = PushTask.__table__.c
+    row = db.execute(select(col.status, col.finished_at, col.result_count).where(
+        col.scheduled_at == key.scheduled_at, col.kind == key.kind,
+    )).one_or_none()
+    return row == (status, now, count)
+
+
+def commit_result(db: Session, key: TaskKey, now: datetime, status: str, count: int | None) -> None:
+    """只重试终态写入。提交回执丢失时核对已有结果，绝不再次调用发送端。"""
+    try:
+        finish_task(db, key, now, status, count)
+        db.commit()
+    except DBAPIError as exc:
+        db.rollback()
+        if not _transient_write_error(exc):
+            raise
+        logger.warning("推送结果写回遇到临时错误，回滚后核对并重试一次 %s @%s", key.kind, key.scheduled_at)
+        sleep(0.2)
+        with db.begin():
+            if not _same_result(db, key, now, status, count):
+                finish_task(db, key, now, status, count)
 
 
 def recent_tasks(db: Session, *, limit: int, attention_only: bool, expired_before: datetime,
