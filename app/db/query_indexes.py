@@ -10,15 +10,12 @@ ColumnOrder = tuple[str, bool]
 
 
 def _expected() -> dict[tuple[str, str], list[ColumnOrder]]:
-    expected = {
+    return {
         (index.table.name, str(index.name)): [
             (column.name, getattr(expr, "modifier", None) is desc_op)
             for column, expr in zip(index.columns, index.expressions, strict=True)
         ] for index in QUERY_INDEXES
     }
-    # 公众号历史索引由启动迁移创建，没有绑定在模型上。
-    expected["wechat_articles", "ix_wa_user_created"] = [("user_id", False), ("created_at", False)]
-    return expected
 
 
 def _sqlite_index(conn: Connection, table: str, name: str) -> list[ColumnOrder] | None:

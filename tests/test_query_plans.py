@@ -24,7 +24,6 @@ def backup(tmp_path: Path) -> Path:
     try:
         with engine.begin() as conn:
             Base.metadata.create_all(conn)
-            conn.exec_driver_sql("CREATE INDEX ix_wa_user_created ON wechat_articles(user_id,created_at)")
             conn.execute(insert(DouhotWord), [{"user_id": 10001, "title": "不应输出", "score": i} for i in range(200)])
     finally:
         engine.dispose()

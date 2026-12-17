@@ -52,6 +52,12 @@ python scripts/check_query_plans.py --sqlite backup.db --user-id 1 --timings 5
 
 同一轮中，`trend.weibo`、`trend.baidu`、`trend.douhot` 和 `insights.hot_words` 的计划仍含额外排序。时间范围过滤后按 ID 排序和全站聚合都有这种可能。上表只反映本地单条查询，无法推算接口端到端耗时或线上 MySQL 性能。上线前应在具有代表性的数据副本上复核执行计划。
 
+## 首次升级公众号文章表（2026-12-17）
+
+先备份，暂停采集和补推，再由 API 入口执行迁移。对缺少 `pushed_at` 的老库，升级前已存在的文章沿用 `created_at` 作为历史标记，不能视为真实的投递时刻。核对迁移日志及 `ix_wa_user_created`、`ix_wa_user_url`、`ix_wa_user_pushed` 后再恢复任务。某个索引创建失败时，后续索引仍会尝试创建，下一次启动会重查缺项。
+
+若出现 `迁移跳过 wechat_articles.pushed_at`，先保留备份并暂停补推。SQLite 回填失败后可在排除原因后重试迁移。MySQL 的加列操作可能已经提交，旧版本也可能留下已加列但未回填的数据。此时必须对照升级前备份和投递记录逐条核实。**不要把所有 `pushed_at IS NULL` 的文章批量标为已推送**，其中可能有真实待推送文章。重复启动不会覆盖这些空值。
+
 ## 升级前核对历史记录（2026-12-15）
 
 先保留一致的数据库备份。对 SQLite 备份执行 `python scripts/check_upgrade.py --sqlite backup.db`。对于 MySQL，将只读账号的连接串放进独立环境变量 `CHECK_DB_URL`，执行 `python scripts/check_upgrade.py --mysql-env CHECK_DB_URL`。脚本没有默认目标，不加载项目 `.env`，不调用建表、迁移或数据修复。

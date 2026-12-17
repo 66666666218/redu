@@ -13,7 +13,7 @@ import time
 import traceback
 from collections.abc import Callable, Generator
 
-from sqlalchemy import Engine, Index, create_engine, event
+from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.utils import get_logger
@@ -301,7 +301,7 @@ def _is_memory_sqlite(url: str) -> bool:
     return (not rest.strip("/")) or rest.startswith("/:memory:") or rest.startswith(":memory:")
 
 
-def get_engine():
+def get_engine() -> Engine:
     """延迟创建并缓存 SQLAlchemy 引擎。"""
     global _engine
     if _engine is None:
@@ -580,125 +580,15 @@ ADDITIONS: dict[str, list[str]] = {
 
 
 def _coldef_for_mysql(coldef: str) -> tuple[str, bool]:
-    """把列定义改成 **MySQL 也吃得下**的形态。返回 `(列定义, 是否要把存量行补成空串)`。
+    """兼容旧的迁移检查入口。"""
+    from app.db.schema_migrations import column_ddl
 
-    ⚠️ **为什么必须做**(2026-10-05 生产定位到根因):
-    **MySQL 不允许 `TEXT`/`BLOB`/`JSON` 列带 `DEFAULT`**(报 `1101`),而本地 SQLite 允许。
-    于是 `channels TEXT DEFAULT ''` 这条**在远程库上必失败** —— 而失败一列会把它**后面
-    所有列**一起挡掉(原实现共用一个事务),**远程库就这样静默冻住**。
-
-    这里把 TEXT 类的 `DEFAULT ...` 摘掉,并让调用方加完列后
-    `UPDATE ... SET col='' WHERE col IS NULL` —— **语义与 `DEFAULT ''` 等价**
-    (代码本来都按 `or ""` 读)。非 TEXT 类(VARCHAR/INTEGER/DATETIME)**原样返回**。
-    """
-    parts = coldef.split()
-    # ⚠️ `coldef` 是 **`列名 类型 [DEFAULT ...]`**(如 `channels TEXT DEFAULT ''`),
-    # **第一个词是列名不是类型** —— 我第一版就按第一个词判,结果全部原样返回、等于没改
-    # (测试当场打出来才看见)。
-    typ = parts[1].upper() if len(parts) > 1 else ""
-    typ = typ.split("(")[0]        # `VARCHAR(500)` → `VARCHAR`
-    if typ in ("TEXT", "LONGTEXT", "MEDIUMTEXT", "TINYTEXT", "BLOB", "JSON"):
-        if " DEFAULT " in coldef:
-            return coldef.split(" DEFAULT ")[0].strip(), True
-    return coldef, False
-
-
-def _ensure_query_indexes(engine: Engine, indexes: tuple[Index, ...]) -> None:
-    """新表由 metadata 建索引。旧表在补列后逐个核对，单个索引失败不阻塞其余迁移。"""
-    from sqlalchemy import inspect
-
-    inspector = inspect(engine)
-    for index in indexes:
-        table = index.table.name
-        try:
-            if not inspector.has_table(table):
-                continue
-            if any(i["name"] == index.name for i in inspector.get_indexes(table)):
-                continue
-            columns = {c["name"] for c in inspector.get_columns(table)}
-            if not set(index.columns.keys()).issubset(columns):
-                logger.warning("缺少列，暂缓创建查询索引 %s", index.name)
-                continue
-            index.create(engine)
-        except Exception:
-            logger.exception("无法创建查询索引 %s，保留原查询路径", index.name)
+    return column_ddl(coldef)
 
 
 def _migrate() -> None:
-    """轻量迁移:为已存在的表补充缺失列(兼容旧库)。"""
-    from sqlalchemy import inspect, text
+    """由 API 启动入口执行，独立调度不修改存量记录。"""
+    from app.db.models import MIGRATION_INDEXES
+    from app.db.schema_migrations import migrate
 
-    inspector = inspect(get_engine())
-    existing = set(inspector.get_table_names())
-    added_pushed_at = False
-    # ⚠️⚠️ **每列一个事务 + 逐列吞错**(2026-10-05 生产定位):
-    # 原来所有列共用一个 `with get_engine().begin()`,**一列失败就整段抛出** ⇒
-    # 它**后面所有列全都没加上**,而且只在启动时打一条 ERROR —— **远程库就这样静默冻住了**。
-    # 实测(远程 MySQL):`pan_recruit_weekly.channels TEXT DEFAULT ''` 报
-    # `(1101, "BLOB, TEXT, GEOMETRY or JSON column 'channels' can't have a default value")`
-    # ⇒ 它之后的 `hotspot_suggestions.draft` 等**全部没上**,于是任何全字段 SELECT 都
-    # `Unknown column 'draft'`(远程的选题 Agent 一碰就炸)。
-    for table, coldefs in ADDITIONS.items():
-        if table not in existing:
-            continue
-        cols = {c["name"] for c in inspector.get_columns(table)}
-        for coldef in coldefs:
-            ddl, backfill = _coldef_for_mysql(coldef)
-            col = ddl.split()[0]
-            if col in cols:
-                continue
-            try:
-                with get_engine().begin() as conn:
-                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {ddl}"))
-                    if backfill:
-                        # MySQL 不许 TEXT 带 DEFAULT ⇒ 摘掉默认值,改用它把存量行补齐,
-                        # 语义与 `DEFAULT ''` 等价(代码本来就按 `or ""` 读)
-                        conn.execute(text(f"UPDATE {table} SET {col} = '' WHERE {col} IS NULL"))
-                if table == "wechat_articles" and col == "pushed_at":
-                    added_pushed_at = True
-            except Exception as exc:  # noqa: BLE001 - **单列失败绝不能挡住其余列**
-                logger.warning("迁移跳过 %s.%s(其余列继续):%s",
-                               table, col, str(exc)[:140])
-    with get_engine().begin() as conn:
-        # 加列那一次:存量行一律视为"已推过"。否则新机制上线后的第一轮,补推会把库里
-        # 积压的历史文章全当成"从未推过"重新灌进员工群(刷屏事故)。代价是"上线前 24h 内
-        # 真没推出去的文"这一次补不回来——一次性、有界,而从此以后新增的行都受补推保护。
-        if added_pushed_at and "wechat_articles" in existing:
-            conn.execute(text("UPDATE wechat_articles SET pushed_at = created_at "
-                              "WHERE pushed_at IS NULL"))
-        # 高频查询复合索引(文章过万后采样/去重查询需要)。
-        # 注意:CREATE INDEX IF NOT EXISTS 是 SQLite 方言,MySQL 不支持,
-        # 且 conn 必须先绑定再使用(早前版本引用了尚未定义的 conn,整个块被静默吞掉)。
-        if "wechat_articles" in existing:
-            # 重新反射:函数开头那个 inspector 缓存里没有本轮刚 ALTER 出的列,沿用会让
-            # `ix_wa_user_pushed` 在首次迁移那一趟被静默跳过(得等下次启动才建上)。
-            fresh = inspect(get_engine())
-            cols = {c["name"] for c in fresh.get_columns("wechat_articles")}
-            idx = {i["name"] for i in fresh.get_indexes("wechat_articles")}
-            for name, needed in (("ix_wa_user_created", ("user_id", "created_at")),
-                                 ("ix_wa_user_url", ("user_id", "url")),
-                                 # 补推每轮都要扫"pushed_at IS NULL",没索引就是全表扫
-                                 ("ix_wa_user_pushed", ("user_id", "pushed_at"))):
-                if name in idx or not set(needed).issubset(cols):
-                    continue
-                conn.execute(text(f"CREATE INDEX {name} ON wechat_articles ({', '.join(needed)})"))
-        # 一次性迁移:公众号监听间隔 360 → 60 分钟(逼近实时,免费源扛得住)
-        if "user_schedules" in existing:
-            conn.execute(text(
-                "UPDATE user_schedules SET interval_minutes = 60 "
-                "WHERE section = 'wechat' AND interval_minutes = 360"))
-        # 去除 douhot_watch 旧的 (user_id, list_type, keyword) 唯一索引:
-        # 关键词监控泛化到四个板块后,同一关键词可在多板块监控,旧约束会 UNIQUE 冲突。
-        if "douhot_watch" in existing:
-            dialect = conn.dialect.name
-            try:
-                if dialect == "mysql":
-                    conn.execute(text("DROP INDEX uq_watch ON douhot_watch"))
-                elif dialect == "sqlite":
-                    conn.execute(text("DROP INDEX IF EXISTS uq_watch"))
-            except Exception:  # noqa: BLE001 - 索引不存在/已删则忽略
-                pass
-
-    from app.db.models import QUERY_INDEXES
-
-    _ensure_query_indexes(get_engine(), QUERY_INDEXES)
+    migrate(get_engine(), ADDITIONS, MIGRATION_INDEXES)

@@ -344,9 +344,6 @@ WATCH_SERIES_INDEX = Index(
 # 全站内容词先按标题取最高分。新表用复合索引的首列支持按标题查找，旧表保留原索引。
 HOT_WORD_INDEX = Index("ix_douhot_title_score", DouhotWord.title, DouhotWord.score)
 
-# 迁移与只读检查共用同一份模型索引清单。
-QUERY_INDEXES = (WATCH_SERIES_INDEX, *TREND_WINDOW_INDEXES, *DASHBOARD_INDEXES, HOT_WORD_INDEX)
-
 
 class FeishuAlert(Base):
     """飞书实时提醒去重记录:同一 (用户, 板块, 话题) 在冷却期内只推一次,防刷屏。"""
@@ -434,6 +431,16 @@ class WechatArticle(Base):
     # 成功进过飞书卡片的时间。NULL = 采到却从未推出去(飞书抖动/超时/进程被杀),
     # 由 `repush_unpushed` 在下一轮监听开头补推——"近24h全推"是铁律,静默少推不能存在。
     pushed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+# 迁移与只读计划检查共用索引定义。按 URL 去重和待补推索引仅参与建表与升级。
+ARTICLE_TIME_INDEX = Index("ix_wa_user_created", WechatArticle.user_id, WechatArticle.created_at)
+QUERY_INDEXES = (WATCH_SERIES_INDEX, *TREND_WINDOW_INDEXES, *DASHBOARD_INDEXES, HOT_WORD_INDEX, ARTICLE_TIME_INDEX)
+MIGRATION_INDEXES = (
+    *QUERY_INDEXES,
+    Index("ix_wa_user_url", WechatArticle.user_id, WechatArticle.url),
+    Index("ix_wa_user_pushed", WechatArticle.user_id, WechatArticle.pushed_at),
+)
 
 
 class HotspotSuggestion(Base):
