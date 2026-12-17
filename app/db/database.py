@@ -12,6 +12,7 @@ import threading
 import time
 import traceback
 from collections.abc import Callable, Generator
+from typing import Any
 
 from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
@@ -287,7 +288,8 @@ class Base(DeclarativeBase):
     """ORM 基类。"""
 
 
-_engine = None
+_init_lock = threading.RLock()
+_engine: Engine | None = None
 _SessionLocal: sessionmaker[Session] | None = None
 
 
@@ -298,56 +300,60 @@ def _is_memory_sqlite(url: str) -> bool:
     (尤其**不接受 `max_overflow`**),所以建引擎前必须先分清。
     """
     rest = str(url or "").split("://", 1)[1] if "://" in str(url or "") else ""
-    return (not rest.strip("/")) or rest.startswith("/:memory:") or rest.startswith(":memory:")
+    return not rest.strip("/") or rest.startswith(("/:memory:", ":memory:"))
+
+
+def _sqlite_pragma(dbapi_conn: sqlite3.Connection, _record: object) -> None:
+    cur = dbapi_conn.cursor()
+    try:
+        cur.execute("PRAGMA journal_mode=WAL")
+        cur.execute("PRAGMA busy_timeout=30000")
+        cur.execute("PRAGMA synchronous=NORMAL")
+    finally:
+        cur.close()
+
+
+def _create_configured_engine(url: str) -> Engine:
+    """引擎配置完成前保持私有，避免首次并发取连接时绕过 SQLite 初始化。"""
+    options: dict[str, Any] = {
+        "pool_pre_ping": True,
+        "pool_recycle": 3600,
+        "pool_size": 25,  # 调度线程池有 24 个工作线程。
+        "max_overflow": 10,
+        "future": True,
+    }
+    sqlite = url.startswith("sqlite")
+    if sqlite:
+        if _is_memory_sqlite(url):  # 内存库用 SingletonThreadPool，不接受 max_overflow。
+            options.pop("max_overflow")
+        options["connect_args"] = {"timeout": 30}
+    engine = create_engine(url, **options)
+    try:
+        if sqlite:
+            event.listen(engine, "connect", _sqlite_pragma)
+            _install_write_tx_watchdog(engine)
+        return engine
+    except Exception:
+        engine.dispose()
+        raise
 
 
 def get_engine() -> Engine:
-    """延迟创建并缓存 SQLAlchemy 引擎。"""
+    """仅首次初始化需要加锁。失败不缓存，下一次调用可以重新创建。"""
     global _engine
     if _engine is None:
-        url = get_settings().database_url
-        engine_kwargs = dict(
-            pool_pre_ping=True,
-            pool_recycle=3600,
-            pool_size=25,       # ≥ 调度线程池 24(每线程可各持一个长事务 session)
-            max_overflow=10,    # 突发溢出(API 并发峰值)
-            future=True,
-        )
-        if url.startswith("sqlite"):
-            # SQLite 本地部署:开启 WAL(读写不互斥)+ busy_timeout(写锁冲突时等待
-            # 而非立即抛 database is locked——白天高峰 collect_tick 连续 4 分钟
-            # 撞锁的 2026-09-19 实战)。MySQL 无此问题(行锁)。
-            if _is_memory_sqlite(url):
-                #: ★ 内存库(`sqlite://` / `sqlite:///:memory:`)用的是
-                #: **SingletonThreadPool**,它**不接受 `max_overflow`** ——
-                #: 传了就是 `TypeError: Invalid argument(s) 'max_overflow'`
-                #: (2026-10-21 实测:测试/临时部署用内存库时服务连建表都做不到)。
-                #: 内存库本来也没有"连接池溢出"这回事,去掉即可。
-                engine_kwargs.pop("max_overflow", None)
-            engine_kwargs["connect_args"] = {"timeout": 30}  # sqlite3 busy_timeout 秒
-            _engine = create_engine(url, **engine_kwargs)
-
-            @event.listens_for(_engine, "connect")
-            def _sqlite_pragma(dbapi_conn, _record):
-                cur = dbapi_conn.cursor()
-                cur.execute("PRAGMA journal_mode=WAL")
-                cur.execute("PRAGMA busy_timeout=30000")
-                cur.execute("PRAGMA synchronous=NORMAL")
-                cur.close()
-
-            # ★ 写事务持有太久的报警器(2026-10-08):`busy_timeout` 只能让**等的人**
-            #   多等 30 秒,挡不住**持有的人**开着事务跑几分钟慢活。它只报不修,
-            #   目的是把"是谁"打出来。见 `_install_write_tx_watchdog` 的说明。
-            _install_write_tx_watchdog(_engine)
-        else:
-            _engine = create_engine(url, **engine_kwargs)
+        with _init_lock:
+            if _engine is None:
+                _engine = _create_configured_engine(get_settings().database_url)
     return _engine
 
 
 def get_session_local() -> sessionmaker[Session]:
     global _SessionLocal
     if _SessionLocal is None:
-        _SessionLocal = sessionmaker(bind=get_engine(), autoflush=False, autocommit=False, expire_on_commit=False)
+        with _init_lock:
+            if _SessionLocal is None:
+                _SessionLocal = sessionmaker(bind=get_engine(), autoflush=False, autocommit=False, expire_on_commit=False)
     return _SessionLocal
 
 
@@ -373,7 +379,7 @@ def init_db(*, migrate: bool = True) -> None:
         Base.metadata.create_all(bind=get_engine())
         if migrate:
             _migrate()
-    except Exception:  # noqa: BLE001
+    except Exception:
         import logging
 
         logging.getLogger(__name__).exception(

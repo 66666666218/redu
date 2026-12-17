@@ -1,3 +1,4 @@
+- [2026-12-17 09:44] FIX: 串行初始化数据库引擎和会话工厂，配置完成后才共享，初始化失败释放未发布连接池 (Files: app/db/database.py, tests/test_database_startup.py, doc/architecture.md, CHANGELOG)
 - [2026-12-17 09:35] FIX: 隔离旧库补列与索引迁移，避免单连接借用超时和文章历史推送标记回滚，仅清理匹配的旧关注索引 (Files: app/db/database.py, app/db/schema_migrations.py, app/db/models.py, app/db/query_indexes.py, tests/test_schema_migrations.py, tests/test_query_plans.py, doc/architecture.md, doc/operations.md, CHANGELOG)
 - [2026-12-17 09:27] REFACTOR: 全站热词按标题和分数聚合并只对入榜标题查找同分记录，统一索引迁移与只读核对清单 (Files: app/db/insight_repository.py, app/db/models.py, app/db/database.py, app/db/query_indexes.py, tests/test_admin_insights.py, tests/test_query_plans.py, doc/architecture.md, doc/operations.md, CHANGELOG)
 - [2026-12-17 09:23] REFACTOR: 微博、百度和抖音整窗趋势复用时间索引定位起始 ID，保留补录顺序和按标题筛选路径 (Files: app/db/trend_repository.py, tests/test_trend_queries.py, tests/test_query_plans.py, doc/architecture.md, doc/operations.md, CHANGELOG)
