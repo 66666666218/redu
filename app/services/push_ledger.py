@@ -34,103 +34,32 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime, timedelta
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db import push_ledger_repository as repository
-from app.services.push_ledger_history import decode_metrics, load_history
+# 兼容已经由推送点、报表与历史回放脚本导入的名称。
+from app.services.push_ledger_dedupe import (
+    DeadSnapshot, _is_dead_item as _is_dead_item, _same_resource_title as _same_resource_title,
+    _strip_title_tags as _strip_title_tags, filter_items,
+)
+from app.services.push_ledger_heat import (
+    HOT_RISE_MIN_ABS as HOT_RISE_MIN_ABS, HeatPolicy, HeatReader, _num, _rise_min_abs_of, decode_metrics,
+    peak_metric as peak_metric,
+)
+from app.services.push_ledger_history import load_history
 from app.services.push_ledger_items import (
-    _TITLE_KEYS, _first, _has_src_key, _key_of, _norm_item, _pan_id_of, _pan_of, pan_key,
+    _FLAT_METRIC_KEYS as _FLAT_METRIC_KEYS, _has_src_key as _has_src_key, _key_of as _key_of,
+    _norm_item, _pan_id_of, _pan_of, pan_key,
 )
 from app.utils import get_logger
 
 logger = get_logger(__name__)
 
-#: ★★ **"又火了"的绝对增量下限,按板块**(2026-11-25 标定,`hot_rise_min_abs` 的默认来源)。
-#:
-#: 为什么比例不够用:各板块的热度口径量级差 **4 个数量级** —— `kuaishou` 的播放量
-#: 中位 12.7 万、`bilibili` 1.8 万,而 `tieba` 的 `total_replay_num` 中位是 **2**、
-#: `zhihu` 的 `comment_count` 中位是 **2**。在个位数基数上,"涨 30%" = 多一个回复,
-#: 那不是"资源火了",是同一条又被顶了一下。
-#:
-#: 标定方法(30 天台账 8553 行,生产口径重放 —— 盘链身份优先、`item_key` 兜底,
-#: 按 `(section, 身份)` 比前后两次)。**先过 30% 比例闸,再在候选池内部定增量档**:
-#:   · 看**噪音的天花板**(涨幅 <5% 那批的增量):`wechat` 最大 7、`xiaohongshu` 19、
-#:     `weibo_peer` 16 —— 门槛取它的若干倍以上;
-#:   · 看**候选池的分位**:每个值都标了它落在 p 几,以及切掉/保留各多少条;
-#:   · 逐条抽查:`被切掉的必须全是小量级`、`被保留的必须都像真爆`。
-#:
-#: ⚠️ 这些档位是**分位数选择**,不是"天然断点"(只有 `tieba` 有干净空档:
-#:   候选池在 +17 与 +72 之间是空的)。所以每一行都写了"为什么不是相邻那一档"。
-#: ⚠️ `zhihu`/`kuaishou`/`douyin`/`xunlei_group` **不在表里 = 0 = 不启用**:
-#:   · `zhihu` 的热度是「同资源内容数」,过 30% 的 15 条**全部增量 <20**(p50=1)——
-#:     加门槛会一条不剩,那是把链关死;
-#:   · `kuaishou` 的候选池 p10 已达 **29929**(播放量中位 12.7 万,涨 30% 本身就是
-#:     大几万起)⇒ 比例闸已经挡干净,再补绝对门槛只多挡 3 条,答不上"为什么是一万"。
-#: ⚠️ 改这张表**必须重跑回放**(`scripts/backtest_hot_rise.py`),别凭手感调。
-HOT_RISE_MIN_ABS = {
-    #: 播放量。候选池(过 30%)204 条、p25=7427;10000 切 62 条,被切的最大 +9759
-    #: 是「免费二维码生成器 / 700+中文字体」这类**工具帖**(有量但不是爆款),
-    #: 保留的最小 +10361。取 2000(切 20)会放过那批工具帖;取 50000 会切掉 129 条。
-    "bilibili": 10000,
-    #: 点赞。噪音天花板 19,500 是它的 26 倍;候选池 129 条、p50=360。
-    #: 切 76 条,被切最大 +494(一折春完结 / 会议记录模板),保留最小 +581。
-    #: 取 100(切 34)会放过 +86(月亮查询)这种;取 2000(切 108)只剩 21 条。
-    "xiaohongshu": 500,
-    #: 阅读数。噪音天花板 **7**,50 是它的 7 倍;候选池 428 条(最大)、p75=42。
-    #: 切 334 条,被切最大 +48(七宗罪测试 / 霸王茶姬杯贴 —— 48 阅读就是几十户人家)。
-    #: 取 20(切 260)会放过 +19;取 100(切 380)只剩 48 条,太窄。
-    "wechat": 50,
-    #: 点赞。噪音天花板 16,50 是它的 3 倍;候选池 95 条、p50=41。
-    #: 切 55 条,被切最大 +48,保留最小 +51。取 20 只切 32 条(+19 会漏过)。
-    "weibo_peer": 50,
-    #: 回复数(该板块 `total_replay_num` 中位就是 **2**)。候选池 38 条,
-    #: **+17 与 +72 之间是干净空档** ⇒ 20 落在空档里,只放行 +72/+108/+990/+995 这 4 条。
-    #: 取 5 会放进 +4(1→5)那种"多一个人";取 50 切掉的行数与 20 完全相同(空档)。
-    "tieba": 20,
-    #: 点赞。候选池 26 条(样本少)、p50=324。500 切 15 条,被切最大 +359(维尼小熊),
-    #: 保留最小 +911。取 50 只切 3 条(+34 豆花空间会漏过);取 5000 只剩 3 条(全是麦穗)。
-    "douyin_peer": 500,
-}
 
-
-# 推广号随手打的话题标签不是资源名的一部分。
-_RE_TITLE_TAG = re.compile(r"#[^\s#]*")
-
-
-def _strip_title_tags(t: str) -> str:
-    """剥掉标题里的 `#话题`,并折叠多余空白(判重前用)。"""
-    return " ".join(_RE_TITLE_TAG.sub(" ", t).split())
-
-
-def _same_resource_title(a: str, b: str) -> bool:
-    """两个标题是不是**同一份资源**(判据复用 `resource_library.same_resource`)。
-
-    ⚠️ 只用于**判重**(要不要再推一遍),不用于给客户出链 —— 那仍走
-    `title_claims` 那套严格判据(见 `same_resource` 自己的头注)。
-    判不了(空标题 / 判据模块不可用)一律按**同一份**处理:判重是旁路,
-    多挡一次只是少推一遍,而放行会刷屏。
-
-    ★★ 2026-12-07:比对前**剥掉 `#话题`**。实测 12-02 抖音推出去的两条重复,
-    标题正文一字不差,尾部话题不同(`#代码表白 #我的` vs `#请接收你的少女时代链接`)
-    ⇒ 不剥就判成"不同"、链命中也被放行。剥完为空(纯话题标题)仍按空标题口径处理。
-    """
-    x, y = _strip_title_tags(str(a or "")), _strip_title_tags(str(b or ""))
-    if not x or not y:
-        return True
-    if x == y:
-        return True
-    try:
-        from app.services.resource_library import same_resource
-
-        return bool(same_resource(x, y))
-    except Exception:  # noqa: BLE001 - 判据不可用就当同一份(与"判不了按同一份"一致)
-        logger.info("判重的标题比较不可用(按同一份处理)", exc_info=True)
-        return True
-
-
-def _dead_snapshot(session: Session | None, user_id: int):
+def _dead_snapshot(session: Session | None, user_id: int) -> DeadSnapshot | None:
     """本轮的**我方链存活快照**(取不到返回 `None` = 不拦)。
 
     判据出处只有 `resource_library.dead_links`(它自己带 60 秒进程内缓存,
@@ -144,28 +73,11 @@ def _dead_snapshot(session: Session | None, user_id: int):
 
         return dead_links(session, user_id)
     except Exception:  # noqa: BLE001 - 快照算不出来就按"都没死"
-        logger.debug("推送台账:读取死链快照失败,按全活处理", exc_info=True)
+        logger.debug("推送台账:读取死链快照失败,按全活处理")
         return None
 
 
-def _is_dead_item(it: dict, dead) -> bool:
-    """这一条**客户会点开的那条链**是不是已判死?
-
-    ★★ 2026-12-01:只看 `my_link` 那半边是不够的 —— `search_resources` 对死链返回
-    `pan_url=死链 / my_link=""`,渲染层 `url = my_link or pan_url` 于是把死链配了出去
-    (实测 `L-《来源不明的爱》7` 在 12-01 06:09 判死之后,06:26 / 09:16 两轮仍被推)。
-    `_PAN_KEYS` 的顺序本来就是「我方链优先」——用 `_pan_of` 判,判的就是**客户点的那条**。
-    """
-    url = _pan_of(it)
-    if not url:
-        return False
-    try:
-        return bool(dead.is_dead(url))
-    except Exception:  # noqa: BLE001 - 判不动就当作活着(与 `_alive_link` 同一取舍)
-        return False
-
-
-def group_of(settings, section: str) -> tuple[str, ...]:
+def group_of(settings: Any, section: str) -> tuple[str, ...]:
     """与 `section` 落在**同一个飞书群**的板块集合(含自己;认不出就是 `(section,)`)。
 
     ## 为什么 section 不等于群
@@ -239,7 +151,7 @@ def recent_pan_keys(session: Session, user_id: int, section: str,
 
 
 def last_pan_hot(session: Session, user_id: int, section: str, hours: float,
-                 sections: tuple[str, ...] | None = None, hot_of=None) -> dict[str, float]:
+                 sections: tuple[str, ...] | None = None, hot_of: HeatReader | None = None) -> dict[str, float]:
     """窗口内**每个盘链**最近一次被推出去时的热度 → `{pan_key: hot}`。
 
     ★★ 2026-11-19:`hot_rise_only` 的基准原来只按 `item_key` 取(`last_metrics`),
@@ -366,19 +278,6 @@ def cross_section_note(secs: list[str]) -> str:
         len(names), " · ".join(board_label(s) or s for s in names))
 
 
-def peak_metric(metrics) -> float:
-    """一组互动指标里**最高的那个数字**(`{"liked_count": 53, "play_count": "1.2万"}` → 53)。
-
-    给 `drop_recent` 的 `hot_of` 用:`metrics` 的键因平台而异(点赞/播放/评论/转发),
-    取「最高的那项」当"这个资源有多热"的**粗代理** —— 与 `_heat()` 同一套思路。
-    ⚠️ 值可能是 `"1.2万"` 这种**字符串**(各源格式不一),必须过 `_num()` 再比;
-    直接 `max()` 会拿 str 与 int 比较、在 py3 里当场 `TypeError`。
-    """
-    if not isinstance(metrics, dict):
-        return 0.0
-    return max((_num(v) for v in metrics.values()), default=0.0)
-
-
 def last_metrics(session: Session, user_id: int, section: str,
                  hours: float = 24,
                  sections: tuple[str, ...] | None = None) -> dict[str, dict]:
@@ -401,56 +300,9 @@ def last_metrics(session: Session, user_id: int, section: str,
     return {key: decode_metrics(raw) for key, raw in latest.items()}
 
 
-def _num(v) -> float:
-    """把 `metrics` 里的值(可能是 "1.2万"/int/str)转成数字;转不了按 0。"""
-    if isinstance(v, (int, float)):
-        return float(v)
-    t = str(v or "").strip().replace(",", "")
-    if not t:
-        return 0.0
-    mult = 1.0
-    if t.endswith("万"):
-        mult, t = 10000.0, t[:-1]
-    elif t.endswith("亿"):
-        mult, t = 100000000.0, t[:-1]
-    try:
-        return float(t) * mult
-    except ValueError:
-        return 0.0
-
-
-def _rise_min_abs_of(settings, section: str) -> float:
-    """这个板块的**绝对增量下限**(见 `HOT_RISE_MIN_ABS` 与 `hot_rise_min_abs`)。
-
-    顺序:**配置覆盖** > 代码标定表 > `0`(不启用)。
-    `push_hot_rise_min_abs` 的格式是 `板块:数值,板块:数值` —— 只为**不改代码就能调**
-    而存在(标定表在代码里,是因为它带着数据出处;配置里再抄一份必然飘)。
-    ⚠️ 解析失败**不抛**:一个写错的配置不该让整条推送链挂掉 ——
-    退回标定值(那才是默认行为),但要 `warning` 出来,别让"配了没生效"静默过去。
-    """
-    raw = str(getattr(settings, "push_hot_rise_min_abs", "") or "").strip() if settings else ""
-    if not raw:
-        return float(HOT_RISE_MIN_ABS.get(section, 0))
-    for part in raw.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        name, sep, val = part.partition(":")
-        if not sep:
-            continue
-        if name.strip() != section:
-            continue
-        try:
-            return float(val.strip())
-        except ValueError:
-            logger.warning("push_hot_rise_min_abs 里 %r 的值解析不出数字 ⇒ 用标定值", part)
-            return float(HOT_RISE_MIN_ABS.get(section, 0))
-    return float(HOT_RISE_MIN_ABS.get(section, 0))
-
-
-def drop_recent(session: Session, user_id: int, section: str, items: list[dict],
-                settings=None, hours: float | None = None,
-                hot_of=None, hot_min: float = 0,
+def drop_recent(session: Session | None, user_id: int, section: str, items: list[dict],
+                settings: Any = None, hours: float | None = None,
+                hot_of: HeatReader | None = None, hot_min: float = 0,
                 pan_hours: float | None = None,
                 hot_rise_only: bool = False,
                 hot_rise_pct: float | None = None,
@@ -459,276 +311,29 @@ def drop_recent(session: Session, user_id: int, section: str, items: list[dict],
                 in_batch: bool = True,
                 chain_title_guard: bool = False,
                 stats: dict | None = None) -> tuple[list[dict], int]:
-    """按**推送台账**去掉最近已经推过的条目 → `(保留, 去掉的条数)`。
+    """按用户和落地板块去重，返回原序保留项和总拦截数（包含死链）。
 
-    ★ 2026-10-29 数据驱动的决定:12 天台账里同一 item 在 **24 小时内重推**的比例
-      —— B站 **53%**、抖音 **62%**、微博 43%、小红书/快手 38%、贴吧 33%。
-      这既是"群信息杂乱"的主因,也在白烧 AI 筛选的钱(同一句话反复判)。
-    ⇒ 推送前统一按 `push_dedupe_hours`(默认 24h,0=关)去重,**同一板块内**才去重
-      (不同板块的群不是一批人,跨板块去重会把别的群饿死)。
-
-    ## ★★ 盘链级去重(`pan_hours`,2026-11-17)
-
-    `item_key` 是**内容的身份**(那条视频/那篇文章),但客户拿到手的是**那份资源**。
-    同一份资源会被不同号、不同文章各推一遍 —— 近 7 天实测:带盘推送 1979 行只涉及
-    **378 个不同盘链**(81% 的行是重复),最极端的 5 个盘链被 **7 个板块各推一遍**。
-
-    ⇒ 再加一道**按盘链身份**的闸:同一板块内,同一个盘链身份在 `pan_hours`
-      小时内已经推过就不推。默认继承 `push_dedupe_hours`,可用
-      `push_pan_dedupe_hours` 单独调(**它比内容去重该更长**:同一份资源隔一天再推
-      对客户仍然是同一条)。
-
-    ## ★★ 盘链身份的口径(2026-11-19 改):源链优先,我方链要过标题判据
-
-    原来只有一把尺子(`pan_url`,也就是**我方链**)。实测它**不唯一标识资源**:
-    310 条我方链里 67 条(21.6%)挂着 >1 个不同源链 —— `7728b469a574` 在资源库里
-    登记的是「儿童涂色填色模板大全」,台账上却挂着公考答题卡 / 作文稿纸 / 2027 日历
-    三份毫不相干的东西(`_enrich` 的「资源级复用」按标题近似匹配错配了链)。
-    拿它判重,72h 重放会**挡掉 282 行真实的不同资源** —— 而客户的判据是
-    「**带网盘链接 + 最新**」,**丢资源比重复推一遍严重得多**。
-
-    ⇒ 现在两条判据并行(见 `_pan_id_of` / `recent_pan_map`):
-      ① **源链身份**(`pan_id`,源链优先)命中 ⇒ 挡。同一源链就是同一份资源,**零误伤**;
-      ② **我方链身份**命中 ⇒ **还要**标题过 `_same_resource_title` 才挡。这一档用来
-         压住"5 个号各转存一份同一 PDF"的副本(它们源链各不相同),但只在标题确认
-         同源时生效,不会重演上面那 282 行。
-
-    ⚠️ **两道闸共用 `hot_of` 的放行口径**:流量真的爆了的,重复也要推。
-    ⚠️ 没有盘链的条目(身份为空)只走内容去重 —— 没盘链就无从判"同一份资源"。
-
-    ## ★★ `hot_rise_only`(2026-11-18,档2 前置)
-
-    默认 `False` = 旧行为(绝对门槛)。**但在 presence 那条链上绝对门槛是个笑话**:
-    实测同一份资源的"同资源内容数"是 20~99,而门槛默认 **3** ⇒ 每次判重都命中豁免,
-    盘链去重**一次都没生效过**(近 30 天知乎把同一份资源推了 162 次)。
-
-    `True` = 只有当 `hot_of(item)` **严格大于上一轮推它时的热度**才放行。
-    这才是「**又火了**」的正确语义 —— 热度原地不动、或者只是绝对值高,都不该再推一遍。
-    比较基准取 `last_metrics()`(窗口内该条目**最近一次**的 metrics)。
-
-    ## ★★ `hot_rise_pct`(2026-11-19):只认「涨了」还不够,涨多少得有个下限
-
-    `hot_rise_only` 上线后实测(7 天台账逐条重放,按 `(section, item_key)` 比前后两次):
-
-      · bilibili 里 99 次"涨了"的重复推送,**涨幅全在 10% 以内**;贴吧 32 次里一次
-        涨幅超过 50% 都没有。典型:`pan.quark.cn/s/8fa4f71f7430` 一天推 4 次,
-        播放 `99893 → 100194 → 100382 → 100957`(每次 +0.1%~0.6%),`6473d35f2aba`
-        也是 `466 → 468 → 471 → 478`。这些是**同一个老资源被同一批账号反复顶到**
-        (同资源内容数在涨),不是"资源火了"。
-      · 真爆的涨幅是另一个量级:同窗口有 `play_count 17160 → 226451 → 1001939`。
-
-    ⇒ 涨幅必须**同时**满足 `hot-prev > 0` 与 `(hot-prev)/prev >= hot_rise_pct`。
-    默认值由 `push_hot_rise_pct`(**30%**)给出;显式传 `0` = 关掉**比例**这一档。
-    ⚠️ 比例与**绝对增量**(`hot_rise_min_abs`)是**两个独立开关**:
-    传 `hot_rise_pct=0` 只是不再要求百分比,**绝对下限仍按 `hot_rise_min_abs` 生效**。
-    要完全退回"涨了就算"的老行为,**两个都得传 0** —— 否则会撞上本仓那族
-    「看着有逃生门、其实没打开」。
-    ⚠️ 基准 `prev<=0`(上次没有互动数据)时按"**没法证明它涨了**"处理 ⇒ 挡;
-    原来那种把 prev 当 0、于是任何正数都放行的写法,正是本参数要堵的口子。
-
-    ## ★★ `hot_rise_min_abs`(2026-11-25):**比例尺在小量级板块上是错的**
-
-    按 30 天台账逐条重放(生产口径:盘链身份优先、`item_key` 兜底),把"涨幅 ≥30%"
-    放行的那批再按**绝对增量**分档,**双峰不再是"涨/没涨",而是"涨了几个数"**:
-
-      · `tieba` 过 30% 的 38 条里 **34 条增量 <20**(典型 `1→16`、`2→16`、`14→19`)——
-        贴吧的 `total_replay_num` 中位数就 **2**,涨一个回复就是 +50%;
-      · `wechat` 过 30% 的 428 条里,**35.6% 增量 ≤5**(典型 `2→3`、`1→2`)——
-        公众号阅读数涨 3 个也算"又火了",而这条链的热度基数常在个位数;
-      · `weibo_peer` 7 天内的噪音(涨幅 <5%)绝对增量 p99 = **7**、最大 **16**。
-
-    反过来,同一批里真正的爆量差着好几个数量级:`bilibili 218676 → 2947509`、
-    `kuaishou 421962 → 4218509`、`xiaohongshu 106 → 17000`。
-    ⇒ **只抬比例阈值会把它们一起挡掉**(`277239→497704` 只涨 80% 但增量 22 万,
-    是 bilibili 排前几的真爆),所以这里加的是**绝对增量下限**,不是更高的百分比。
-
-    `None` ⇒ **按板块**查 `HOT_RISE_MIN_ABS`(表里没有 = 0 = 不启用这一档);
-    显式传 `0` 同样是关掉。各板块的热度口径量级差 4 个数量级
-    (`kuaishou` 播放百万 vs `tieba` 回复 2),一个全局常量不可能同时对。
-    实测这一档在 30 天台账上多挡 **576 行(6.7%)**,其中 `wechat` 334 行、
-    `xiaohongshu` 76 行、`bilibili` 62 行、`weibo_peer` 55 行、`tieba` 34 行、
-    `douyin_peer` 15 行;`kuaishou` 不在表里(比例闸已挡干净)。
-
-    ## ★★ `by_group`(2026-11-18)
-
-    `False` = 去重范围是**本 section**(旧行为,大多数板块各管各的群,这是对的)。
-    `True` = 范围放大到**与本 section 同一个飞书群的那几个 section**(见 `group_of`)。
-
-    起因:`tieba` 与 `zhihu` 配的是**同一个专属群** ⇒ 客户在同一个群里看到
-    「贴吧推一遍、知乎再推一遍」,而 section 级去重管不到。实测近 7 天有
-    **10 个盘链在同一群里被两板块各推、涉及 166 行**(`item_key` 跨板块重复 0 条,
-    ⇒ 只有盘链闸抓得到)。
-
-    ⚠️ **别把 `by_group` 一律打开**:不同群之间跨板块去重会把别的群饿死 ——
-    那正是 section 级去重的原始理由。只在**确认同群**时用(`group_of` 只认
-    **显式配成同一个专属群**的;回落主群的那些不算)。
-
-    ## ★★ `in_batch`(2026-11-19):同一批内部要不要互相挡
-
-    `True`(默认)= 同一批里两条指向同一份资源,后一条也挡。**公众号那条链必须关掉**:
-    产品硬要求是「监控号近 24h 发的文章**一篇不落**全到飞书」,而 `_enrich` 的
-    「资源级复用」会把同一号连发的系列文(标题只差一位数字、**各自是不同的资源**)
-    判成同一份、复用同一条我方链 —— 实测一次同步 4 篇新文被批内闸吃掉 3 篇。
-    真正的刷屏来自**跨轮次的重复**(同一份资源三天推 17 次),那部分是 `seen_pan`
-    (台账历史)管的,与本开关无关。
-
-    ## ★★ `chain_title_guard`(2026-12-07):链命中**还要标题同源**才挡
-
-    `False`(默认)= 旧行为:`pan_url` 命中即挡(抖音对标号 / 资源库 / 发现链那一档)。
-    `True` = 链命中后再过 `_same_resource_title`,标题确认同源才挡 —— **只有
-    `douyin_leads.push_leads` 传它**。
-
-    起因:抖音实测(14 天 172 行)有 7 条**账号文件夹链**(`东洋宝库`/`白羊的梦`/
-    `置顶宝库`…)一条链下挂 2~5 份**不同资源**,无条件按链挡会丢掉真实的新资源;
-    而真同资源换作品 id 时标题确实同源(24 次命中全为真重复)。
-    ⚠️ 守卫开启而**找不到上次的标题**时按「不挡」——宁放不误挡,与丢资源的代价对齐。
+    只在 by_group=True 且显式同群时共享历史。内容键与盘链有独立时间窗，
+    关掉历史窗不影响批内判重。公众号系列文章可用 in_batch=False 保留全批；
+    文件夹链接用 chain_title_guard=True 要求标题也匹配。热度规则见 HeatPolicy。
+    这里只筛选，发送成功后仍由调用方 record，不提前占用推送名额。
     """
-    if settings is not None and hours is None:
-        hours = float(getattr(settings, "push_dedupe_hours", 24) or 0)
-    if hours is None:
-        hours = 24.0
-    if pan_hours is None:
-        pan_hours = float(getattr(settings, "push_pan_dedupe_hours", hours)
-                          if settings is not None else hours)
-    #: ★ 涨幅下限:只在 `hot_rise_only` 分支用得到。`None` ⇒ 读配置(默认 30%);
-    #: 显式传 `0` ⇒ 退回旧的「涨了就算」(调用方明确要放宽时才这么写)。
-    #: ⚠️ `or 0.30` 会把显式传的 `0` 也吞成 30% —— 逃生门靠的是 `is None` 判断,不是 `or`。
-    if hot_rise_pct is None:
-        hot_rise_pct = (float(getattr(settings, "push_hot_rise_pct", 0.30))
-                        if settings is not None else 0.30)
-    #: ★★ 绝对增量下限(2026-11-25):`None` ⇒ **按板块**查表(`HOT_RISE_MIN_ABS`)。
-    #: ⚠️ 显式传 `0` = 关掉这一档(与 `hot_rise_pct=0` 同样的逃生门语义)。
-    #: ⚠️ 判据是 `is None` 而不是 `or` —— `or` 会把显式传的 `0` 吞成表里的值。
-    if hot_rise_min_abs is None:
-        hot_rise_min_abs = float(_rise_min_abs_of(settings, section))
     if not items:
         return [], 0
-    #: 去重范围:默认本 section;`by_group` 时放大到**与本 section 同一个飞书群**的那几个
-    #: (⚠️ `group_of` 只认**显式配成同一个专属群**的 —— 回落主群的不算,否则没配群的
-    #: 板块会被判成"同群"、互相挡内容)。
-    scope: tuple[str, ...] = (section,)
-    if by_group and settings is not None:
-        scope = group_of(settings, section) or (section,)
-    use_metrics = hot_rise_only and hot_of is not None and float(hot_min or 0) > 0
-    history = load_history(session, user_id, scope, now=datetime.now(), hours=float(hours),
-                           pan_hours=float(pan_hours or 0), metrics=use_metrics, in_batch=in_batch)
-    seen, seen_pan, seen_my = history.keys, history.pan_ids, history.titles
-    kept: list[dict] = []
-    _batch_pans: set[str] = set()
-    #: 我方链那一档的批内记录:身份 → 本批第一次推它时的标题(判据同 `seen_my`)
-    _batch_my: dict[str, str] = {}
-    #: ★★ **死链闸**的快照(2026-12-01)。一次取、逐条判 —— 与 `search_resources`
-    #: 同一个取舍:一轮推送里库不会变,逐行查库会把旁路变成性能问题。
-    dead = _dead_snapshot(session, user_id)
-    #: 死链被挡的条数**单独记账** —— 它和"重复"是两件不同的事,混进 `_dup` 里,
-    #: 复盘时「今天挡了 20 条」会分不清是刷屏还是链死了(本仓「静默失败 = 假成功」那条)。
-    n_dead = 0
-    for it in items:
-        #: ★★★ **死链闸排在最前面,不是排在豁免后面**(2026-12-01)。
-        #: `hot_rise_only` 的语义是"又火了就再推一遍"—— 但它推的必须是**能打开的链**。
-        #: 实测:12-01 06:09 判死的那条 `VP3imo7…`,06:26 / 09:16 两轮照样被推出去
-        #: (bilibili 播放 3731→72969、点赞 86→13590,增量 13504 > 该板块 10000 的下限
-        #: ⇒ 豁免放行)。豁免在上面、死链闸在下面,就是这个自相矛盾的结果。
-        #: ⇒ 已判死的链**无条件挡**,连"涨了就放行"也救不回来:那不是热度问题,是链没了。
-        #: ⚠️ 判的是 `_pan_of`(客户点开的那条),不是只看 `my_link` —— 见 `_is_dead_item`。
-        if dead is not None and _is_dead_item(it, dead):
-            n_dead += 1
-            continue
-        key = _key_of(it)
-        dup_item = key in seen
-        title = _first(it, _TITLE_KEYS)
-        #: ★★ **双判据**(2026-11-19,见 `_pan_id_of` 里的实测):
-        #:   ① `pid`(源链优先)命中 ⇒ 同一份资源,**直接挡**;
-        #:   ② 我方链命中 **且标题确认同源** 才挡 —— 我方链有 21.6% 挂着不同资源,
-        #:      光看链会把书法字帖各年级、公考/作文/日历这种**真实的不同资源**互相挡掉。
-        pid = _pan_id_of(it)
-        pk = pan_key(_pan_of(it))
-        #: 条目显式给了 `src_pan_url` 键 ⇒ 调用方区分了「我方链 / 源链」(只有公众号那样做)
-        #: ⇒ 这两条链的可靠性不同,必须分档判(见 `_pan_id_of` 头注)。
-        split_chains = _has_src_key(it)
-        #: ★ 第一档:**真正的源链**命中 ⇒ 同一份资源,直接挡(零误伤)。
-        #: ⚠️ `pid != pk` 这个条件不能省:源链为空时 `_pan_id_of` 会退回我方链,
-        #: 那时 `pid == pk`,它是**我方链身份**,必须交给下面那档过标题判据。
-        src_pid = pid if (pid and pid != pk) else ""
-        dup_pan = bool(src_pid) and src_pid in seen_pan
-        if not dup_pan and in_batch and src_pid and src_pid in _batch_pans:
-            dup_pan = True
-        if not split_chains and pk:
-            #: 没区分两条链的板块(抖音对标号 / 资源库 / 发现链):`pan_url` **本来就是**
-            #: 别人的源链、就是资源身份 ⇒ 直接挡(加标题判据会让它们漏挡)。
-            #: ★★ 2026-12-07(`chain_title_guard`,只有抖音线索传):抖音有**账号文件夹链**
-            #: (一条链挂多份不同资源,见参数头注)⇒ 链命中后还要标题同源才挡;
-            #: 找不到上次的标题按"不挡"(宁放不误挡)。
-            if chain_title_guard:
-                _prev = seen_my.get(pk)
-                if _prev is not None and _same_resource_title(title, _prev):
-                    dup_pan = True
-                elif in_batch and pk in _batch_my and \
-                        _same_resource_title(title, _batch_my[pk]):
-                    dup_pan = True
-            else:
-                dup_pan = dup_pan or pk in seen_pan or (in_batch and pk in _batch_pans)
-        #: ★ 第二档(**我方链**):同一份资源被几个号各转存一份时源链各不相同(压不住),
-        #: 但我方链会收敛到同一条。这一档**必须**标题确认「确实是同一份」才挡 ——
-        #: 实测我方链有 21.6% 挂着不同资源,光看链会重演 282 行丢资源。
-        if not dup_pan and pk:
-            #: 库里那档:同一我方链上次推的标题,和这条**是不是同一份**
-            prev_title = seen_my.get(pk)
-            if prev_title is not None and _same_resource_title(title, prev_title):
-                dup_pan = True
-            #: 本批那档:同一条我方链的系列文**不许互相挡**(见 `in_batch` 的头注)
-            elif in_batch and pk in _batch_my and _same_resource_title(title, _batch_my[pk]):
-                dup_pan = True
-        if not dup_item and not dup_pan:
-            kept.append(it)
-            if pid:
-                _batch_pans.add(pid)
-            if not split_chains and pk:
-                _batch_pans.add(pk)
-            if pk and pk not in _batch_my:
-                _batch_my[pk] = title
-            continue
-        if hot_of is not None and float(hot_min or 0) > 0:
-            try:
-                hot = _num(hot_of(it))
-                if hot_rise_only:
-                    #: ★ **只认"涨了"**:绝对值再高,只要没超过上次记的那个数,就还是同一条。
-                    #: 比较基准也过**同一个 `hot_of`** —— 把上次的 metrics 包成 item 形状喂进去,
-                    #: 两种取法(读 `it["metrics"]` / 读摊平字段)都能对上,口径不会各飘各的。
-                    raw = history.by_item.get(key) if dup_item else history.by_pan.get(pk)
-                    prev = decode_metrics(raw)
-                    prev_hot = _num(hot_of({"metrics": prev, **prev})) if prev else 0
-                    #: ★★ 2026-11-19:**涨多少也得有下限**。实测"涨了"的重复里
-                    #: bilibili 99 次涨幅 <10%(播放 99893→100194 这种平台自然波动)、
-                    #: 贴吧 32 次一次都没超 50% —— 它们不是"资源火了",是**同一条又来了一遍**。
-                    #: `prev_hot<=0` ⇒ 没有可比基准 ⇒ 挡(原来按 0 算,任何正数都放行)。
-                    if prev_hot <= 0:
-                        continue
-                    if hot <= prev_hot:
-                        continue
-                    if float(hot_rise_pct or 0) > 0 and \
-                            (hot - prev_hot) / prev_hot < float(hot_rise_pct):
-                        continue
-                    #: ★★ 2026-11-25:**比例之外还要看绝对增量**。个位数基数上"涨 30%"
-                    #: 只是多一个回复(`tieba` 6→23 / `wechat` 2→3),那不是又火了。
-                    #: 只抬比例会把"涨 80% 但增量 22 万"的真爆一起挡掉,所以卡的是增量。
-                    if float(hot_rise_min_abs or 0) > 0 and \
-                            (hot - prev_hot) < float(hot_rise_min_abs):
-                        continue
-                elif hot < float(hot_min):
-                    continue
-                it["_dedupe_hot"] = True
-                kept.append(it)
-                if pid:
-                    _batch_pans.add(pid)
-                if pk and pk not in _batch_my:
-                    _batch_my[pk] = title
-            except Exception:  # noqa: BLE001 - 取热度失败就按"已推过"处理
-                continue
-    if stats is not None:
-        #: 调用方给了 dict 就把两个数都交出去 —— 只报 `dropped` 的调用点看不出死链那部分。
-        stats.update({"dead": n_dead, "dropped": len(items) - len(kept)})
-    return kept, len(items) - len(kept)
+    if hours is None:
+        hours = float(getattr(settings, "push_dedupe_hours", 24) or 0)
+    if pan_hours is None:
+        pan_hours = float(getattr(settings, "push_pan_dedupe_hours", hours))
+    if hot_rise_pct is None:
+        hot_rise_pct = float(getattr(settings, "push_hot_rise_pct", 0.30))
+    if hot_rise_min_abs is None:
+        hot_rise_min_abs = _rise_min_abs_of(settings, section)
+    heat = HeatPolicy(hot_of, float(hot_min or 0), hot_rise_only, float(hot_rise_pct), float(hot_rise_min_abs))
+    scope = group_of(settings, section) if by_group and settings is not None else (section,)
+    history = load_history(session, user_id, scope or (section,), now=datetime.now(), hours=float(hours),
+                           pan_hours=float(pan_hours), metrics=heat.needs_history, in_batch=in_batch)
+    return filter_items(items, history, heat, dead=_dead_snapshot(session, user_id), in_batch=in_batch,
+                        title_guard=chain_title_guard, stats=stats)
 
 
 def record(session: Session, user_id: int, section: str, items: list[dict],

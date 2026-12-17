@@ -1,7 +1,6 @@
 """单批次的推送历史索引。只存最近一条原始指标，命中后才解析 JSON。"""
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
@@ -11,16 +10,6 @@ from app.db import push_ledger_repository as repository
 from app.services.push_ledger_items import pan_key
 
 
-def decode_metrics(raw: str | None) -> dict:
-    if not raw:
-        return {}
-    try:
-        data = json.loads(raw)
-    except (ValueError, TypeError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
 @dataclass(slots=True)
 class LedgerHistory:
     keys: set[str] = field(default_factory=set)
@@ -28,6 +17,7 @@ class LedgerHistory:
     titles: dict[str, str] = field(default_factory=dict)
     by_item: dict[str, str] = field(default_factory=dict)
     by_pan: dict[str, str] = field(default_factory=dict)
+    by_display: dict[str, str] = field(default_factory=dict)
 
     def add_pan(self, pan_id: str, pan_url: str, title: str, metrics: str | None, *, recent: bool) -> None:
         # 存量行没有源链身份，回落到展示链；展示链的标题始终独立维护。
@@ -36,6 +26,8 @@ class LedgerHistory:
         if recent:
             if display:
                 self.titles[display] = title or ""
+                if metrics is not None:
+                    self.by_display[display] = metrics
             if identity:
                 self.pan_ids.add(identity)
         if identity and metrics is not None:
