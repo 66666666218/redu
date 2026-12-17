@@ -1219,6 +1219,8 @@ class Settings(BaseSettings):
     # 采集频率由**每个用户自行设置**(user_schedules 表,10~1440 分钟),调度器每分钟检查到期任务。
     # 原先的 JOB_CRON / XIANYU_CRON / DOUHOT_CRON / DAILY_SUMMARY_CRON 已无代码引用,故移除。
     scheduler_enabled: bool = True  # 随 API 进程启动后台调度器(多 worker 部署时须关掉,另起调度容器)
+    # 普通作业结束时的告警上限，按最短排期间隔进一步收紧；0 不影响分钟推送专属告警。
+    scheduler_slow_job_ms: int = Field(default=300_000, ge=0)
     request_delay_seconds: float = 2.5  # 每次外部请求间的随机基础间隔(秒)
     # 采集持续失败告警:某用户某板块近 24h 失败 >= 该次数,推飞书告警(防 Cookie 过期无人知)
     fail_alert_threshold: int = 3

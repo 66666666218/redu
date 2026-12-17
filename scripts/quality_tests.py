@@ -18,7 +18,7 @@ _MODULES = (
     "migrations_unique", "commit_replay", "api_doc_routes", "frontend_api_contract", "frontend_build_sync",
     "sql_order_mysql", "undefined_names", "job_catalog", "schedule", "trend_analyzer", "timeline_config",
     "xianyu_market", "schedule_concurrency", "job_heartbeat", "job_liveness", "job_stagger", "job_cron",
-    "job_intervals", "job_audit", "heartbeat_writes", "upgrade_checks", "query_plans", "admin_insights",
+    "job_intervals", "job_duration", "job_audit", "heartbeat_writes", "upgrade_checks", "query_plans", "admin_insights",
     "admin_dashboard", "admin_health", "admin_spa", "admin_contract", "frontend_routes", "recruit_channels",
     "security", "role_scope_single_source",
 )

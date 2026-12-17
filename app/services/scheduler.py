@@ -12,6 +12,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import datetime
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -23,6 +24,8 @@ from app.services import schedule_service
 from app.services.job_catalog import JobSpec, business_jobs
 from app.services.job_cron import SCHEDULER_TIMEZONE, configured_trigger
 from app.services.job_cron import cron_trigger as _cron_trigger
+from app.services.job_duration import PUSH_WARN_SECONDS, DurationMonitor, threshold_ms
+from app.services.job_duration import TIMED_PUSH as _TIMED_PUSH
 from app.services.job_result import JobResult
 from app.services.role_scope import (
     KIND_SECTION,
@@ -40,7 +43,6 @@ logger = get_logger(__name__)
 _scheduler: BackgroundScheduler | None = None
 _lock = threading.Lock()
 # 两个每分钟的推送检查共用专属线程池，避免采集高峰占满全部执行槽。
-_TIMED_PUSH = frozenset({"push_timeline", "alert_fixed_time"})
 _PUSH_EXECUTOR = "timed_push"
 
 
@@ -171,9 +173,10 @@ def _slow_push_warning(job_id: str) -> threading.Timer | None:
     """一分钟未完成会影响下一轮。仅告警，不提前释放执行权或重发。"""
     if job_id not in _TIMED_PUSH:
         return None
-    timer = threading.Timer(60, logger.warning, args=("推送检查超过 60 秒，仍在运行 job=%s", job_id))
-    timer.daemon = True
     try:
+        timer = threading.Timer(PUSH_WARN_SECONDS, logger.warning,
+                                args=("推送检查超过 %d 秒，仍在运行 job=%s", PUSH_WARN_SECONDS, job_id))
+        timer.daemon = True
         timer.start()
     except RuntimeError:
         logger.warning("无法启动推送耗时监测 job=%s", job_id)
@@ -181,8 +184,9 @@ def _slow_push_warning(job_id: str) -> threading.Timer | None:
     return timer
 
 
-def _safe(func: Callable[[], object], job_id: str = "") -> Callable[[], None]:
+def _safe(func: Callable[[], object], job_id: str = "", *, slow_ms: int = 0) -> Callable[[], None]:
     """包裹调度作业:异常只记日志,不杀死调度器;**并落一条心跳**。"""
+    monitor = DurationMonitor(job_id, slow_ms) if job_id and slow_ms > 0 else None
 
     def wrapper() -> None:
         # ⚠️ `monotonic` 而不是 `now()`:系统时钟被校准时,`now()` 会把时长算成负数
@@ -198,8 +202,12 @@ def _safe(func: Callable[[], object], job_id: str = "") -> Callable[[], None]:
             if warning is not None:
                 warning.cancel()
         if job_id:
-            _beat(job_id, outcome.ok, outcome.error,
-                  duration_ms=int((time.monotonic() - t0) * 1000))
+            finished = time.monotonic()
+            elapsed_ms = int((finished - t0) * 1000)
+            if monitor is not None and warning is None:  # 已有运行中计时器时，不再重复告警。
+                with suppress(Exception):  # 监测或日志故障不得吞掉真实心跳。
+                    monitor.record(outcome.ok, elapsed_ms, finished)
+            _beat(job_id, outcome.ok, outcome.error, duration_ms=elapsed_ms)
 
     wrapper.__name__ = getattr(func, "__name__", "job")
     return wrapper
@@ -397,13 +405,16 @@ def _add_job(scheduler: BaseScheduler, func: Callable[[], object], trigger: Cron
 
     返回是否真的登记了,方便调用方/测试断言。
     """
-    if not _role_allows(role):
+    settings = get_settings()
+    if not _role_allows(role, settings):
         logger.info("实例角色 %s 跳过作业 %s(%s 侧)",
-                    getattr(get_settings(), "scheduler_role", "all"), job_id, role)
+                    getattr(settings, "scheduler_role", "all"), job_id, role)
         return False
     kw.setdefault("misfire_grace_time", _DEFAULT_MISFIRE_GRACE)   # 见上:别用 1 秒默认值
     executor = _PUSH_EXECUTOR if job_id in _TIMED_PUSH else "default"
-    scheduler.add_job(_safe(func, job_id), trigger, id=job_id, executor=executor, max_instances=1, coalesce=True, **kw)
+    slow_ms = threshold_ms(job_id, trigger, getattr(settings, "scheduler_slow_job_ms", 0))
+    scheduler.add_job(_safe(func, job_id, slow_ms=slow_ms), trigger, id=job_id, executor=executor,
+                      max_instances=1, coalesce=True, **kw)
     _register_beat(job_id)          # 注册即留痕(见该函数:这是"注册了却没执行"可判的前提)
     return True
 

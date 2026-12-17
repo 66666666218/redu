@@ -1,4 +1,4 @@
-"""对照调度器的真实触发点，验证最大空档和体检分级。"""
+"""对照调度器的真实触发点，验证最短、最长间隔和体检分级。"""
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -14,31 +14,36 @@ from app.db.models import JobHeartbeat
 from app.services import chain_health, job_liveness, scheduler
 from app.services.job_catalog import JobSpec
 from app.services.job_cron import SCHEDULER_TIMEZONE, cron_trigger
+from app.services.job_intervals import weekly_gaps
 from config.settings import Settings
 
 _MONDAY = datetime(2026, 12, 14, tzinfo=ZoneInfo(SCHEDULER_TIMEZONE))
 
 
-def _largest_observed_gap(trigger: CronTrigger) -> float:
+def _observed_gaps(trigger: CronTrigger) -> tuple[float, float]:
     """从周一后的第一个触发点一直算到下一周的同一触发点，包含周末空档。"""
     previous = trigger.get_next_fire_time(None, _MONDAY)
     assert previous is not None
     end = previous + timedelta(days=7)
-    largest = timedelta(0)
+    shortest = timedelta(days=7)
+    longest = timedelta(0)
     while previous < end:
         current = trigger.get_next_fire_time(previous, previous)
         assert current is not None and current > previous
-        largest = max(largest, current - previous)
+        shortest = min(shortest, current - previous)
+        longest = max(longest, current - previous)
         previous = current
     assert previous == end
-    return largest.total_seconds()
+    return shortest.total_seconds(), longest.total_seconds()
 
 
 def test_every_default_job_matches_its_week_of_fire_times(settings: Settings) -> None:
     jobs = scheduler.job_specs(settings)
     assert jobs
     for job in jobs:
-        assert job_liveness.trigger_interval_seconds(job.trigger) == _largest_observed_gap(job.trigger), job.id
+        observed = _observed_gaps(job.trigger)
+        assert weekly_gaps(job.trigger) == observed, job.id
+        assert job_liveness.trigger_interval_seconds(job.trigger) == observed[1], job.id
 
 
 @pytest.mark.parametrize(("expr", "seconds"), [
@@ -57,7 +62,9 @@ def test_every_default_job_matches_its_week_of_fire_times(settings: Settings) ->
 ])
 def test_uneven_repeat_patterns(expr: str, seconds: float) -> None:
     trigger = cron_trigger(expr)
-    assert _largest_observed_gap(trigger) == seconds
+    observed = _observed_gaps(trigger)
+    assert observed[1] == seconds
+    assert weekly_gaps(trigger) == observed
     assert job_liveness.trigger_interval_seconds(trigger) == seconds
 
 
@@ -78,6 +85,7 @@ def test_subminute_and_native_weekday_triggers(trigger: CronTrigger, seconds: in
     CronTrigger(minute=0, jitter=30), CronTrigger(minute=5, end_date=_MONDAY),
 ])
 def test_non_weekly_or_unknown_triggers_are_not_guessed(trigger: object) -> None:
+    assert weekly_gaps(trigger) is None
     assert job_liveness.trigger_interval_seconds(trigger) is None
 
 
@@ -144,4 +152,5 @@ def test_monthly_first_fire_is_still_checked() -> None:
 def test_broken_field_does_not_stop_other_checks() -> None:
     trigger = cron_trigger("0 9 * * *")
     trigger.fields = []
+    assert weekly_gaps(trigger) is None
     assert job_liveness.trigger_interval_seconds(trigger) is None
