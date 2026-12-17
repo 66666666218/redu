@@ -9,39 +9,14 @@
   2. `Admin.vue` 的 `重试<3次` —— 裸 `<` 被 HTML 词法器当成**标签开头**
      (`invalid-first-character-of-tag-name`),属于未定义行为。
 
-这里把 `npx eslint src` 接进测试:以后**新增**的这类问题在提交前就会被拦住。
+普通 pytest 在未安装依赖时可以跳过；正式门禁直接调用同一函数，缺依赖即失败。
 """
-import shutil
-import subprocess
-from pathlib import Path
-
 import pytest
 
-ROOT = Path(__file__).resolve().parent.parent
-FRONTEND = ROOT / "frontend"
+from scripts.check_quality import FRONTEND, lint_frontend
 
 
-def _ready() -> bool:
-    """node/npm/依赖都在才能跑 —— 缺了就 skip(CI 里没有 node 不该算失败)。"""
-    if not (FRONTEND / "node_modules" / "eslint").exists():
-        return False
-    if not (FRONTEND / "eslint.config.js").exists():
-        return False
-    if shutil.which("npx") is None:
-        return False
-    return (FRONTEND / "node_modules" / ".bin").exists()
-
-
-@pytest.mark.skipif(not _ready(), reason="前端依赖未安装(node_modules/eslint 不在)")
+@pytest.mark.skipif(not (FRONTEND / "node_modules/eslint/package.json").is_file(), reason="未安装前端依赖")
 def test_frontend_passes_eslint() -> None:
-    """`npx eslint src` 必须零错误 —— 抓的是**会出错**的规则,不是风格。"""
-    try:
-        proc = subprocess.run(["npx", "eslint", "src"], cwd=str(FRONTEND),
-                              capture_output=True, text=True, encoding="utf-8",
-                              errors="ignore", timeout=300, shell=True)
-    except (OSError, subprocess.SubprocessError) as exc:
-        pytest.skip(f"eslint 跑不起来:{exc}")
-    assert proc.returncode == 0, (
-        "前端 ESLint 报错(这些是会真出错的问题,不是风格):\n"
-        + (proc.stdout or "")[-2500:] + (proc.stderr or "")[-500:]
-    )
+    # 不通过 shell 传递参数列表，避免在 Linux 上只运行到 npx 本身。超时或启动失败不能算通过。
+    lint_frontend()

@@ -1,0 +1,102 @@
+"""独立子进程中的必测集；不改变日常 pytest 的收集范围或生产配置。"""
+from __future__ import annotations
+
+import os
+import sys
+from unittest.mock import patch
+
+import pytest
+
+# 新增文件前先确认没有真实采集、外发、外部数据库或现场数据依赖。
+_MODULES = (
+    "quality_gate",
+    "database_startup", "sqlite_sampler", "db_migrate", "schema_migrations", "db_tx", "db_write_tx_watchdog",
+    "dashboard_queries", "watch_history", "watch_reports", "trend_queries", "platform", "repository",
+    "keyword_agent", "baidu_cross", "early_agent", "agent_learning", "agent_learning_settlement_label",
+    "feishu", "push_results", "push_timeline", "timeline_claim", "push_task_history", "maintenance",
+    "migrations_unique", "commit_replay", "api_doc_routes", "frontend_api_contract", "frontend_build_sync",
+    "sql_order_mysql", "undefined_names", "job_catalog", "schedule", "trend_analyzer", "timeline_config",
+    "xianyu_market", "schedule_concurrency", "job_heartbeat", "job_liveness", "job_stagger", "job_cron",
+    "job_intervals", "job_audit", "heartbeat_writes", "upgrade_checks", "query_plans", "admin_insights",
+    "admin_dashboard", "admin_health", "admin_spa", "admin_contract", "frontend_routes", "recruit_channels",
+    "security", "role_scope_single_source",
+)
+TARGETS = (
+    *(f"tests/test_{name}.py" for name in _MODULES),
+    "tests/test_wechat_monitor.py::test_admin_health_reports_transfer_coverage",
+)
+
+
+class RequiredTests:
+    """每个指定文件或节点都要有通过记录；浏览器缺失等跳过不能算通过。"""
+
+    def __init__(self, targets: tuple[str, ...]) -> None:
+        self.pending = set(targets)
+        self.skipped = 0
+
+    def pytest_collectreport(self, report: pytest.CollectReport) -> None:
+        if report.skipped:
+            self.skipped += 1
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        if report.skipped or hasattr(report, "wasxfail"):
+            self.skipped += 1
+        elif report.when == "call" and report.passed:
+            self.pending.discard(report.nodeid.partition("::")[0])
+            self.pending.discard(report.nodeid)
+
+    def complete(self) -> bool:
+        if self.skipped or self.pending:
+            print(f"必测项有跳过或预期失败：{self.skipped}，未通过的目标：{sorted(self.pending)}", file=sys.stderr)
+            return False
+        return True
+
+
+class NetworkGuard:
+    """记录并拦截 Python socket 外连，即使业务重试捕获异常也不能让回归变绿。"""
+
+    def __init__(self) -> None:
+        self.blocked: set[str] = set()
+
+    def __call__(self, event: str, args: tuple[object, ...]) -> None:
+        if event in {"socket.connect", "socket.sendto", "socket.sendmsg"}:
+            address = args[1]
+        elif event in {"socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr", "socket.getnameinfo"}:
+            address = args[0]
+        else:
+            return
+        host = address[0] if isinstance(address, tuple) else address
+        # Windows asyncio 的 socketpair 使用回环连接。不要放行任意主机名解析。
+        if host in (None, "127.0.0.1", "::1"):
+            return
+        test = os.environ.get("PYTEST_CURRENT_TEST", "收集或初始化").partition("[")[0]
+        self.blocked.add(test)
+        raise OSError("质量回归禁止外部网络调用，请用本地替身")
+
+
+def main() -> int:
+    from config.settings import Settings
+
+    # 在测试收集、导入 app.platform 之前生效；conftest 另负责清除同名环境变量、固定内存库。
+    Settings.model_config["env_file"] = None
+    os.environ["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    for key in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS"):
+        os.environ.pop(key, None)
+    guard = NetworkGuard()
+    sys.addaudithook(guard)  # 不可卸载，仅在这个子进程内安装。
+    required = RequiredTests(TARGETS)
+    with patch("app.utils.disable_dead_system_proxy", return_value=False):
+        result = pytest.main([
+            "-p", "no:cacheprovider", "--capture=sys", "-q", "-rs", "--tb=short", "--strict-config",
+            "--strict-markers", *TARGETS,
+        ], plugins=[required])
+    if guard.blocked:
+        print(f"发现外部网络调用：{sorted(guard.blocked)}", file=sys.stderr)
+        return 1
+    if result != pytest.ExitCode.OK:
+        return int(result)
+    return 0 if required.complete() else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

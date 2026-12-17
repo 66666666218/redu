@@ -779,7 +779,24 @@ uvicorn app.api:app --host 0.0.0.0 --port 8080
   (如"持续失败且久未成功""正文不足补拉"),平时测不到,一旦命中就是线上
   `服务器内部错误(NameError)`;被 `try/except` 包住时更会**静默失效**
   (公众号文章分级清理曾因此从未真正执行)。
-- **CI**(增强):push 后执行 `ruff check` + `mypy app` + `pytest -q`。
+
+### 9.1 提交前必跑检查（2026-12-17）
+
+按 §8.2 在 Python 3.11 虚拟环境安装开发依赖。只做质量检查时**不要**创建 `.env`。装好 Node 24，再从仓库根目录执行：
+
+```bash
+npm ci --prefix frontend --include=dev --no-audit --no-fund
+python -m playwright install chromium
+python -B -X utf8 scripts/check_quality.py
+```
+
+前两条是依赖准备；换锁文件或 Playwright 版本时重新执行相应步骤。最后一条依次运行：
+
+1. Ruff 用独立规则检查 `app/`、`config/`、`scripts/`、`tests/` 的语法、未定义名称和明显逻辑错误（`E9,F63,F7,F82`）。不依赖当前分支或上级目录配置。
+2. ESLint、`frontend/tests/**/*.test.mjs`、构建及核验后端静态目录。Node 测试为零、跳过或 TODO 均不放行。
+3. `scripts/quality_tests.py` 列出的隔离必测集，含接口文档、路由、数据库、调度、推送、管理后台和周录 Chromium 页面。缺少浏览器、测试未收集、跳过或预期失败都返回非零。结束后再次校验 SPA。
+
+检查不启动服务、不发布。门禁在独立测试进程关闭应用 `.env` 读取、第三方 pytest 插件自动加载和系统代理修复，复用 `tests/conftest.py` 的内存库与调度禁用设置。测试使用合成记录、临时 SQLite 和本地页面替身。Python 的非回环 socket 调用即使被业务捕获也导致门禁失败；这是误用防护，不是系统级网络沙箱，不覆盖原生库、浏览器或其他子进程。新增用例先审查外部副作用，再加入 `_MODULES` 或单项 `TARGETS`。普通 `pytest` 不等同于门禁，未审查的全仓用例、真实 MySQL 和 `mypy` 不计入通过范围。
 
 ---
 
