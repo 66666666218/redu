@@ -6,37 +6,28 @@
 """
 from __future__ import annotations
 
-import os
 import sqlite3
 import threading
 import time
-import traceback
 from collections.abc import Callable, Generator
 from typing import Any
 
 from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
+from app.db.sqlite_watchdog import WriteSampler, install
+from app.db.sqlite_watchdog import is_busy as _sqlite_busy
 from app.utils import get_logger
 from config.settings import get_settings
 
 logger = get_logger(__name__)
 
-#: **当前开着的写事务**:`id(conn) -> (起始时刻, 调用栈, 线程名)`。
-#: 撞锁时靠它把"当时是谁抱着锁"直接打出来(见 `_install_write_tx_watchdog`)。
-_OPEN_WRITE_TX: dict[int, tuple[float, str, str]] = {}
-
-#: 已经就"持有太久"报过的事务 —— 同一个事务只报一次,别刷屏(告警变噪音的第一步)。
-_WARNED_TX: set[int] = set()
-
-#: 诊断自己的文件名片段 —— 打调用栈时要把它滤掉,否则栈尾永远是这个 listener。
-#: 用 `os.path.join` 拼,免得在 f-string 里写反斜杠(老版本 Python 不允许)。
-_SELF_FRAME = os.path.join("app", "db", "database.py")
-
 #: 写事务开着超过这么多秒就告警。20 秒是照 `busy_timeout=30` 定的 ——
 #: 别人最多等 30 秒就会以 `database is locked` 失败,所以在 20 秒时先喊,
 #: 留出 10 秒让我们**在它造成失败之前**看见。
 WRITE_TX_WARN_SEC = 20.0
+_sampler = WriteSampler(lambda: WRITE_TX_WARN_SEC)
+_OPEN_WRITE_TX = _sampler.active  # 保留现有诊断入口。
 
 
 def _requires_redo(session: Session) -> bool:
@@ -44,15 +35,6 @@ def _requires_redo(session: Session) -> bool:
     active = getattr(session, "in_transaction", None)
     return bool((callable(active) and active()) or getattr(session, "new", ()) or getattr(session, "dirty", ())
                 or getattr(session, "deleted", ()))
-
-
-def _sqlite_busy(exc: Exception) -> bool:
-    """优先识别 SQLite 错误码，避免 SQL 参数中出现同名文字时误判。"""
-    original = getattr(exc, "orig", exc)
-    code = getattr(original, "sqlite_errorcode", None)
-    if isinstance(code, int):
-        return (code & 0xFF) == sqlite3.SQLITE_BUSY
-    return "database is locked" in str(original).lower()
 
 
 def commit_with_lock_report(session: Session, what: str = "", retries: int = 1,
@@ -98,190 +80,33 @@ def commit_with_lock_report(session: Session, what: str = "", retries: int = 1,
     return False
 
 
-def lock_diagnostics(session=None) -> str:
-    """撞锁现场的一句话诊断 —— **实测**这个连接的参数,不靠"我们以为设了"。
-
-    ⚠️⚠️ **为什么要有它**(2026-10-09):
-    05:12 / 13:13 / 21:13 三次 `database is locked`,而 `app.db.database` 的
-    **ERROR 一条都没有**(看门狗的 `handle_error` 那条路在生产里**没触发**,原因至今未知)——
-    可是**调用点的 `except` 确实跑到了**(它的 traceback 明明在日志里)。
-    ⇒ 诊断不能只挂在"我以为是受害者报错那条路"上,要挂在**一定会跑的那一处**。
-    同时把 `busy_timeout` / `journal_mode` 取**实际值**:整个排查一直在假设
-    "busy_timeout=30000,所以等的人会等 30 秒",而**假设本身从来没验过**。
-    """
+def lock_diagnostics(session: Session | None = None) -> str:
+    """用实际连接参数和同库写事务定位锁等待，诊断失败不得盖过原异常。"""
     bits: list[str] = []
+    engine = None
+    victim = None
     try:
         if session is not None:
-            conn = session.connection()
-            bt = conn.exec_driver_sql("PRAGMA busy_timeout").scalar()
-            jm = conn.exec_driver_sql("PRAGMA journal_mode").scalar()
+            engine = session.get_bind().engine
+            victim = session.connection()
+            bt = victim.exec_driver_sql("PRAGMA busy_timeout").scalar()
+            jm = victim.exec_driver_sql("PRAGMA journal_mode").scalar()
             bits.append(f"本连接实测 busy_timeout={bt}ms, journal_mode={jm}")
-    except Exception as exc:  # noqa: BLE001 - 诊断自己不许再抛
+    except Exception as exc:  # noqa: BLE001 - flush 失败后会话可能处于待回滚状态
         bits.append(f"(取连接参数失败:{type(exc).__name__})")
     now = time.monotonic()
-    if _OPEN_WRITE_TX:
-        for key, (t0, stack, tname) in sorted(_OPEN_WRITE_TX.items(),
-                                              key=lambda kv: now - kv[1][0],
-                                              reverse=True)[:2]:
-            frames = [ln.strip() for ln in stack.splitlines()
-                      if ln.strip().startswith('File "')
-                      and "site-packages" not in ln and _SELF_FRAME not in ln]
-            bits.append(f"本进程有写事务开着 {now - t0:.1f}s(线程 {tname})"
-                        f"，开在 {frames[-1] if frames else '?'}")
-    else:
-        bits.append("未发现本进程登记的写事务，请核对未登记连接和其他进程")
+    holders = _sampler.snapshot(engine, victim) if engine is not None or session is None else []
+    for entry in holders[:2]:
+        frames = entry.stack.splitlines()
+        bits.append(f"本进程有写事务开着 {now - entry.started:.1f}s(线程 {entry.thread})"
+                    f"，开在 {frames[-1] if frames else '?'}")
+    if not holders:
+        bits.append("未发现本进程登记的其他写事务，请核对未登记连接和其他进程")
     return " · ".join(bits)
 
 
-def _install_write_tx_watchdog(engine) -> None:
-    """给「把写事务开着做慢活」装一个**报警器**(只报不修)。
-
-    ## 为什么需要它(2026-10-08 实证)
-    本机是 SQLite **单写者**,且 `busy_timeout=30000` —— 也就是**别人要等 30 秒才放弃**。
-    于是只要有人把**写事务**开着去跑几分钟的慢活(网络 / 浏览器 / LLM),其它作业的写
-    就会一个个以 `database is locked` 失败。
-
-    **实测代价**:公众号转存在**夸克那边已经存成、空间也花了**,记录却因
-    `_commit_now` 撞锁没落盘 ⇒ 卡片显示「⏳待转存」,而下一轮还会**重存一份、多占一份空间**。
-    错误时间戳**精确落在长作业窗口里**(04:02、08:03~08:06),而空闲时写只要 0.003 秒
-    ⇒ 不是"锁坏了",是**有人持有太久**。
-
-    ## 判据是"持有"时长,不是单条语句耗时
-    从**这个事务里的第一条写语句**算到 `commit` —— 慢的是**持有**,
-    单看某一句话是看不出来的。
-
-    ## 它为什么带调用栈
-    光说"有个事务开了 200 秒"没法修。栈直接指出**开它的那一处代码**,
-    下一次窗口自己就把真凶报出来 —— 比读代码猜可靠得多。
-    """
-    write_heads = ("insert", "update", "delete", "replace")
-    # ★ **装的时候就喊一声**(2026-10-08 补):13:13 那次撞锁,服务端**一条诊断都没有**,
-    #   而我无法判断是"没装"还是"装了没触发"。这行日志让下一个看的人一眼就知道它活着。
-    # ★ **把实测参数喊出来**(2026-10-09):整个排查一直在假设 busy_timeout=30000,
-    #   而那个假设**从来没验过**。这一行让下一个看日志的人一眼知道真实值。
-    try:
-        with engine.connect() as _c:
-            _bt = _c.exec_driver_sql("PRAGMA busy_timeout").scalar()
-            _jm = _c.exec_driver_sql("PRAGMA journal_mode").scalar()
-        logger.info("SQLite 写事务看门狗已装(阈值 %.0fs);实测 busy_timeout=%sms, journal_mode=%s",
-                    WRITE_TX_WARN_SEC, _bt, _jm)
-    except Exception:  # noqa: BLE001 - 探一下参数而已,失败不该挡住启动
-        logger.info("SQLite 写事务看门狗已装(阈值 %.0fs)", WRITE_TX_WARN_SEC)
-
-    @event.listens_for(engine, "after_cursor_execute")
-    def _mark_write_acquired(conn, cursor, statement, parameters, context, executemany):  # noqa: ANN001
-        """★ **写成功之后**才登记 —— 登记 = 「这个连接已经拿到写锁」。
-
-        ⚠️⚠️ **原来是挂在 `before_cursor_execute` 的**(2026-11-23 全量 pytest 翻出):
-        语句**还没执行**就先登记成"持有者",于是**被锁挡住的等待者**也是持有者 ——
-        它正卡在 `busy_timeout` 里干等 2 秒,采样线程就报「持有 2s 还没提交」,
-        调用栈指到 `victim.commit()`。**报告的是等锁的人,不是抱锁的人,方向正好反了。**
-        实测形状:同一条守卫单跑绿、全量红,而红的那条 `errs[0]` 的栈尾是受害者自己。
-        ⇒ 只有语句**成功返回**才说明写锁真的到手(撞锁时 SQLAlchemy 走异常路径,
-        `after_cursor_execute` 不触发)。
-        """
-        info = conn.info
-        if info.get("tx_write_t0") is not None:
-            return
-        if str(statement).lstrip()[:8].lower().startswith(write_heads):
-            t0 = time.monotonic()
-            # ⚠️⚠️ **`limit` 必须够大**:`format_stack(limit=N)` 取的是**最里面** N 帧
-            # (最近的),而这里最里面那十几帧**全是 SQLAlchemy 自己 + 我这个 listener**
-            # —— 调用方那一帧在最外层,`limit=14` 直接把它截掉了。
-            # 实测代价:30 条诊断一条都没点到名,栈尾永远停在 `_mark_write_acquired`,
-            # 我得回头把它调大才有用。60 是留足余量(SQLAlchemy flush 链 ≈ 15 层)。
-            stack = "".join(traceback.format_stack(limit=60))
-            info["tx_write_t0"] = t0
-            info["tx_write_stack"] = stack
-            _OPEN_WRITE_TX[id(conn)] = (t0, stack, threading.current_thread().name)
-
-    def _close(conn, how: str) -> None:  # noqa: ANN001
-        info = conn.info
-        t0 = info.pop("tx_write_t0", None)
-        stack = info.pop("tx_write_stack", None)
-        _OPEN_WRITE_TX.pop(id(conn), None)
-        _WARNED_TX.discard(id(conn))
-        if t0 is None:
-            return
-        dt = time.monotonic() - t0
-        if dt >= WRITE_TX_WARN_SEC:
-            logger.warning(
-                "SQLite 写事务**持有 %.1fs** 才 %s —— 单写者下这会饿死别人的写"
-                "(别人等 30 秒就 `database is locked`)。底下是**开这个写事务那一处**的调用栈,"
-                "去修它(慢活不该放在事务里):\n%s", dt, how, stack)
-
-    @event.listens_for(engine, "commit")
-    def _on_commit(conn):  # noqa: ANN001
-        _close(conn, "commit")
-
-    @event.listens_for(engine, "rollback")
-    def _on_rollback(conn):  # noqa: ANN001
-        _close(conn, "rollback")
-
-    @event.listens_for(engine, "begin")
-    def _on_begin(conn):  # noqa: ANN001 - 新事务不该继承上一个的计时
-        conn.info.pop("tx_write_t0", None)
-        conn.info.pop("tx_write_stack", None)
-        _OPEN_WRITE_TX.pop(id(conn), None)
-
-    @event.listens_for(engine, "handle_error")
-    def _on_error(exc_ctx):  # noqa: ANN001
-        """★ **撞锁的那一刻,把"当前所有开着的写事务"全打出来**。
-
-        ⚠️ 为什么值得这么麻烦:光记"某次提交失败"没法修 —— 得知道**当时是谁抱着锁**。
-        这个钩子在受害者报错的那一瞬间做快照,所以它报的就是真凶(而不是等下一个窗口从
-        一堆日志里对时间戳猜)。栈里第一条非 SQLAlchemy 的帧就是那处代码。
-        """
-        if "database is locked" not in str(getattr(exc_ctx, "original_exception", "") or ""):
-            return
-        # ⚠️ **把"受害者自己"排除掉**:它也在 before_cursor_execute 里登记过(那条写语句
-        #    就是失败的那条),不排除的话它会把自己列成"持有者",把真凶淹掉。
-        victim = getattr(exc_ctx, "connection", None)
-        now = time.monotonic()
-        openers = [(k, v) for k, v in _OPEN_WRITE_TX.items() if victim is None or k != id(victim)]
-        if not openers:
-            logger.error("SQLite 撞锁(`database is locked`)—— 但**本进程没有别的开着的写事务** "
-                         "⇒ 抱锁的是**别的进程**(另一个实例 / 外部工具),不是本服务内部")
-            return
-        parts = []
-        for _, (t0, stack, tname) in sorted(openers, key=lambda kv: now - kv[1][0],
-                                           reverse=True)[:3]:
-            # ⚠️ 只取 `File "…"` **开头的帧** —— `format_stack()` 每条是**多行**
-            #    (帧 + 源码行),逐行过滤会把孤立的源码行留在里面,看起来像乱码(实测)。
-            # ⚠️ 判据是"不在 site-packages 里",**不是**"路径含 redian" ——
-            #    后者在测试/别的部署路径下会把栈滤成空(也实测踩到了)。
-            frames = [ln.strip() for ln in stack.splitlines()
-                      if ln.strip().startswith('File "')
-                      and "site-packages" not in ln and _SELF_FRAME not in ln]
-            parts.append(f"  持有 {now - t0:.1f}s(线程 {tname}),开在:\n"
-                         + "\n".join("    " + f for f in frames[-4:]))
-        logger.error("SQLite 撞锁(`database is locked`)—— **当前开着的写事务**:\n%s",
-                     "\n".join(parts))
-
-    # ★★ **主动采样**(2026-10-08 补,对着 13:13 那次「撞锁却零诊断」加的)。
-    #
-    # 为什么非要它:原来只有两条路会说话 —— **持有者提交时**(长持有告警)和
-    # **受害者报错时**(撞锁点名)。而 13:13 那次**两条都没响**(原因至今没定位),
-    # 于是我一整天都在**瞎修**(只能看到"又撞锁了",看不到是谁)。
-    # 这条守护线程**不依赖任何错误路径**:每 5 秒扫一遍"开着的写事务",
-    # 谁超过阈值就报一次(同一事务只报一次,不刷屏)。
-    def _sample_forever() -> None:
-        while True:
-            time.sleep(5.0)
-            now = time.monotonic()
-            for key, (t0, stack, tname) in list(_OPEN_WRITE_TX.items()):
-                if now - t0 < WRITE_TX_WARN_SEC or key in _WARNED_TX:
-                    continue
-                _WARNED_TX.add(key)
-                frames = [ln.strip() for ln in stack.splitlines()
-                          if ln.strip().startswith('File "')
-                          and "site-packages" not in ln and _SELF_FRAME not in ln]
-                logger.warning(
-                    "SQLite 写事务**已经持有 %.0fs 还没提交**(线程 %s)—— 单写者下这会饿死别人的写。"
-                    "开在:\n%s", now - t0, tname,
-                    "\n".join("    " + f for f in frames[-5:]))
-
-    threading.Thread(target=_sample_forever, daemon=True, name="sqlite-tx-sampler").start()
+def _install_write_tx_watchdog(engine: Engine) -> None:
+    install(engine, _sampler)
 
 
 class Base(DeclarativeBase):
