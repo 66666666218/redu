@@ -1,3 +1,4 @@
+- [2026-12-17 10:35] FIX: 前端构建同时校验入口、锁文件、静态资源和全部产物，拒绝损坏的校验信息及构建期间的源码变更 (Files: scripts/build_frontend.py, tests/test_frontend_build_sync.py, doc/operations.md, CHANGELOG)
 - [2026-12-17 09:49] FIX: SQLite 写事务按需共用采样线程，空闲退出，清理失效连接并限定同库锁诊断 (Files: app/db/database.py, app/db/sqlite_watchdog.py, tests/test_sqlite_sampler.py, doc/architecture.md, CHANGELOG)
 - [2026-12-17 09:44] FIX: 串行初始化数据库引擎和会话工厂，配置完成后才共享，初始化失败释放未发布连接池 (Files: app/db/database.py, tests/test_database_startup.py, doc/architecture.md, CHANGELOG)
 - [2026-12-17 09:35] FIX: 隔离旧库补列与索引迁移，避免单连接借用超时和文章历史推送标记回滚，仅清理匹配的旧关注索引 (Files: app/db/database.py, app/db/schema_migrations.py, app/db/models.py, app/db/query_indexes.py, tests/test_schema_migrations.py, tests/test_query_plans.py, doc/architecture.md, doc/operations.md, CHANGELOG)

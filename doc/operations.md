@@ -1753,6 +1753,12 @@ cd frontend && npm run lint      # = npx eslint src
 ```
 已被 `tests/test_frontend_lint.py` 接进测试套件(依赖不在时自动 skip)。
 
+本地和质量检查使用 `python scripts/build_frontend.py --build`，构建到 `app/static/spa/`。
+不加参数只核验，不会重建。`BUILD_INFO.json` 同时记录 `frontend/src/`、`public/`、入口 HTML、
+Vite 配置及两个 npm 清单的输入摘要，以及除校验文件自身外的全部输出摘要。缺少入口或 JS、
+分包损坏、构建期间源码发生变化均返回非零。旧版校验文件或单独执行 `npm run build` 后需用上述命令重建。
+摘要用于发现本地构建不同步，不是签名；修改依赖锁后应先在 `frontend/` 执行 `npm ci`。
+
 ⚠️ **为什么必须有**:这个项目对后端有 pyflakes 级别的防线,前端却**只有 `vite build`** ——
 而**构建通过 ≠ 模板正确**(模板里用了未声明变量会**整页白屏**,构建照样成功)。加 lint 后
 **第一次跑就抓出两个真问题**:
