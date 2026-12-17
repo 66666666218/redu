@@ -6,11 +6,12 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Protocol, TypedDict
+from typing import Any, NamedTuple, Protocol, TypedDict
 
 from sqlalchemy.orm import Session
 
 from app.db.heartbeat_repository import HeartbeatSnapshot, read_heartbeats
+from app.services.job_duration import threshold_ms
 from app.services.job_intervals import trigger_interval_seconds
 from config.settings import Settings
 
@@ -40,6 +41,41 @@ class AuditReport(TypedDict):
     unchecked: list[str]
     baseline: datetime | None
     now: datetime
+
+
+class SlowJob(NamedTuple):
+    job_id: str
+    last_run_at: datetime
+    duration_ms: int
+    threshold_ms: int
+
+
+class DurationSummary(NamedTuple):
+    slow: list[SlowJob]
+    measured: int
+    unavailable: int
+    disabled: int
+
+
+def summarize_durations(report: AuditReport, limit_ms: int) -> DurationSummary:
+    """用当前排期评估心跳快照，不额外查询；未记录耗时不是执行了零毫秒。"""
+    slow: list[SlowJob] = []
+    measured = unavailable = disabled = 0
+    for job in report["jobs"]:
+        threshold = threshold_ms(job.id, job.trigger, limit_ms)
+        if not threshold:
+            disabled += 1
+            continue
+        beat = report["beats"].get(job.id)
+        duration = beat.last_duration_ms if beat else None
+        if not beat or not beat.last_run_at or not isinstance(duration, int) or duration < 0:
+            unavailable += 1
+            continue
+        measured += 1
+        if duration >= threshold:
+            slow.append(SlowJob(job.id, beat.last_run_at, duration, threshold))
+    slow.sort(key=lambda row: (-row.duration_ms, row.job_id))
+    return DurationSummary(slow, measured, unavailable, disabled)
 
 
 # 允许错过个别轮次。严格超过 3 倍最大间隔才报超期，超过 6 倍时体检标红。

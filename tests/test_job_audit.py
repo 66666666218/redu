@@ -66,6 +66,8 @@ def test_audit_distinguishes_missing_from_not_yet_due(db: Session, settings: Set
         assert {"disk_guard", "recruit_reminder"} <= set(result["not_yet"])
         assert result["baseline"] == baseline
         assert set(result["beats"]) == {"collect_tick", "recruit_reminder"}
+        summary = job_liveness.summarize_durations(result, settings.scheduler_slow_job_ms)
+        assert not summary.slow and summary.unavailable == len(result["jobs"])
     assert pending in db.new
     assert all(sql.lstrip().upper().startswith(("SELECT", "PRAGMA")) for sql in statements)
     assert len([s for s in statements if s.startswith("SELECT")]) == 2
@@ -98,9 +100,48 @@ def test_cli_can_read_legacy_table_without_migration(tmp_path: Path, settings: S
     out = capsys.readouterr().out
     assert "collect_tick" in out and "01-01 08:00" in out
     assert "wechat_collect_tick" not in out
+    assert main(["--slow", "--strict"]) == 1
+    assert "有耗时 0 个，无可用耗时 28 个" in capsys.readouterr().out
     assert path.read_bytes() == before
     with closing(sqlite3.connect(path)) as conn:
         assert conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == [("job_heartbeats",)]
+
+
+def test_slow_cli_reuses_owned_snapshot_and_keeps_strict_semantics(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from scripts.job_liveness import main
+
+    path = tmp_path / "slow.db"
+    settings.database_url = f"sqlite:///{path}"
+    settings.scheduler_role = "hotspot"
+    monkeypatch.setattr("config.settings.get_settings", lambda: settings)
+    durations = {"data_cleanup": 320_000, "collect_tick": 60_000, "push_timeline": 61_000, "alert_fixed_time": None}
+    owned = {job.id for job in scheduler.expected_jobs(settings)}
+    assert durations.keys() <= owned and "wechat_collect_tick" not in owned
+    engine = create_engine(settings.database_url)
+    try:
+        JobHeartbeat.__table__.create(engine)
+        with Session(engine) as session, session.begin():
+            now = datetime.now()
+            session.add_all(JobHeartbeat(job_id=key, last_run_at=now, last_duration_ms=durations.get(key, 0))
+                            for key in owned)
+            session.add(JobHeartbeat(job_id="wechat_collect_tick", last_run_at=now, last_duration_ms=900_000))
+    finally:
+        engine.dispose()
+    before = path.read_bytes()
+    assert main(["--slow", "--strict"]) == 0
+    out = capsys.readouterr().out
+    assert "达到当前阈值 3 个；有耗时 27 个，无可用耗时 1 个，已关闭 0 个" in out
+    assert out.index("data_cleanup") < out.index("push_timeline") < out.index("collect_tick")
+    assert "duration_ms=60000 threshold_ms=60000" in out
+    assert "wechat_collect_tick" not in out and "alert_fixed_time" not in out
+    settings.scheduler_slow_job_ms = 0
+    assert main(["--slow", "--strict"]) == 0
+    out = capsys.readouterr().out
+    assert "达到当前阈值 1 个；有耗时 1 个，无可用耗时 1 个，已关闭 26 个" in out
+    assert "push_timeline" in out and "collect_tick" not in out
+    assert path.read_bytes() == before
 
 
 def test_cli_missing_file_and_table_return_incomplete(tmp_path: Path, settings: Settings,
