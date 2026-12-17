@@ -999,14 +999,6 @@ class Test判重身份:
             {"item_key": "b2", "pan_url": pan, "title": "完全不同的标题"}], self._S())
         assert kept == [] and dropped == 1
 
-
-def test_same_resource_title_剥话题后再比() -> None:
-    """★ 2026-12-07:尾部话题不同不算不同资源;正文真不同时不许并。"""
-    assert pl._same_resource_title("咐置少女时代代叩苓#代码表白 #我的",
-                                   "咐置少女时代代叩苓#请接收你的少女时代链接")
-    assert not pl._same_resource_title("置顶宝库 novaclient 最新版下载教程",
-                                       "置顶宝库 metapod 抢先体验入口")
-
     def test_台账把判重身份单独落一列(self, session) -> None:
         """`pan_url` 必须留我方链(日结的「资源」列要客户能点),身份另存 `pan_id`。"""
         assert pl.record(session, 1, "wechat", [
@@ -1016,6 +1008,14 @@ def test_same_resource_title_剥话题后再比() -> None:
         row = session.query(PushLedger).one()
         assert row.pan_url == "https://pan.quark.cn/s/OUR_A", "展示链不许被源链顶掉"
         assert row.pan_id == "pan.quark.cn/s/SRC_SAME?pwd=abcd", "判重身份取归一后的源链"
+
+
+def test_same_resource_title_剥话题后再比() -> None:
+    """★ 2026-12-07:尾部话题不同不算不同资源;正文真不同时不许并。"""
+    assert pl._same_resource_title("咐置少女时代代叩苓#代码表白 #我的",
+                                   "咐置少女时代代叩苓#请接收你的少女时代链接")
+    assert not pl._same_resource_title("置顶宝库 novaclient 最新版下载教程",
+                                       "置顶宝库 metapod 抢先体验入口")
 
 
 class Test源链单列:

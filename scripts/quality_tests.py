@@ -21,6 +21,7 @@ _MODULES = (
     "job_intervals", "job_duration", "job_audit", "heartbeat_writes", "upgrade_checks", "query_plans", "admin_insights",
     "admin_dashboard", "admin_health", "admin_spa", "admin_contract", "frontend_routes", "recruit_channels",
     "security", "role_scope_single_source", "chain_runs", "chain_readership", "chain_cli",
+    "push_ledger", "ledger_write", "douyin_peer_ledger", "wechat_push_ledger",
 )
 TARGETS = (
     *(f"tests/test_{name}.py" for name in _MODULES),

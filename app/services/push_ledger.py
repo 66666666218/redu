@@ -34,44 +34,17 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime, timedelta
-from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.db import push_ledger_repository as repository
+from app.services.push_ledger_items import (
+    _TITLE_KEYS, _first, _has_src_key, _key_of, _norm_item, _pan_id_of, _pan_of, pan_key,
+)
 from app.utils import get_logger
 
 logger = get_logger(__name__)
-
-#: 各推送点 item 的**形状本来就不同**,但它们**本来就带着这些信息**。
-#: 与其在台账里再造一套 DTO(每个推送点都要适配一遍),不如把已知的键**按优先级**认下来。
-#:
-#: ★ **`desc` 是 2026-11-18 补的**,而且是**抖音那两路唯一的标题**:
-#:   `demand_watch.discover_latest`(最新大瓜)与求1型视频的条目只有 `desc`(视频标题),
-#:   没有一个 `title/name` —— 实测近 7 天 `section='douyin'` 的台账 **30 行里 24 行 title 为空**,
-#:   `item_key` 全退化成 aweme_id ⇒ 日结/周结那张表里那批资源**没有名字可显示**。
-#:   ⚠️ 放**末位**:有 `title/name` 时必须优先用它们(`desc` 是"描述",不是全仓的标题主键)。
-_TITLE_KEYS = ("title", "name", "resource", "work", "word", "desc")
-_KEY_KEYS = ("item_key", "key", "uid", "aweme_id", "note_id", "id")
-_URL_KEYS = ("url", "origin_url", "source_url", "work_url")
-_PAN_KEYS = ("my_link", "our_url", "pan_url", "share_url")
-#: **源链**(原作者分享的那条)—— 判重身份的首选,见 `pan_id_of`。
-#: ⚠️ 与 `_PAN_KEYS` 分开:`pan_url` 那一列必须留我方链(日结要客户能点),
-#: 而判重认的是"同一份资源",原作者的链才是它的稳定身份。
-_SRC_PAN_KEYS = ("src_pan_url", "source_pan_url", "origin_pan_url", "pan_src_url")
-_AUTHOR_KEYS = ("author", "bench_author", "nickname")
-#: 有些推送点把互动数**摊平**在 item 上(`douyin_leads` 的 `share_count` 就是),一并收进 metrics
-_FLAT_METRIC_KEYS = ("play_count", "liked_count", "collected_count", "comment_count",
-                     "share_count", "read_num")
-
-#: 各键的取值长度上限(表字段就这么宽;超了要**截断**而不是让 INSERT 抛)
-_LIMITS = {"section": 32, "item_key": 255, "title": 255, "url": 500, "pan_url": 500,
-           "src_pan_url": 500, "pan_id": 255, "pan_type": 16, "author": 64,
-           "metrics": 255}
-
-#: 盘链身份判定时**要保留**的查询参数:只有提取码会改变"能不能打开",
-#: 其余(`utm_*`/`entry`/`share_token` 之类)同一份资源的写法差异很大,算噪声。
-_PAN_KEEP_QS = ("pwd", "password", "code", "passcode")
 
 #: ★★ **"又火了"的绝对增量下限,按板块**(2026-11-25 标定,`hot_rise_min_abs` 的默认来源)。
 #:
@@ -121,74 +94,7 @@ HOT_RISE_MIN_ABS = {
 }
 
 
-def _first(d: dict, keys: tuple[str, ...]) -> str:
-    """按优先级取第一个**非空**值(空串/None 都算没给)。"""
-    for k in keys:
-        v = d.get(k)
-        if v is None:
-            continue
-        s = str(v).strip()
-        if s:
-            return s
-    return ""
-
-
-def _has_src_key(it: dict) -> bool:
-    """条目**显式带了源链键**吗(哪怕值是空串)?
-
-    只有**公众号**那条链会这么做(它手上同时有"我方转存链"和"原作者的源链")。
-    别的板块给的 `pan_url` 本来就是别人的源链 —— 对它们加标题判据会**漏挡**。
-    """
-    if any(k in it for k in _SRC_PAN_KEYS):
-        return True
-    link = it.get("link")
-    return isinstance(link, dict) and any(k in link for k in _SRC_PAN_KEYS)
-
-
-def _pan_id_of(it: dict) -> str:
-    """条目的**判重身份**:源链优先,没有源链才用我方链。
-
-    ★★ 2026-11-19(实测驱动的取舍)。判重判的是「**这是不是同一份资源**」,
-    而这两条链的可靠性**方向相反**:
-
-      · **源链**(`src_pan_url` 之类)是"原作者分享的那一份"。同一个源链 ⇒ 同一份资源,
-        这条判据**零误伤**(近 3 天 2011 行带盘数据重放:按它挡 1142 行,标题冲突 0)。
-        代价是**压不住副本**:5 个号各转存一份同一 PDF 时源链各不相同。
-      · **我方链**是我们**自己转存出来的**。它在理论上更强(多号转存同一份会收敛到一条),
-        但实测**不成立**:310 条我方链里 **67 条(21.6%)挂着 >1 个不同源链** ——
-        `7728b469a574` 在资源库里登记的是「儿童涂色填色模板大全」,台账上却挂着
-        公考答题卡 / 作文稿纸 / 2027 日历三份**毫不相干**的东西(`_enrich` 的
-        「资源级复用」按标题近似匹配,把不同资源错配到了同一条链)。
-        ⇒ 按我方链判重会**挡掉真实的新资源**(72h 实测 282 行),而客户的判据是
-        「**带网盘链接 + 最新**」——**丢资源比重复推一遍严重得多**。
-
-    ⇒ 所以身份取**源链优先**;`drop_recent(our_chain_check_title=True)` 那边再叠一道
-    "我方链命中 **且** 标题同源"的辅助判据(见 `_same_resource_title`),把副本也压住,
-    但**只在标题确认同源时才压**。
-
-    ## 为什么"有没有给 `src_pan_url`"就是那个开关
-
-    只有**公众号**这条链的 `pan_url` 是**我们自己转存出来的**。别的链
-    (抖音对标号正文直链 / 资源库的 `pan_url` / 发现链)给的**本来就是别人的源链**,
-    它本身就是资源身份,不该再过标题判据 —— 无条件加标题判据会让它们**漏挡**
-    (实测:抖音对标号"同一份资源换作品 id"立刻不再被挡)。
-
-    ⇒ 判据:**条目带了 `src_pan_url` 这个键**(哪怕值是空串)就说明调用方明确区分了
-    「我方链 / 源链」,身份**只认源链**(没有源链就给 `""`,交给标题判据兜);
-    否则身份就用 `pan_url`(它本来就是资源身份)。`_pan_of` 的 `_PAN_KEYS` 顺序
-    保证「我方链优先」,那个语义只对公众号成立,所以只能由调用方显式告诉这里。
-
-    返回 `pan_key()` 归一后的串(认不出给 `""`)。
-    """
-    if _has_src_key(it):
-        link = it.get("link") if isinstance(it.get("link"), dict) else {}
-        return pan_key(_first(it, _SRC_PAN_KEYS)) or pan_key(_first(link, _SRC_PAN_KEYS))
-    return pan_key(_pan_of(it))
-
-
-#: 比对判重标题前要剥掉的**尾部话题**(`#代码表白 #我的`)。2026-12-07 实测:
-#: 同一份资源的两条视频,标题正文完全相同、只有尾部话题不同 ⇒ 直接比正文会判成"不同"
-#: (判重漏挡)。话题是推广号随手打的标签,不是资源名的一部分。
+# 推广号随手打的话题标签不是资源名的一部分。
 _RE_TITLE_TAG = re.compile(r"#[^\s#]*")
 
 
@@ -221,110 +127,6 @@ def _same_resource_title(a: str, b: str) -> bool:
     except Exception:  # noqa: BLE001 - 判据不可用就当同一份(与"判不了按同一份"一致)
         logger.info("判重的标题比较不可用(按同一份处理)", exc_info=True)
         return True
-
-
-def _norm_item(it: dict, section: str) -> dict[str, Any] | None:
-    """一条 item → 台账行(认不出任何东西时返回 `None`,由调用方跳过)。"""
-    from app.services.douyin_leads import _pan_name      # 盘名的**单一出处**(别抄第二份)
-
-    title = _first(it, _TITLE_KEYS)
-    url = _first(it, _URL_KEYS)
-    #: ⚠️ **`resource_presence` 那条链的原帖链在 `sample_urls`(list)里** ——
-    #: 它没有 `url` 这个键。2026-10-16 拿真形状渲染预览时**当场抓到**:不认它,
-    #: 日结卡上「对标作品」整列恒 `—`(而数据一直都在)。
-    #: 只取**能打开的第一条**;`sample_urls` 里可能有空串(源没给链)。
-    if not url and isinstance(it.get("sample_urls"), (list, tuple)):
-        url = next((str(u).strip() for u in it["sample_urls"] if str(u or "").strip()), "")
-    pan_url = _first(it, _PAN_KEYS)
-    #: ⚠️ presence 那种把链藏在 `link: {...}` 里的形状(它每行都这么给)
-    link = it.get("link") if isinstance(it.get("link"), dict) else {}
-    if link:
-        pan_url = pan_url or _first(link, _PAN_KEYS)
-        url = url or _first(link, _URL_KEYS)
-    #: ★★ **源链单独记一列**(2026-11-30):`pan_url` 只记我方链(`_my_of`),转存一断
-    #: 它就恒空 —— 台账显示「wechat 带盘率 0%」,而同期 76% 的文章本身带源盘链。
-    #: 那一列量的是**转存覆盖率**,不是"有没有资源";客户看到的也是两条不同的链。
-    #: ⚠️ 只有显式给了源链键的链(现在只有公众号)会有值;别的板块
-    #: `pan_url` 本来就是源链,再抄一份没有意义 ⇒ 留空(统计按 `pan_url` 回连)。
-    src_pan_url = (_first(it, _SRC_PAN_KEYS) or _first(link, _SRC_PAN_KEYS)) \
-        if _has_src_key(it) else ""
-    if not title and not url and not pan_url:
-        return None                       #: 什么都没有 ⇒ 这行记了也没法在日结里显示
-    item_key = _first(it, _KEY_KEYS) or title or url
-    #: 热度:优先现成的 `metrics` dict,再把**摊平**在 item 上的互动数补进去
-    raw = it.get("metrics") if isinstance(it.get("metrics"), dict) else {}
-    metrics = {k: int(v) for k, v in raw.items() if isinstance(v, (int, float)) and int(v) > 0}
-    for k in _FLAT_METRIC_KEYS:
-        v = it.get(k)
-        if isinstance(v, (int, float)) and int(v) > 0 and k not in metrics:
-            metrics[k] = int(v)
-    mj = json.dumps(metrics, ensure_ascii=False) if metrics else ""
-    row = {
-        "section": section[: _LIMITS["section"]],
-        "item_key": item_key[: _LIMITS["item_key"]],
-        "title": title[: _LIMITS["title"]],
-        "url": url[: _LIMITS["url"]],
-        "pan_url": pan_url[: _LIMITS["pan_url"]],
-        #: 源链(我方能转存的来源;转存断档时它就是客户唯一能看到的那条链)。
-        "src_pan_url": src_pan_url[: _LIMITS["src_pan_url"]],
-        #: 判重身份(源链优先;见 `_pan_id_of` 的取舍)。**没有就留空** ——
-        #: 空串让读取端回落到 `pan_url`,而不是把"没盘链"当成一种身份。
-        "pan_id": _pan_id_of(it)[: _LIMITS["pan_id"]],
-        "pan_type": (_pan_name(pan_url) or "")[: _LIMITS["pan_type"]],
-        "author": _first(it, _AUTHOR_KEYS)[: _LIMITS["author"]],
-        "metrics": mj[: _LIMITS["metrics"]],
-    }
-    return row
-
-
-def _key_of(it: dict) -> str:
-    """条目的**身份**,必须与 `_norm_item` 的 `item_key` 一致(去重要按同一把尺子)。"""
-    return (_first(it, _KEY_KEYS) or _first(it, _TITLE_KEYS) or _first(it, _URL_KEYS))[:255]
-
-
-def pan_key(url: str) -> str:
-    """盘链的**资源身份**(归一化后的字符串;认不出来返回 `""`)。
-
-    ## 为什么不能用原串比
-
-    同一条盘链在不同来源里的写法会有差异(`https://` vs `http://`、末尾 `/`、
-    `pan.quark.cn/s/xxx?entry=...` 这类渠道参数)。原串比 ⇒ 同一个资源被当成几个,
-    **去重就漏了**。反过来,只剩**提取码**类参数会改变"能不能打开",必须保留。
-
-    ## 为什么不只看 `#fid`
-
-    夸克/百度的分享链身份就在 path 里(`/s/<id>`);迅雷在 `/s/<id>`。取
-    `host + path` 已经足够区分资源,再拼提取码就是全部可辨信息。
-
-    ⚠️ **保留原协议无关**:`http`/`https` 指同一份资源。
-    """
-    u = str(url or "").strip()
-    if not u:
-        return ""
-    try:
-        from urllib.parse import parse_qsl, urlencode, urlsplit
-
-        parts = urlsplit(u)
-        host = (parts.netloc or "").lower()
-        if host.startswith("www."):
-            host = host[4:]
-        path = (parts.path or "").rstrip("/")
-        if not host or not path:
-            return ""
-        keep = sorted((k.lower(), v) for k, v in parse_qsl(parts.query or "", keep_blank_values=True)
-                      if k.lower() in _PAN_KEEP_QS)
-        return f"{host}{path}" + (f"?{urlencode(keep)}" if keep else "")
-    except Exception:  # noqa: BLE001 - 解析不了的当"认不出",退回按原条目不参与盘链去重
-        return ""
-
-
-def _pan_of(it: dict) -> str:
-    """条目身上的盘链(`_PAN_KEYS` 与 `link` 兜底,与 `_norm_item` 同一套认法)。"""
-    pan = _first(it, _PAN_KEYS)
-    if not pan:
-        link = it.get("link") if isinstance(it.get("link"), dict) else {}
-        pan = _first(link, _PAN_KEYS) if link else ""
-    return pan
 
 
 def _dead_snapshot(session: Session | None, user_id: int):
@@ -1039,40 +841,30 @@ def record(session: Session, user_id: int, section: str, items: list[dict],
     ⚠️ **由推送点自己调用**(它手上才有"推了哪几条");不要试图在 `FeishuClient`
     那一层做 —— 那里只有渲染好的卡片 JSON,从中反解出行结构比每个点加一行更脆。
 
-    ⚠️ **写失败会让调用方的 session 进入「必须 rollback」状态**(锁冲突时)。
-    本函数按纪律**不吞掉调用方未提交的数据**,所以这里只撤销保存点、返回 0;
-    **调用方必须在继续用这个 session 之前 `rollback()`** —— 监听轮已按此修
-    (`_listen_round` 的补推兜底、`_push_listen` 的落库前自愈),见 2026-10-19 的事故。
+    批量写入失败只撤销保存点并返回 0，不主动回滚调用方的外层事务。
+    若建立保存点前的刷新或连接故障已导致会话失效，调用方仍须先 rollback。
     """
-    from app.db.models import PushLedger
-    from app.db.tx import savepoint
-
     if not items or not section:
         return 0
     ts = when or datetime.now()
-    rows: list[PushLedger] = []
+    rows: list[dict[str, str]] = []
     for it in items:
         if not isinstance(it, dict):
             continue
         try:
             norm = _norm_item(it, section)
-        except Exception as exc:  # noqa: BLE001 - 单条坏不许牵连整批
-            logger.warning("推送台账:某条条目解析失败已跳过(%s): %s",
-                           type(exc).__name__, str(exc)[:100])
+        except Exception as exc:  # 一条坏数据不牵连整批，也不输出含条目内容的异常消息。
+            logger.warning("推送台账:某条条目解析失败已跳过(%s)", type(exc).__name__)
             continue
         if norm:
-            rows.append(PushLedger(user_id=user_id, pushed_at=ts, **norm))
+            rows.append(norm)
     if not rows:
         return 0
     try:
-        #: SAVEPOINT:台账写失败**只撤销这几行**,不许把调用方尚未提交的推送数据一起抹掉
-        with savepoint(session):
-            session.add_all(rows)
-            session.flush()
-    except Exception as exc:  # noqa: BLE001 - 旁路失败只留痕,绝不挡住推送
-        logger.warning("推送台账写入失败(%s: %s)—— 本批 %d 条未入账,"
-                       "当天的日结会少这一部分(这是**已知会显形**的代价,不是静默)",
-                       type(exc).__name__, str(exc)[:110], len(rows))
+        repository.append_rows(session, user_id, ts, rows)
+    except repository.LedgerWriteError as exc:
+        logger.warning("推送台账写入失败(%s)，本批 %d 条无法确认入账，日结可能缺失",
+                       type(exc.__cause__).__name__, len(rows))
         return 0
     logger.info("推送台账:%s 记入 %d 条", section, len(rows))
     return len(rows)
