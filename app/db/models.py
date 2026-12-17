@@ -8,11 +8,22 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import (Boolean, DateTime, Float, ForeignKey, Index, Integer, String,
-                       Text, UniqueConstraint, and_, text)
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    and_,
+    text,
+)
 from sqlalchemy.ext.hybrid import hybrid_property
-from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.db.database import Base
 
@@ -35,7 +46,7 @@ class User(Base):
     reset_expires: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
 
-    cookies: Mapped[list["UserCookie"]] = relationship(back_populates="user", cascade="all, delete-orphan")
+    cookies: Mapped[list[UserCookie]] = relationship(back_populates="user", cascade="all, delete-orphan")
 
 
 class UserCookie(Base):
@@ -135,7 +146,7 @@ class DouhotWord(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
-    title: Mapped[str] = mapped_column(String(128), index=True)
+    title: Mapped[str] = mapped_column(String(128))
     score: Mapped[float] = mapped_column(Float, default=0)
     rising_ratio: Mapped[float] = mapped_column(Float, default=0)
     rising_speed: Mapped[str] = mapped_column(String(64), default="")
@@ -328,6 +339,13 @@ WATCH_SERIES_INDEX = Index(
     "ix_watch_snap_series", DouhotWatchSnap.user_id, DouhotWatchSnap.section,
     DouhotWatchSnap.list_type, DouhotWatchSnap.keyword, DouhotWatchSnap.id,
 )
+
+
+# 全站内容词先按标题取最高分。新表用复合索引的首列支持按标题查找，旧表保留原索引。
+HOT_WORD_INDEX = Index("ix_douhot_title_score", DouhotWord.title, DouhotWord.score)
+
+# 迁移与只读检查共用同一份模型索引清单。
+QUERY_INDEXES = (WATCH_SERIES_INDEX, *TREND_WINDOW_INDEXES, *DASHBOARD_INDEXES, HOT_WORD_INDEX)
 
 
 class FeishuAlert(Base):

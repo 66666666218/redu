@@ -4,18 +4,17 @@ from __future__ import annotations
 from sqlalchemy import Connection, text
 from sqlalchemy.sql.operators import desc_op
 
-from app.db.models import DASHBOARD_INDEXES, TREND_WINDOW_INDEXES, WATCH_SERIES_INDEX
+from app.db.models import QUERY_INDEXES
 
 ColumnOrder = tuple[str, bool]
 
 
 def _expected() -> dict[tuple[str, str], list[ColumnOrder]]:
-    indexes = (WATCH_SERIES_INDEX, *TREND_WINDOW_INDEXES, *DASHBOARD_INDEXES)
     expected = {
         (index.table.name, str(index.name)): [
             (column.name, getattr(expr, "modifier", None) is desc_op)
             for column, expr in zip(index.columns, index.expressions, strict=True)
-        ] for index in indexes
+        ] for index in QUERY_INDEXES
     }
     # 公众号历史索引由启动迁移创建，没有绑定在模型上。
     expected["wechat_articles", "ix_wa_user_created"] = [("user_id", False), ("created_at", False)]

@@ -7,15 +7,17 @@ from unittest.mock import Mock
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.dialects import mysql
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+from sqlalchemy.schema import CreateIndex
 
 from app import admin
 from app.api import admin as routes
 from app.db import database, insight_repository
 from app.db.models import (
+    HOT_WORD_INDEX,
     AlertRecord,
     DouhotWatch,
     DouhotWatchSnap,
@@ -96,6 +98,44 @@ def test_hot_word_delta_matches_highest_score_and_latest_id(db: Session) -> None
     assert words[-1]["title"] == "word17"
 
 
+@pytest.mark.parametrize("size", [1, 19, 20, 21, 67])
+def test_hot_words_match_reference_under_ties_and_repeated_titles(db: Session, size: int) -> None:
+    rows = [{"user_id": i % 5 + 1, "title": f"word-{(i * 13) % size:02d}",
+             "score": (i % 9 - 4) / 2, "trend_delta": i - 50} for i in range(size * 12)]
+    # 最高分大面积并列，最后插入一条更低分的记录。不能直接取前 20 行或最后一次趋势。
+    rows.extend({"user_id": 1, "title": "word-00", "score": 9.5, "trend_delta": -i} for i in range(400))
+    rows.append({"user_id": 2, "title": "word-00", "score": 3, "trend_delta": 700})
+    db.execute(DouhotWord.__table__.insert(), rows)
+    expected: dict[str, dict] = {}
+    for row in rows:
+        title = row["title"]
+        if title not in expected or row["score"] >= expected[title]["score"]:
+            expected[title] = {key: row[key] for key in ("title", "score", "trend_delta")}
+    ranking = sorted(expected.values(), key=lambda item: (-item["score"], item["title"]))[:20]
+    assert insight_repository.hot_words(db) == ranking
+
+
+def test_hot_word_index_upgrade_preserves_old_index_and_data(db: Session, monkeypatch: pytest.MonkeyPatch) -> None:
+    engine = db.get_bind()
+    monkeypatch.setattr(database, "get_engine", lambda: engine)
+    ddl = str(CreateIndex(HOT_WORD_INDEX).compile(dialect=mysql.dialect()))
+    assert "ix_douhot_title_score ON douhot_words (title, score)" in ddl
+    db.add_all([DouhotWord(user_id=1, title="甲", score=5, trend_delta=i) for i in range(3)])
+    db.commit()
+    HOT_WORD_INDEX.drop(engine)
+    with engine.begin() as conn:
+        conn.execute(text("CREATE INDEX ix_douhot_words_title ON douhot_words(title)"))
+    expected = [{"title": "甲", "score": 5, "trend_delta": 2}]
+    assert insight_repository.hot_words(db) == expected
+    db.rollback()
+    database._migrate()
+    database._migrate()
+    indexes = {r["name"]: r["column_names"] for r in inspect(engine).get_indexes("douhot_words")}
+    assert indexes["ix_douhot_words_title"] == ["title"]
+    assert indexes["ix_douhot_title_score"] == ["title", "score"]
+    assert insight_repository.hot_words(db) == expected
+
+
 def test_counts_full_ranking_and_local_midnight(db: Session) -> None:
     today = NOW.replace(hour=0, minute=0)
     for delta in (-1, 0, 86_399, 86_400):
@@ -122,6 +162,7 @@ def test_mysql_queries_and_errors(db: Session, monkeypatch: pytest.MonkeyPatch) 
     assert len(sql) == 5
     assert "date(alerts.triggered_at)" not in sql[0] and "alerts.triggered_at <" in sql[0]
     assert "max(douhot_words.trend_delta)" not in sql[2] and "max(douhot_words.id)" in sql[2]
+    assert sql[2].count("GROUP BY") == 1 and "LIMIT" in sql[2]
     assert all("JOIN users" in s and "users.enabled" in s for s in sql[-2:])
     call.side_effect = SQLAlchemyError("模拟数据库异常")
     with pytest.raises(RuntimeError, match="管理洞察预测"):

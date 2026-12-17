@@ -39,7 +39,8 @@ def test_file_read_only_and_plans_without_business_data(backup: Path, capsys: py
         assert all(value not in output for value in ("不应输出", "10001", "SELECT ", str(backup)))
         data = json.loads(output)
         assert data["dialect"] == "sqlite" and data["samples"] == samples
-        assert len(data["indexes"]) == 8 and set(data["indexes"].values()) == {"ok"}
+        assert len(data["indexes"]) == 9 and set(data["indexes"].values()) == {"ok"}
+        assert "ix_douhot_title_score" in data["plans"]["insights.hot_words"]["indexes"]
         assert len(data["plans"]) == 13
         for name, plan in data["plans"].items():
             assert (plan["median_ms"] is not None) == bool(samples and name.startswith("dashboard."))
@@ -75,6 +76,7 @@ def test_wrong_direction_partial_and_missing_are_distinct(backup: Path, capsys: 
             conn.exec_driver_sql("DROP INDEX ix_douhot_user_score")
             conn.exec_driver_sql("CREATE INDEX ix_douhot_user_score ON douhot_words(user_id, score ASC, id ASC)")
             conn.exec_driver_sql("DROP INDEX ix_wa_user_created")
+            conn.exec_driver_sql("DROP INDEX ix_douhot_title_score")
             conn.exec_driver_sql("DROP INDEX ix_baidu_user_captured")
             conn.exec_driver_sql("CREATE INDEX ix_baidu_user_captured ON baidu_hot_items(user_id,captured_at) WHERE user_id=1")
     finally:
@@ -82,7 +84,7 @@ def test_wrong_direction_partial_and_missing_are_distinct(backup: Path, capsys: 
     before = backup.read_bytes()
     assert main(["--sqlite", str(backup), "--user-id", "1"]) == 1
     data = json.loads(capsys.readouterr().out)
-    assert data["indexes"]["ix_wa_user_created"] == "missing"
+    assert data["indexes"]["ix_wa_user_created"] == data["indexes"]["ix_douhot_title_score"] == "missing"
     assert data["indexes"]["ix_douhot_user_score"] == data["indexes"]["ix_baidu_user_captured"] == "mismatch"
     assert data["plans"]["dashboard.words"]["extra_sort"]
     assert backup.read_bytes() == before

@@ -7,7 +7,7 @@ from itertools import groupby
 from operator import itemgetter
 from typing import Literal
 
-from sqlalchemy import Select, and_, func, select
+from sqlalchemy import Select, func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -75,11 +75,12 @@ def hot_words_query() -> Select:
     best = func.max(word.score).label("best")
     leaders = (select(word.title, best).group_by(word.title)
                .order_by(best.desc(), word.title).limit(20).subquery())
-    winners = (select(func.max(word.id).label("winner_id"))
-               .join(leaders, and_(word.title == leaders.c.title, word.score == leaders.c.best))
-               .group_by(word.title).subquery())
-    return (select(word.title, word.score, word.trend_delta)
-            .join(winners, word.id == winners.c.winner_id).order_by(word.score.desc(), word.title))
+    # 只在入榜的标题内查找同分的最后一行。显式关联榜单，保留内层自己的内容词表。
+    winner_id = (select(func.max(word.id))
+                 .where(word.title == leaders.c.title, word.score == leaders.c.best)
+                 .correlate(leaders).scalar_subquery())
+    return (select(word.title, word.score, word.trend_delta).select_from(leaders)
+            .join(word, word.id == winner_id).order_by(word.score.desc(), word.title))
 
 
 def hot_words(db: Session) -> list[dict]:
