@@ -20,7 +20,7 @@ _MODULES = (
     "xianyu_market", "schedule_concurrency", "job_heartbeat", "job_liveness", "job_stagger", "job_cron",
     "job_intervals", "job_duration", "job_audit", "heartbeat_writes", "upgrade_checks", "query_plans", "admin_insights",
     "admin_dashboard", "admin_health", "admin_spa", "admin_contract", "frontend_routes", "recruit_channels",
-    "security", "role_scope_single_source", "chain_runs",
+    "security", "role_scope_single_source", "chain_runs", "chain_readership",
 )
 TARGETS = (
     *(f"tests/test_{name}.py" for name in _MODULES),
@@ -31,6 +31,9 @@ TARGETS = (
     "tests/test_chain_health.py::test_无等号解析规则本身也要有守卫",
     "tests/test_chain_health.py::test_render_counts_and_names_the_red_ones",
     "tests/test_chain_health.py::test_render_without_red_omits_the_fix_line",
+    "tests/test_read_num_health.py::TestCoverageIsRedWhenNearlyZero::test_侥幸漏进两篇也要判红",
+    "tests/test_read_num_health.py::Test两行体检不许给互相矛盾的动作::test_窗口坏了时两行都要指向改代码",
+    "tests/test_read_num_health.py::Test断供时长与自愈史::test_写出上次有读数与自愈次数",
     "tests/test_wechat_monitor.py::test_admin_health_reports_transfer_coverage",
 )
 

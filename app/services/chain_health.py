@@ -17,28 +17,26 @@ from __future__ import annotations
 
 import json
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from sqlalchemy.orm import Session
 
 from app.services.chain_catalog import CHAINS, Chain as Chain
 from app.services.chain_output import _partial_failures as _partial_failures
 from app.services.chain_output import check_output
+from app.services.chain_readership import (
+    _weread_downtime_note as _weread_downtime_note,
+    _weread_list_family as _weread_list_family,
+    check_read_num_coverage as check_read_num_coverage,
+    check_readership,
+    check_weread_list_rotation as check_weread_list_rotation,
+)
 from app.services.chain_report import GREEN, RED, YELLOW, HealthRow, liveness_rows, render
 from app.services.chain_streaks import check_streaks
 from app.utils import get_logger, winproc
 from config.settings import Settings
 
 logger = get_logger(__name__)
-
-
-def _rows(db, kind: str, n: int = 5):
-    from sqlalchemy import desc, select
-
-    from app.db.models import RunRecord
-
-    return db.scalars(select(RunRecord).where(RunRecord.kind == kind)
-                      .order_by(desc(RunRecord.id)).limit(n)).all()
 
 
 def check_dependencies(settings=None) -> list[dict]:
@@ -1384,269 +1382,6 @@ def check_job_liveness(db: Session, settings: Settings | None = None) -> list[He
     return liveness_rows(report)
 
 
-#: 阅读数断供时**该做什么** —— 按「家族」分开写,别再合成一句话。
-_WEREAD_BLOCKED_ACTION = (
-    "**两条路都被额度/风控挡掉了** —— 这是**外因**,与「窗口坏了」那种**内因不是一回事**"
-    "(**别去改代码**)。⇒ **动作只有一个:等** —— `-2041` 是**时限性**的限"
-    "(2026-10-05 / 10-08 / 10-14 三次**自愈**),**换新会话也没用**"
-    "(2026-10-06 实测:刚续期、验证通过,第 1 个号就被挡);"
-    "**别换账号、别换出口、别重登、别反复探测**(反复探测只会把窗口推后)。"
-    "认证本身是好的(对照端点 `/web/shelf/sync` 回 200)。"
-    "恢复判据**只看下一轮** `runs.detail` 的 `weread_list(ok=/app=)` 非 0。")
-#: ★ **token 过期/失效**(2026-10-22 对照定案):与"额度"是**两种修法**,不能混。
-#: 实测:库里 19:52 铸的 eink token 到 00:30 已回 `-2012`(**过期**);
-#: 同一账号**现铸**一枚 eink token ⇒ **15 篇**;模拟器 App token ⇒ 27 篇。
-#: ⇒ 这条**不是等能好的**,也不一定需要模拟器:续期先纯 HTTP 现铸,失败才按需拉起模拟器。
-_WEREAD_AUTH_ACTION = (
-    "**App token 过期/失效**(`-2012`/`-2010`)—— **这不是额度,别等**。"
-    "2026-10-22 实测:库里 19:52 铸的 eink token 到 00:30 已 `-2012`(过期);"
-    "同一账号**现铸**一枚 eink token ⇒ **15 篇、read_num 正常**;"
-    "模拟器 App token ⇒ 27 篇。"
-    "⇒ 动作:**现铸一枚** —— 续期会先走纯 HTTP(`refreshToken`),"
-    "只有 HTTP 失败才按需拉起模拟器(`scripts/weread_app_login.py --serial <实例>`)。")
-_WEREAD_WINDOW_ACTION = (
-    "**谁都没问过**(ok/app/off 全 0、App 路**一次都没被调用**(`app_fail`/`app_blocked` "
-    "也是 0)、而窗口外满员)⇒ **轮转窗口坏了**(**要改代码**)。"
-    "2026-10-08 那次就是这个形状:`_list_window` 的窗口被**没有 bookId 的号**占满"
-    "(它们不可能被问列表),于是真有 bookId 的号**恒在窗口外**、两条路一次都没被调用。"
-    "查 `_listen._list_window` 与 `_list_key`。"
-    "⚠️ 判「没问过」必须**连 App 路一起看**:只看 `off=0` 会把「两条路都被挡」误判成窗口坏了"
-    "(2026-10-16 实测,见 `_weread_list_family`)。")
-_WEREAD_RUNNING_ACTION = (
-    "**至少一条路在跑** ⇒ 断供另有原因(看「精确阅读数」那条的产出明细),"
-    "既不是「谁都没问过」、也不是「被额度挡」。")
-_WEREAD_UNKNOWN_ACTION = (
-    "两条路:① 网页 `/web/mp/articles`;② App `i.weread.qq.com/book/articles`。"
-    "⚠️ **先看 `runs.detail` 的 `weread_list(...)` 再决定动作** —— "
-    "`off>0` = 被额度/风控挡(动作是**等**;`-2041` 时**换新会话也没用**);"
-    "`ok=app=off=0` **且 `app_fail`/`app_blocked` 也全是 0** = 真的**没问过**、窗口坏了"
-    "(改代码);⚠️ 若 `ok=app=off=0` 而 `app_fail`/`app_blocked` > 0,那是**被挡**不是窗口坏了"
-    "(App 路只在「号在窗口里」时才会被调用 ⇒ 有调用就证明窗口非空);"
-    "只有 `-2012/-2010` 那族才轮到**重登**"
-    "(`scripts/weread_app_login.py`;⚠️ 重取回同一个 token 就是空转)。")
-
-
-def _accounting_field(detail: str, key: str) -> int | None:
-    """从 `weread_list(ok=… app=… off=… skipped=…)` 里取一个字段(**不认字段顺序**)。
-
-    ⚠️ 边界**不能用 `\\b`**:上一版把它写进 f-string ⇒ 成了退格符 0x08 ⇒ 正则永不匹配
-    (与那次"指标自己瞎掉"同一族:看着对、其实什么都没看)。
-    """
-    import re
-
-    m = re.search(rf"(?:^|[^0-9A-Za-z_]){re.escape(key)}=(\d+)", detail)
-    return int(m.group(1)) if m else None
-
-
-def _accounting_text(detail: str, key: str) -> str:
-    """取一个**字符串型**记账字段(如 `app_err=-2012`);没有返回空串。"""
-    import re
-
-    m = re.search(rf"(?:^|[^0-9A-Za-z_]){re.escape(key)}=([^\s)]+)", detail)
-    return m.group(1) if m else ""
-
-
-def _weread_downtime_note(db) -> str:
-    """「上次有读数是什么时候 / 断了多久 / 窗口内自愈过几次」——**让「等」变成可判断的预期**。
-
-    ⚠️ 为什么需要(2026-10-15,用户问「微信阅读还是没好」):`-2041` 是**时限性**的
-    (10-05 / 10-08 / 10-14 三次**自愈**,其中 10-14 那次**同一天内**就是"断 → 好 → 又断")。
-    可报告里只有「🟡 覆盖率 14%」这一档 ⇒ **"刚断两小时"与"断了一周"长得一模一样**,
-    人没法判断"还该不该等" —— 正是本仓那条教训:**一个会长期挂在同一档的指标,等于没有指标。**
-    """
-    rows = _rows(db, "wechat_listen", 60)
-    parsed: list[tuple[bool, bool]] = []          #: (有读数, 是被挡)
-    for r in rows:                                #: 新 → 旧
-        d = str(r.detail or "")
-        ok, app = _accounting_field(d, "ok"), _accounting_field(d, "app")
-        if ok is None or app is None:
-            continue
-        off = _accounting_field(d, "off") or 0
-        #: ⚠️ 「是不是被挡」与 `_weread_list_family` **共用同一判据**(2026-10-16):
-        #: 只看 `off` 会把"被熔断拦下"记成"窗口坏了",自愈次数就跟着虚高。
-        app_seen = ((_accounting_field(d, "app_fail") or 0)
-                    + (_accounting_field(d, "app_blocked") or 0))
-        parsed.append((ok + app > 0, bool(off) or app_seen > 0))
-    if not parsed:
-        return ""
-    if parsed[0][0]:
-        return "最近一轮**有读数**"
-    last_ok = next((i for i, (alive, _) in enumerate(parsed) if alive), None)
-    if last_ok is None:
-        return f"本窗口内(最近 {len(parsed)} 轮)**一次都没成过**"
-    #: 自愈次数 = 由"被挡"翻回"有读数"的次数(时间序:旧 → 新)
-    heals = 0
-    prev = None
-    for alive, blocked in reversed(parsed):
-        if prev is not None and not prev and alive and blocked is False:
-            heals += 1
-        prev = alive
-    ts = str(getattr(rows[last_ok], "started_at", "") or "")[:16]
-    return (f"上次有读数:{ts}(**约 {last_ok} 轮前**);"
-            f"本窗口内**自愈过 {heals} 次** —— `-2041` 是时限性的(历史上 10-05 / 10-08 / 10-14"
-            f"三次自己好过),**动作是等**,别换 cookie、别 refresh")
-
-
-def _weread_list_family(db, rounds: int = 5) -> tuple[str, str, str]:
-    """★ **阅读数为什么断了** —— 家族判定,**两行体检唯一的出处**。
-
-    返回 `(family, shape, action)`;`family ∈ {blocked, window, running, unknown}`。
-
-    ⚠️⚠️ **为什么必须抽出来(2026-10-15 实测)**:同一个事故,两行体检**结论打架**——
-      · `check_read_num_coverage` 报 🟡,并让人**去模拟器里重登微信读书**;
-      · `check_weread_list_rotation` 报 🔴,并说**该等、别动代码**。
-    而其中一行的动作是**错的**:当时两条路都是 `-2041`(**时限性**),
-    **重登不但修不了,还会把窗口推后** —— 本仓正是为此付过代价
-    (2026-10-14:「中途反复探测只会把窗口推后」)。
-
-    ⇒ 纪律:**一个结论只能有一个出处**(与 `xhs_accounts.classify` 那条同源);
-    判据本身仍是"看机制、不看产出",所以**一轮就能判**,不必等三天。
-    """
-    for r in _rows(db, "wechat_listen", max(int(rounds), 5)):
-        d = str(r.detail or "")
-        ok, app = _accounting_field(d, "ok"), _accounting_field(d, "app")
-        if ok is None or app is None:
-            continue          #: 连这两个都没有 = 这一轮压根没记(与"记了 0"是两回事)
-        off = _accounting_field(d, "off") or 0
-        skipped = _accounting_field(d, "skipped") or 0
-        #: ★ **2026-10-16:窗口非空的硬证据**。`app_fail`/`app_blocked` 只在
-        #: "这个号**在 App 窗口里**、我们**真的决定去问它**"时才 +1
-        #: (被熔断的 `weread_budget.Blocked` 也算"决定要发、被拦下")。
-        #: ⇒ 它 > 0 就**证明窗口非空**,那一轮不可能是「窗口坏了」。
-        app_seen = ((_accounting_field(d, "app_fail") or 0)
-                    + (_accounting_field(d, "app_blocked") or 0))
-        #: ★ 首个 App 错误码(2026-10-22):`-2012/-2010` = token/身份档失效,
-        #: 与 `-2041`(额度)的修法**正相反** —— 判据必须有证据,不能靠"两条路都被挡"概括。
-        app_err = _accounting_text(d, "app_err")
-        shape = (f"最近一轮:网页问成 {ok} / App 问成 {app} / 被挡 {off} / 窗口外 {skipped}"
-                 f"(App 路真去问了 {app_seen} 次)"
-                 + (f";app_err={app_err}" if app_err else ""))
-        if ok + app:
-            return "running", shape, _WEREAD_RUNNING_ACTION
-        if app_err in ("-2012", "-2010"):
-            return "auth", shape, _WEREAD_AUTH_ACTION
-        if off:
-            return "blocked", shape, _WEREAD_BLOCKED_ACTION
-        # ⚠️⚠️ **2026-10-16 修:`off == 0` 就直接判「窗口坏了」是个真 bug。**
-        #    `off` 只统计"**发出去了**、没被挡、也没拿到列表"那**一种**结局;
-        #    被预算熔断拦下(`weread_budget.Blocked` —— 我们主动没发)与 `-2041`
-        #    走的**都不是**这个分支 ⇒ 于是**「两条路都被挡」与「窗口坏了」长得一模一样**,
-        #    而两者的动作**正相反**(一个要改代码、一个要等着)。
-        #    实测(2026-10-16):同一件事在相邻两轮里,
-        #      08:06 `ok=0 app=0 app_fail=2 app_blocked=23 off=0 skipped=69` ⇒ 误判"改代码";
-        #      20:06 `… off=1 …` ⇒ 判成"该等"。
-        #    **同一个病情,报告在两种相反动作之间随机翻** —— 比一直判错更坏。
-        if app_seen:
-            return "blocked", shape, _WEREAD_BLOCKED_ACTION
-        return "window", shape, _WEREAD_WINDOW_ACTION
-    return "unknown", "最近 5 轮里都没有可用的 `weread_list(...)` 记账", _WEREAD_UNKNOWN_ACTION
-
-
-def check_read_num_coverage(db, days: int = 3) -> list[dict]:
-    """④ **阅读数覆盖** —— 只看**库里的真值**,不看运行记录字符串。
-
-    ⚠️ **为什么必须单列这一条**(2026-10-05 的真实事故):`check_chains` 判"监听采文"
-    看的是 detail 里的 `new=N` —— **采到文章就绿**。而精确阅读数在 detail 里只是个 `ok=0`。
-    于是 2026-09-29 ~ 10-05 网页路被账号级拦了**整整一周**:近 3 天入库 162 篇、
-    **有阅读数的 0 篇**,而每一层监控都在报绿/黄。
-
-    ⇒ **"采到文章"与"采到阅读数"是两件事,得分开盯。** 这条是对着"它会再坏一次"加的,
-    不是对着"这次坏了"。
-
-    判据用**落库数据**而不是 detail 格式:格式会飘(这仓飘过),而库里的 `read_num` 是事实。
-    """
-    from sqlalchemy import func, select
-
-    from app.db.models import WechatArticle
-
-    since = datetime.now() - timedelta(days=days)
-    try:
-        total = db.scalar(select(func.count(WechatArticle.id))
-                          .where(WechatArticle.created_at >= since)) or 0
-        withnum = db.scalar(select(func.count(WechatArticle.id))
-                            .where(WechatArticle.created_at >= since,
-                                   WechatArticle.read_num > 0)) or 0
-    except Exception as exc:  # noqa: BLE001 - 查不到就说不知道,别报成"死了"
-        return [{"name": "公众号·精确阅读数", "level": YELLOW,
-                 "detail": f"查不到({type(exc).__name__})"}]
-
-    if total == 0:
-        return [{"name": "公众号·精确阅读数", "level": YELLOW,
-                 "detail": f"近 {days} 天没有新文,无从判断"}]
-    ratio = withnum / total
-    detail = f"近 {days} 天入库 {total} 篇,其中有阅读数的 **{withnum}** 篇"
-    #: ★★ **动作从这里取,不在这里自己写**(2026-10-15)。
-    #: 这里原来是一段写死的 `broken` 文案,内容是「去模拟器里重登微信读书」——
-    #: 而同一时刻隔壁「阅读数列表轮转」那行报的是 🔴「该等、别动代码」。
-    #: **两行结论打架,而这一行的动作是错的**(当时真因是 `-2041`,时限性的)。
-    _fam, _shape, advice = _weread_list_family(db)
-    # ⚠️⚠️ **"几乎全丢"必须按红灯报**(2026-10-06 修)。此前只有"**恰好一篇都没有**"才判红,
-    # 于是 163 篇里有 2 篇侥幸漏进来就掉到 🟡「偏低」—— 而 🟡 是最容易被忽略的那一档。
-    # **实测代价**:阅读数从 09-28 起实际上全断,报告上一直写着"🟡 偏低",**8 天没人发现**,
-    # 直到用户自己来问"为什么不带阅读数了"。**一个会长期挂在黄档的指标,等于没有指标。**
-    # 5% 这条线的依据:轮转窗口正常时覆盖率是三成以上(窗口外的号本来就该显示"—"),
-    # 低到 5% 以下时,"还能侥幸漏进来两篇"与"全断"在处置上无从区分。
-    if ratio < 0.05:
-        return [{"name": "公众号·精确阅读数", "level": RED,
-                 "detail": f"{detail}(覆盖率 {ratio:.0%})⇒ **精确阅读数实质上全丢**。"
-                           f"{_shape};{advice}"}]
-    if ratio < 0.2:
-        return [{"name": "公众号·精确阅读数", "level": YELLOW,
-                 "detail": detail + f"(覆盖率 {ratio:.0%},偏低)。{_shape};{advice}"}]
-    return [{"name": "公众号·精确阅读数", "level": GREEN,
-             "detail": detail + f"(覆盖率 {ratio:.0%})"}]
-
-
-def check_weread_list_rotation(db, rounds: int = 3) -> list[dict]:
-    """④ **阅读数列表轮转** —— 读运行记录里的**机制指纹**,不看覆盖率。
-
-    ⚠️⚠️ **为什么必须单列这一条**(2026-10-08):`check_read_num_coverage` 判的是
-    **近 3 天的覆盖率**(红线 5%)。可**单日全断**时覆盖率还有约 **31%**
-    —— 前两天的好数据在稀释它 ⇒ 最多报黄,要衰减到 5% 得**三天**。
-    而这类事故(轮转窗口被"没有 bookId 的号"占满 ⇒ **两条路一次都没被调用过**)
-    **恰恰是「当天全断、三天后才红」** —— 那个检测窗**结构上就抓不到它**。
-
-    所以这里换判据:**不看产出,看机制**。运行记录里那四个数就是机制本身:
-
-        weread_list(ok=0 app=0 off=0 off_with_new=1 skipped=79)
-
-    | 形状 | 含义 | 处置 |
-    |---|---|---|
-    | `ok`/`app` 全 0、`skipped` 满员、`off=0`、**且 `app_fail`/`app_blocked` 也全 0** | **谁都没问过** ⇒ **轮转窗口坏了** | 查 `_list_window` 及其入参 |
-    | `ok`/`app` 全 0、`off>0` | 两条路**被额度/风控挡掉** | 外因:等 / 换会话,别改代码 |
-    | `ok`/`app` 全 0、`off=0`,**但 `app_fail`/`app_blocked` > 0** | 也是**被挡**(App 路真去问过 ⇒ 窗口非空) | 同上:**等**,别改代码 |
-    | `ok`/`app` 有非 0 | 至少一条路在跑 | 绿(拿不到读数另有原因,看覆盖率那条) |
-
-    ⚠️ **第三行是 2026-10-16 补的**(实测):`off` 只统计"**发出去了**、没被挡、也没拿到
-    列表"那**一种**结局,而**被预算熔断拦下**(我们主动没发)与 `-2041` 都不走那个分支
-    ⇒ 「两条路都被挡」与「窗口坏了」**会撞成同一个形状**,而动作正相反。当天同一件事在
-    相邻两轮里被判成两种相反动作(`off=0` 那轮说"改代码"、`off=1` 那轮说"等")。
-    可用判据:`app_fail`/`app_blocked` 只在"号在 App 窗口里、真的决定去问它"时才 +1。
-
-    ⇒ **一轮就能判**,不必等三天。判据是「**调用过没有**」,不是「调用成没成」。
-    """
-    #: ★★ **判定搬去了 `_weread_list_family`**(2026-10-15):原来这里还有**第二份**判据
-    #: 与第二套文案,而它与 `check_read_num_coverage` 那段写死的文案**互相矛盾** ——
-    #: 一行说「该等」、一行说「去模拟器重登」。**判据与文案都只许有一份。**
-    name = "公众号·阅读数列表轮转"
-    family, shape, action = _weread_list_family(db, rounds=max(int(rounds), 5))
-    if family == "unknown":
-        return [{"name": name, "level": YELLOW,
-                 "detail": f"{shape}(格式变了?那就等于这个指标瞎了)"}]
-    if family in ("running", "window"):
-        return [{"name": name, "level": GREEN if family == "running" else RED,
-                 "detail": f"{shape} ⇒ {action}"}]
-    #: ★ token/身份档失效(2026-10-22):**不要**再附「断了多久、动作是等」那段 ——
-    #: 那不是额度,等不会好;附上去就把人引向"继续等"。
-    if family == "auth":
-        return [{"name": name, "level": RED, "detail": f"{shape} ⇒ {action}"}]
-    #: ★ 「断了多久 / 自愈过几次」只加在**被挡**那一支 —— 那是唯一「只需等」的家族;
-    #: 窗口坏了时说这句是误导(见 `_weread_downtime_note`)。
-    note = _weread_downtime_note(db)
-    extra = f";{note}" if note else ""
-    return [{"name": name, "level": RED, "detail": f"{shape} ⇒ {action}{extra}"}]
-
-
 def collect_sections(db: Session, settings: Settings | None = None) -> list[tuple[str, list[HealthRow]]]:
     """跑完三层检查,返回 [(小标题, 结果列表)]。**只读**。调用方负责渲染/推送。
 
@@ -1659,8 +1394,7 @@ def collect_sections(db: Session, settings: Settings | None = None) -> list[tupl
             ("凭证(Cookie 在不在 / 源活不活)",
              check_credentials(db, settings) + check_list_sources(db)),
             ("产出(最近几次真跑出来的东西)",
-             check_chains(db, settings=settings) + check_read_num_coverage(db)
-             + check_weread_list_rotation(db)
+             check_chains(db, settings=settings) + check_readership(db)
              #: ★ **低频作业的连续失败**(2026-11-23):`check_collect_failures` 要求
              #: 24h 内失败 ≥3 次,每天一轮的作业**永远凑不满** ⇒ `pan_self_check`
              #: 连续 9 天 failed 却零告警。判据见 `chain_streaks`。

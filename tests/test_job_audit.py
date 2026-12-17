@@ -249,7 +249,7 @@ def test_report_uses_explicit_settings_for_schedule_and_role(
     settings.scheduler_role = "wechat"
     other = settings.model_copy(update={"scheduler_role": "hotspot", "douhot_window_cron": "7 12 * * *"})
     for name in ("check_dependencies", "check_leaked_browsers", "check_credentials", "check_list_sources",
-                 "check_chains", "check_read_num_coverage", "check_weread_list_rotation", "check_streak_failures"):
+                 "check_chains", "check_readership", "check_streak_failures"):
         monkeypatch.setattr(chain_health, name, lambda *args, **kwargs: [])
     results = chain_health.collect_sections(db, other)
     assert "预期 28 个作业" in results[-1][1][0]["detail"]

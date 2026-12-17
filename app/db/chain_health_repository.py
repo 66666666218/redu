@@ -9,7 +9,7 @@ from sqlalchemy import Select, case, func, literal, select, union_all
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.db.models import RunRecord
+from app.db.models import RunRecord, WechatArticle
 
 
 class ChainReadError(RuntimeError):
@@ -89,3 +89,15 @@ def recent_runs(db: Session, kinds: Sequence[str], limit: int = 5) -> dict[str, 
     except (SQLAlchemyError, TypeError, ValueError) as exc:
         raise ChainReadError("读取业务链运行记录失败") from exc
     return result
+
+
+def article_coverage(db: Session, since: datetime) -> tuple[int, int]:
+    """同一批文章的总数和正读数篇数，避免两次计数之间有文章入库。"""
+    a = WechatArticle
+    stmt = select(func.count(a.id), func.count(case((a.read_num > 0, 1)))).where(a.created_at >= since)
+    try:
+        with db.connection().execute(stmt) as rows:
+            total, measured = rows.one()
+            return total, measured
+    except (SQLAlchemyError, TypeError, ValueError) as exc:
+        raise ChainReadError("读取文章覆盖率失败") from exc
