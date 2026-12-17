@@ -5,11 +5,11 @@ from collections.abc import Iterator
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Row, Select, select
+from sqlalchemy import Row, Select, func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.db.models import PushLedger
+from app.db.models import PushLedger, WechatArticle
 
 
 class LedgerWriteError(RuntimeError):
@@ -72,3 +72,39 @@ def item_metric_rows(session: Session, user_id: int, sections: tuple[str, ...],
     r = PushLedger
     stmt = _recent(user_id, sections, since, r.item_key, r.title, r.url, r.id, r.metrics)
     return _read(session, stmt.order_by(r.pushed_at, r.id))
+
+
+def _window(user_id: int, since: datetime, until: datetime, *columns: Any) -> Select:
+    r = PushLedger
+    return select(*columns).where(r.user_id == user_id, r.pushed_at >= since, r.pushed_at < until)
+
+
+def board_counts(session: Session, user_id: int, since: datetime, until: datetime) -> dict[str, int]:
+    section = PushLedger.section
+    stmt = _window(user_id, since, until, section, func.count()).where(section != "").group_by(section)
+    return {name: count for name, count in _read(session, stmt)}
+
+
+def digest_rows(session: Session, user_id: int, section: str,
+                since: datetime, until: datetime) -> Iterator[Row[Any]]:
+    r = PushLedger
+    stmt = _window(user_id, since, until, r.id, r.item_key, r.title, r.url, r.pan_url, r.src_pan_url,
+                   r.pan_type, r.author, r.metrics, r.pushed_at)
+    return _read(session, stmt.where(r.section == section).order_by(r.pushed_at, r.id))
+
+
+def summary_rows(session: Session, user_id: int, since: datetime, until: datetime) -> Iterator[Row[Any]]:
+    r = PushLedger
+    stmt = _window(user_id, since, until, r.section, r.pan_id, r.pan_url, r.title,
+                   r.item_key, r.pan_type, r.url, r.pushed_at)
+    return _read(session, stmt.order_by(r.pushed_at, r.id))
+
+
+def article_links(session: Session, user_id: int, ids: list[int]) -> dict[int, str]:
+    """限制每次 IN 的长度；只读本用户的文章编号和链接文本。"""
+    a = WechatArticle
+    result: dict[int, str] = {}
+    for start in range(0, len(ids), 400):
+        stmt = select(a.id, a.pan_urls).where(a.user_id == user_id, a.id.in_(ids[start:start + 400]))
+        result.update((key, raw or "") for key, raw in _read(session, stmt))
+    return result
