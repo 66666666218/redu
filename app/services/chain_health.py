@@ -23,12 +23,12 @@ from datetime import datetime, timedelta
 
 from sqlalchemy.orm import Session
 
+from app.services.chain_report import GREEN, RED, YELLOW, HealthRow, liveness_rows, render
 from app.utils import get_logger, winproc
 from config.settings import Settings
 
 logger = get_logger(__name__)
 
-GREEN, YELLOW, RED = "🟢", "🟡", "🔴"
 
 # 每条链:`(名称, 运行记录 kind, 期望产出的字段, 说明, 侧)`
 # 「期望产出字段」取运行记录 detail 里的 `key=数字`;`None` = 该链没有产出计数
@@ -1641,82 +1641,17 @@ def check_streak_failures(db, min_streak: int = 2, max_runs_24h: int = 3) -> lis
     return out
 
 
-def render(sections: list[tuple[str, list[dict]]]) -> str:
-    lines: list[str] = [f"🔗 链路全检(只读 · {datetime.now():%m-%d %H:%M})", ""]
-    for title, rows in sections:
-        lines.append(f"【{title}】")
-        for r in rows:
-            lines.append(f"  {r['level']} {r['name']} —— {r['detail']}")
-        lines.append("")
-    bad = [r for _t, rs in sections for r in rs if r["level"] == RED]
-    warn = [r for _t, rs in sections for r in rs if r["level"] == YELLOW]
-    lines.append(f"小结:🔴 {len(bad)} · 🟡 {len(warn)} · "
-                 f"🟢 {sum(len(rs) for _t, rs in sections) - len(bad) - len(warn)}")
-    if bad:
-        lines.append("先修红的:" + "、".join(r["name"] for r in bad))
-    return chr(10).join(lines)
-
-
-def check_job_liveness(db: Session, settings: Settings | None = None) -> list[dict]:
-    """⑤ 按本实例应运行的作业核对真实心跳。
-
-    ⚠️ **为什么必须加这一条**:2026-10-07 实测,公众号监听轮**从 10-06 20:02 起 30 小时
-    一轮没跑**(应用全程在线、别的作业照跑),而**没有任何一处告警** ——
-    唯一的守卫 `scripts/job_liveness.py` ①**只有人手动跑** ②它把
-    `hour='4,8,14,20'` 这种多定点判成"算不出间隔"直接放过,**监听作业恰好被排除在外**。
-    代价是"阅读数又断了"要靠用户来问。⇒ 判活逻辑已提到 `app.services.job_liveness`
-    (服务层,脚本只能是薄壳),并且**接进每天这份体检**。
-
-    分级:`从没执行过` 报红(注册了就该跑);`间隔远超预期` 超过期望 6 倍报红,否则黄
-    (留出"晚一轮"的余地 —— 告警变噪音就没人看了)。
-    """
-    from app.services.job_intervals import format_gap
-    from app.services.job_liveness import STALE_FACTOR, audit
+def check_job_liveness(db: Session, settings: Settings | None = None) -> list[HealthRow]:
+    """根据本实例排期核对实际心跳。单项失败仍出报告，不暴露数据库异常原文。"""
+    from app.services.job_liveness import audit
 
     try:
-        r = audit(db, settings=settings)
-    except Exception as exc:  # noqa: BLE001 - 隔离单项体检故障，报告仅展示异常类别
+        report = audit(db, settings=settings)
+    except Exception as exc:  # noqa: BLE001 - 隔离单项体检故障
         logger.error("作业落实性对账失败（%s）", type(exc).__name__)
         return [{"name": "作业落实性", "level": YELLOW,
                  "detail": f"对账本身失败（{type(exc).__name__}），请检查调度配置与心跳表"}]
-
-    n_jobs = len(r["jobs"])
-    if r["baseline"] is None:
-        # 心跳机制刚上线/新库:没有基线时"没记录"分不出真假,别报红(那会是一次假问题)
-        return [{"name": "作业落实性", "level": YELLOW,
-                 "detail": f"本实例预期 {n_jobs} 个作业，尚无执行基线，请核对调度器是否已启动"}]
-
-    # **最慢的几个作业** —— 排期错峰时要的是"谁真的占着库",不是"谁看着重"。
-    # ⚠️ 这条在 2026-10-07 加时长采集之前**根本量不出来**(全仓没有作业时长,
-    # 见 `RunRecord.finished_at` 的说明),当时只能靠时刻聚类猜。
-    slow = sorted(((b.last_duration_ms, jid) for jid, b in r["beats"].items()
-                   if getattr(b, "last_duration_ms", None)),
-                  reverse=True)[:3]
-    slow_txt = "" if not slow else "。耗时最慢的作业为 " + "、".join(f"{jid} {ms / 1000:.1f}s" for ms, jid in slow)
-
-    if not r["never"] and not r["stale"] and not r["unchecked"]:
-        waiting = len(r["not_yet"])
-        return [{"name": "作业落实性", "level": GREEN,
-                 "detail": f"本实例预期 {n_jobs} 个作业，{n_jobs - waiting} 个已有执行记录，"
-                           f"{waiting} 个未到首次触发时间，未发现超期{slow_txt}"}]
-
-    items: list[dict] = []
-    if slow_txt:
-        items.append({"name": "作业落实性", "level": GREEN, "detail": slow_txt.lstrip("。")})
-    if r["never"]:
-        items.append({"name": "作业落实性", "level": RED,
-                      "detail": f"**已到期但没有执行记录**（{len(r['never'])} 个）"
-                                f"{'、'.join(r['never'])}。请核对作业注册、调度进程和心跳写入"})
-    if r["unchecked"]:
-        items.append({"name": "作业落实性", "level": YELLOW,
-                      "detail": f"{'、'.join(r['unchecked'])} 有执行记录，无法确定每周最大空档，未判断超期"})
-    for s in r["stale"]:
-        level = RED if s["over_s"] > s["expect_s"] * STALE_FACTOR * 2 else YELLOW
-        items.append({"name": "作业落实性", "level": level,
-                      "detail": f"**{s['job_id']}** 已 {format_gap(s['over_s'])} 没跑，"
-                                f"期望最大空档 {format_gap(s['expect_s'])}，超过 {STALE_FACTOR} 倍告警。"
-                                f"上次执行于 {s['last_run_at']:%m-%d %H:%M}"})
-    return items
+    return liveness_rows(report)
 
 
 #: 阅读数断供时**该做什么** —— 按「家族」分开写,别再合成一句话。
@@ -1982,7 +1917,7 @@ def check_weread_list_rotation(db, rounds: int = 3) -> list[dict]:
     return [{"name": name, "level": RED, "detail": f"{shape} ⇒ {action}{extra}"}]
 
 
-def collect_sections(db: Session, settings: Settings | None = None) -> list[tuple[str, list[dict]]]:
+def collect_sections(db: Session, settings: Settings | None = None) -> list[tuple[str, list[HealthRow]]]:
     """跑完三层检查,返回 [(小标题, 结果列表)]。**只读**。调用方负责渲染/推送。
 
     ⚠️ ② 凭证层**不只是列 Cookie**,还有 `check_list_sources`(逐个列表源验活)——

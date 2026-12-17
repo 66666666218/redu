@@ -24,6 +24,8 @@ _MODULES = (
 )
 TARGETS = (
     *(f"tests/test_{name}.py" for name in _MODULES),
+    "tests/test_chain_health.py::test_render_counts_and_names_the_red_ones",
+    "tests/test_chain_health.py::test_render_without_red_omits_the_fix_line",
     "tests/test_wechat_monitor.py::test_admin_health_reports_transfer_coverage",
 )
 

@@ -127,6 +127,8 @@ WeRSS(容器,成熟实现,含free_publish降级)
 
 `chain_health.collect_sections` 将同一份实例配置传给业务链检查和作业心跳检查，显式传入的角色与自定义 Cron 优先。`check_chains` 先按 `role_scope` 的板块映射确定归属。独立作业沿用 `CHAINS` 第五列的公众号侧视角，`remote` 表示热点侧，省略或 `local` 表示公众号侧。分体部署只查询本侧运行记录，单机 `all` 查询全部。
 
+`chain_health.check_job_liveness` 只负责调用对账并隔离异常。`chain_report` 将同一份 `AuditReport` 转成 `name / level / detail` 报告行，按章节顺序渲染、计数并列出红项。最慢三项是最近一次执行的耗时排名，不是 `--slow` 的超阈值清单；健康时并入摘要，有告警时单列，不为展示重新查询。原 `chain_health.render` 入口保留。
+
 截至 2026-12-15，完整清单 64 项，公众号侧独有 36 项，热点侧独有 16 项，两侧共用 12 项。下表列出主要作业。
 
 | 作业 | 频率 | 职责 |

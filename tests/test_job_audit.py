@@ -176,6 +176,30 @@ def test_audit_keeps_pending_and_finished_jobs_separate(db: Session, monkeypatch
     assert "1 个已有执行记录" in item["detail"] and "1 个未到首次触发时间" in item["detail"]
 
 
+def test_liveness_report_orders_alerts_and_keeps_only_three_durations(db: Session) -> None:
+    from app.db.heartbeat_repository import HeartbeatSnapshot
+    from app.services.chain_report import liveness_rows
+
+    now = datetime(2026, 12, 14, 12)
+    report = job_liveness.audit(db, now=now)
+    report["baseline"] = now - timedelta(days=1)
+    report["beats"] = {name: HeartbeatSnapshot(name, now, 1, 0, now, ms)
+                       for name, ms in (("alpha", 1500), ("beta", 3500), ("gamma", 3200), ("delta", 900))}
+    report["never"] = ["missing"]
+    report["unchecked"] = ["monthly"]
+    report["stale"] = [{"job_id": "overdue", "expect_s": 60, "over_s": 361,
+                         "last_run_at": now - timedelta(seconds=361)}]
+    rows = liveness_rows(report)
+    assert [row["level"] for row in rows] == [chain_health.GREEN, chain_health.RED,
+                                             chain_health.YELLOW, chain_health.RED]
+    assert rows[0]["detail"] == "耗时最慢的作业为 beta 3.5s、gamma 3.2s、alpha 1.5s"
+    assert "missing" in rows[1]["detail"] and "monthly" in rows[2]["detail"]
+    assert "overdue" in rows[3]["detail"] and "6分钟1秒" in rows[3]["detail"]
+    report["never"], report["unchecked"], report["stale"] = [], [], []
+    healthy = liveness_rows(report)
+    assert len(healthy) == 1 and healthy[0]["detail"].endswith("未发现超期。" + rows[0]["detail"])
+
+
 def test_mysql_audit_starts_read_only_transaction_and_closes_on_failure() -> None:
     from app.db.readonly import read_only_connection
 
