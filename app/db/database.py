@@ -15,7 +15,7 @@ from typing import Any
 from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
-from app.db import pool_monitor
+from app.db import pool_monitor, query_monitor
 from app.db.sqlite_watchdog import WriteSampler, install
 from app.db.sqlite_watchdog import is_busy as _sqlite_busy
 from app.utils import get_logger
@@ -156,6 +156,8 @@ def _create_configured_engine(settings: Settings) -> Engine:
         options["connect_args"] = {"timeout": 30}
     engine = create_engine(url, **options)
     try:
+        # 先停止 SQL 计时，再由写锁监测采集调用栈或输出诊断。
+        query_monitor.install(engine, threshold_ms=settings.db_slow_sql_ms)
         if sqlite:
             event.listen(engine, "connect", _sqlite_pragma)
             _install_write_tx_watchdog(engine)

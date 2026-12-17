@@ -10,7 +10,8 @@ import pytest
 # 新增文件前先确认没有真实采集、外发、外部数据库或现场数据依赖。
 _MODULES = (
     "quality_gate", "ci_workflows",
-    "database_startup", "pool_monitor", "sqlite_sampler", "db_migrate", "schema_migrations", "db_tx", "db_write_tx_watchdog",
+    "database_startup", "pool_monitor", "query_monitor", "sqlite_sampler",
+    "db_migrate", "schema_migrations", "db_tx", "db_write_tx_watchdog",
     "dashboard_queries", "watch_history", "watch_reports", "trend_queries", "platform", "repository",
     "keyword_agent", "baidu_cross", "early_agent", "agent_learning", "agent_learning_settlement_label",
     "feishu", "push_results", "push_timeline", "timeline_claim", "push_task_history", "maintenance",
