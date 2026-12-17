@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import create_engine, select
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.db.database import Base
 from app.db import models  # noqa: F401
@@ -249,7 +249,7 @@ def test_cron_field_count_violation_falls_back() -> None:
     assert _fire_weekday("0 9 * * 1", default) == 0      # 合法 5 段 → 不被破坏(周一)
 
 
-def test_wechat_collect_tick_handles_wechat_section(monkeypatch, session) -> None:
+def test_wechat_collect_tick_handles_wechat_section(monkeypatch: pytest.MonkeyPatch, session: Session) -> None:
     """公众号监听独立作业:collect_tick 跳过 wechat(不阻塞其它板块);专用 tick 处理并标记。"""
     _patch_session(monkeypatch, session)
     _add_user(session, 7)
@@ -258,7 +258,15 @@ def test_wechat_collect_tick_handles_wechat_section(monkeypatch, session) -> Non
     monkeypatch.setattr(wechat_monitor, "run_full_sync_if_pending", lambda *a: {"status": "disabled"})
     monkeypatch.setattr("app.services.focus_alert.run_focus_alert", lambda *a: None)
 
-    scheduler.collect_tick(settings=_role_all())
+    # 百度无需 Cookie，不能让普通 tick 走默认的真实采集器。保留两个入口，验证确实只分派前者。
+    calls: list[str] = []
+    monkeypatch.setattr(scheduler, "_runners", lambda: {
+        "baidu": lambda *_: calls.append("baidu"),
+        "wechat": lambda *_: calls.append("wechat"),
+    })
+    monkeypatch.setattr(scheduler, "_notify_collected", lambda *_: None)
+    assert scheduler.collect_tick(settings=_role_all())["ok"] == 1
+    assert calls == ["baidu"]
     row = svc.get_or_create(session, 7, "wechat")
     assert row.last_run_at is None  # collect_tick 已跳过 wechat,未标记
 

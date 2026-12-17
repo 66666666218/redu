@@ -796,6 +796,10 @@ python scripts/wemp_cred.py --check          # 以后想确认还能不能用
 > ① 用例显式传入的 `scheduler_role`(那是**测试意图**,不是污染);
 > ② `.env` 文件里的值 —— conftest 只治环境变量,`.env` 仍由 `get_settings()` 读
 > (不少用例就是按它写的)。
+>
+> 测调度分派时要同时替换普通 `collect_tick` 的 `_runners` 与通知出口，不能只替换公众号监听。
+> 即使没有配置任何账号，百度板块也会进入采集和重试。`test_wechat_collect_tick_handles_wechat_section`
+> 分别断言普通轮只运行百度替身、公众号由专用轮领取，不能用“断网后捕获异常”代替本地替身。
 
 **历史残留**:远程库里的 249 条 `xianyu failed` 与 `FeishuAlert(title='xianyu')` 行,
 部署后**不会再被重试/告警**,不清理也不影响;要清需单独确认(涉及 DELETE)。
