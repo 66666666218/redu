@@ -39,6 +39,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db import push_ledger_repository as repository
+from app.services.push_ledger_history import decode_metrics, load_history
 from app.services.push_ledger_items import (
     _TITLE_KEYS, _first, _has_src_key, _key_of, _norm_item, _pan_id_of, _pan_of, pan_key,
 )
@@ -202,18 +203,7 @@ def recent_keys(session: Session, user_id: int, section: str,
 
     `sections` 非空时按**那一组板块**查(见 `group_of`:同群的板块要共用一道闸)。
     """
-    if session is None or hours <= 0:
-        return set()
-    from sqlalchemy import select
-
-    from app.db.models import PushLedger
-
-    scope = tuple(sections or (section,))
-    cutoff = datetime.now() - timedelta(hours=float(hours))
-    return set(session.scalars(select(PushLedger.item_key).where(
-        PushLedger.user_id == user_id,
-        PushLedger.section.in_(scope),
-        PushLedger.pushed_at >= cutoff)).all())
+    return load_history(session, user_id, sections or (section,), now=datetime.now(), hours=hours).keys
 
 
 def recent_pan_map(session: Session, user_id: int, section: str,
@@ -232,32 +222,8 @@ def recent_pan_map(session: Session, user_id: int, section: str,
     (带上标题判据,不会重演 282 行误伤)。
     ⚠️ 库里存的是**原串**,这里逐条过 `pan_key()` 归一(管道/末尾斜杠/渠道参数)。
     """
-    if session is None or hours <= 0:
-        return set(), {}
-    from sqlalchemy import select
-
-    from app.db.models import PushLedger
-
-    scope = tuple(sections or (section,))
-    cutoff = datetime.now() - timedelta(hours=float(hours))
-    rows = session.execute(select(PushLedger.pan_id, PushLedger.pan_url,
-                                  PushLedger.title).where(
-        PushLedger.user_id == user_id,
-        PushLedger.section.in_(scope),
-        PushLedger.pushed_at >= cutoff)).all()
-    srcs: set[str] = set()
-    my_to_title: dict[str, str] = {}
-    for pan_id, pan_url, title in rows:
-        myk = pan_key(pan_url or "")
-        if myk:
-            #: 同一我方链多行时,**后写的覆盖** = 最近一次那行的标题(与本函数语义一致)
-            my_to_title[myk] = (title or "")
-        #: 身份 = `pan_id`(源链优先),存量行/非公众号链回落到 `pan_url`。
-        #: ⚠️ **一律入 `srcs`**:它就是"这份资源的身份",命中即挡。
-        key = (pan_id or "").strip() or myk
-        if key:
-            srcs.add(key)
-    return srcs, my_to_title
+    history = load_history(session, user_id, sections or (section,), now=datetime.now(), pan_hours=hours)
+    return history.pan_ids, history.titles
 
 
 def recent_pan_keys(session: Session, user_id: int, section: str,
@@ -283,34 +249,16 @@ def last_pan_hot(session: Session, user_id: int, section: str, hours: float,
 
     盘链闸判的是「**同一份资源**」⇒ 基准必须按**同一份资源**取(见 `pan_key`)。
     """
-    if session is None or hours <= 0 or hot_of is None:
+    if hot_of is None:
         return {}
-    from sqlalchemy import select
-
-    from app.db.models import PushLedger
-
-    scope = tuple(sections or (section,))
-    cutoff = datetime.now() - timedelta(hours=float(hours))
-    rows = session.scalars(select(PushLedger).where(
-        PushLedger.user_id == user_id,
-        PushLedger.section.in_(scope),
-        PushLedger.pushed_at >= cutoff,
-    ).order_by(PushLedger.pushed_at.asc(), PushLedger.id.asc())).all()
+    history = load_history(session, user_id, sections or (section,), now=datetime.now(),
+                           pan_hours=hours, metrics=True)
     out: dict[str, float] = {}
-    for r in rows:                 # 升序遍历 ⇒ 后写的覆盖 = **最近一次**那条
-        #: 身份与 `recent_pan_map` 同一把尺子:`pan_id`(源链优先),存量行回落 `pan_url`。
-        k = (r.pan_id or "").strip() or pan_key(r.pan_url or "")
-        if not k:
-            continue
+    for key, raw in history.by_pan.items():
         try:
-            m = json.loads(r.metrics or "{}")
-        except ValueError:
-            m = {}
-        if not isinstance(m, dict):
-            continue
-        try:
-            out[k] = _num(hot_of({"metrics": m, **m}))
-        except Exception:  # noqa: BLE001 - 单行算不出来就跳过(基准缺失 = 挡,与下面同一口径)
+            values = decode_metrics(raw)
+            out[key] = _num(hot_of({"metrics": values, **values}))
+        except Exception:  # 单条指标不可用，不退回更早的热度。
             continue
     return out
 
@@ -447,27 +395,10 @@ def last_metrics(session: Session, user_id: int, section: str,
     """
     if session is None or hours <= 0:
         return {}
-    from sqlalchemy import select
-
-    from app.db.models import PushLedger
-
-    scope = tuple(sections or (section,))
     cutoff = datetime.now() - timedelta(hours=float(hours))
-    rows = session.scalars(select(PushLedger).where(
-        PushLedger.user_id == user_id,
-        PushLedger.section.in_(scope),
-        PushLedger.pushed_at >= cutoff,
-    ).order_by(PushLedger.pushed_at.asc(), PushLedger.id.asc())).all()
-    out: dict[str, dict] = {}
-    for r in rows:                     # 升序遍历 ⇒ 后写的覆盖 = **最近一次**那条
-        key = r.item_key or r.title or r.url or f"#{r.id}"
-        try:
-            m = json.loads(r.metrics or "{}")
-        except ValueError:
-            m = {}
-        if isinstance(m, dict):
-            out[key] = m
-    return out
+    rows = repository.item_metric_rows(session, user_id, sections or (section,), cutoff)
+    latest = {r.item_key or r.title or r.url or f"#{r.id}": r.metrics for r in rows}
+    return {key: decode_metrics(raw) for key, raw in latest.items()}
 
 
 def _num(v) -> float:
@@ -678,39 +609,12 @@ def drop_recent(session: Session, user_id: int, section: str, items: list[dict],
     scope: tuple[str, ...] = (section,)
     if by_group and settings is not None:
         scope = group_of(settings, section) or (section,)
-    #: ⚠️ **`session=None` 不等于"什么都不能判"**:同一批内部的盘链重复不依赖库。
-    seen: set[str] = set()
-    seen_pan: set[str] = set()          #: 源链身份(命中即挡,零误伤)
-    seen_my: dict[str, str] = {}        #: 我方链身份 → 上次推它时的标题
-    if session is not None:
-        if float(hours) > 0:
-            seen = recent_keys(session, user_id, section, float(hours), sections=scope)
-        if float(pan_hours or 0) > 0:
-            seen_pan, seen_my = recent_pan_map(session, user_id, section,
-                                               float(pan_hours), sections=scope)
-    if float(hours) <= 0:
-        seen = set()               #: 内容去重关掉时,库里那份也不该生效
-    #: ★★ **重复但"流量好"的仍要推**(2026-11-05 用户:「如果是重复的资源但是流量好也需要推出来」)。
-    #: 只看时间窗会误杀"同一资源突然爆了"——那正是客户最想知道的。
-    #: `hot_of(item)` 由各板块给(点赞/转发/同资源内容数…),`hot_min` 为门槛;
-    #: 命中就**放行**并打标记,卡片上可以标 🔥 复推。
+    use_metrics = hot_rise_only and hot_of is not None and float(hot_min or 0) > 0
+    history = load_history(session, user_id, scope, now=datetime.now(), hours=float(hours),
+                           pan_hours=float(pan_hours or 0), metrics=use_metrics, in_batch=in_batch)
+    seen, seen_pan, seen_my = history.keys, history.pan_ids, history.titles
     kept: list[dict] = []
     _batch_pans: set[str] = set()
-    #: `hot_rise_only` 的比较基准:窗口内该条目**上一次**推出去时的热度。
-    #: 只在需要时才查(默认路径不付这份开销)。
-    prev_metrics: dict[str, dict] = {}
-    prev_hot_by_pan: dict[str, float] = {}
-    if hot_rise_only and hot_of is not None and session is not None:
-        #: 取**两个窗口里更长的那个** —— 盘链闸(默认 72h)比内容闸(默认 24h)长,
-        #: 若按 24h 查基准,会出现"盘链判它是重复的、却查不到它上次的热度"⇒ 退回放行。
-        _win = max(float(pan_hours or 0), float(hours or 0)) or 24.0
-        prev_metrics = last_metrics(session, user_id, section, _win, sections=scope)
-        #: ★★ 2026-11-19:**按盘链也要有基准**。实测公众号那条链上,同一份资源被
-        #: 不同号各发一遍 ⇒ 每次的 `item_key` 都不一样(`art{id}`) ⇒ 按内容取基准
-        #: 永远查不到"上次同一份资源的热度",于是盘链闸一挡、判定就走到"没法证明涨了"
-        #: ⇒ 每小时重复进一次。盘链闸本来判的就是「**同一份资源**」,基准也必须按盘链取。
-        prev_hot_by_pan = last_pan_hot(session, user_id, section, _win,
-                                       sections=scope, hot_of=hot_of)
     #: 我方链那一档的批内记录:身份 → 本批第一次推它时的标题(判据同 `seen_my`)
     _batch_my: dict[str, str] = {}
     #: ★★ **死链闸**的快照(2026-12-01)。一次取、逐条判 —— 与 `search_resources`
@@ -791,16 +695,9 @@ def drop_recent(session: Session, user_id: int, section: str, items: list[dict],
                     #: ★ **只认"涨了"**:绝对值再高,只要没超过上次记的那个数,就还是同一条。
                     #: 比较基准也过**同一个 `hot_of`** —— 把上次的 metrics 包成 item 形状喂进去,
                     #: 两种取法(读 `it["metrics"]` / 读摊平字段)都能对上,口径不会各飘各的。
-                    prev = prev_metrics.get(key) or {}
+                    raw = history.by_item.get(key) if dup_item else history.by_pan.get(pk)
+                    prev = decode_metrics(raw)
                     prev_hot = _num(hot_of({"metrics": prev, **prev})) if prev else 0
-                    #: ★★ 2026-11-19:本次是**盘链闸**挡下来的 ⇒ 基准也要取**同一份资源**
-                    #: 上次的热度(按 `pan_key`)。按 item_key 取会让"同一资源换了篇文章"
-                    #: 永远拿不到基准(见 `last_pan_hot` 头注)。
-                    #: ⚠️ **`dup_item` 优先**:同一条内容再推一遍时,基准就取它**自己**
-                    #: 上次的热度(即使那行没记盘链)。只有"内容没推过、但这份资源推过"
-                    #: 时才退到按盘链取基准 —— 别让后者盖掉前者。
-                    if dup_pan and pk and not dup_item:
-                        prev_hot = prev_hot_by_pan.get(pk, 0.0)
                     #: ★★ 2026-11-19:**涨多少也得有下限**。实测"涨了"的重复里
                     #: bilibili 99 次涨幅 <10%(播放 99893→100194 这种平台自然波动)、
                     #: 贴吧 32 次一次都没超 50% —— 它们不是"资源火了",是**同一条又来了一遍**。
