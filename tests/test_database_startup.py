@@ -4,7 +4,6 @@ from __future__ import annotations
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -12,12 +11,14 @@ from sqlalchemy import Engine, create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.db import database
+from config.settings import Settings
 
 
 @pytest.fixture
 def url(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     uri = f"sqlite:///{tmp_path / 'startup.db'}"
-    monkeypatch.setattr(database, "get_settings", lambda: SimpleNamespace(database_url=uri))
+    settings = Settings(_env_file=None, database_url=uri)
+    monkeypatch.setattr(database, "get_settings", lambda: settings)
     monkeypatch.setattr(database, "_engine", None)
     monkeypatch.setattr(database, "_SessionLocal", None)
     return uri

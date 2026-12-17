@@ -453,10 +453,10 @@ def test_内存sqlite建引擎不炸(monkeypatch) -> None:
     实测:测试/临时部署用内存库时 `init_db()` 连建表都做不到(服务起不来)。
     """
     import app.db.database as d
+    from config.settings import Settings
 
     monkeypatch.setattr(d, "_engine", None)
-    monkeypatch.setattr(d, "get_settings",
-                        lambda: type("S", (), {"database_url": "sqlite://"})())
+    monkeypatch.setattr(d, "get_settings", lambda: Settings(_env_file=None, database_url="sqlite://"))
     try:
         assert d.get_engine() is not None
     finally:

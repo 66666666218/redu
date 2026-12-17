@@ -15,10 +15,11 @@ from typing import Any
 from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
+from app.db import pool_monitor
 from app.db.sqlite_watchdog import WriteSampler, install
 from app.db.sqlite_watchdog import is_busy as _sqlite_busy
 from app.utils import get_logger
-from config.settings import get_settings
+from config.settings import Settings, get_settings
 
 logger = get_logger(__name__)
 
@@ -138,8 +139,9 @@ def _sqlite_pragma(dbapi_conn: sqlite3.Connection, _record: object) -> None:
         cur.close()
 
 
-def _create_configured_engine(url: str) -> Engine:
+def _create_configured_engine(settings: Settings) -> Engine:
     """引擎配置完成前保持私有，避免首次并发取连接时绕过 SQLite 初始化。"""
+    url = settings.database_url
     options: dict[str, Any] = {
         "pool_pre_ping": True,
         "pool_recycle": 3600,
@@ -157,6 +159,8 @@ def _create_configured_engine(url: str) -> Engine:
         if sqlite:
             event.listen(engine, "connect", _sqlite_pragma)
             _install_write_tx_watchdog(engine)
+        pool_monitor.install(engine, max_overflow=options.get("max_overflow", 0),
+                             warn_percent=settings.db_pool_warn_percent, hold_ms=settings.db_pool_hold_warn_ms)
         return engine
     except Exception:
         engine.dispose()
@@ -169,7 +173,7 @@ def get_engine() -> Engine:
     if _engine is None:
         with _init_lock:
             if _engine is None:
-                _engine = _create_configured_engine(get_settings().database_url)
+                _engine = _create_configured_engine(get_settings())
     return _engine
 
 

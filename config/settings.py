@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -2031,6 +2032,9 @@ class Settings(BaseSettings):
     # compose 里因显式注入 DATABASE_URL 而没暴露;一旦漏传该变量就会连向不存在的
     # 主机 `db`,表现为所有接口 OperationalError(注册/登录全 500)且极难定位。
     database_url: str = "mysql+pymysql://redu:redu@mysql:3306/redu?charset=utf8mb4"
+    # 按进程统计有界池；0 分别关闭占用率与连接归还时的长持有告警。
+    db_pool_warn_percent: int = Field(default=80, ge=0, le=100)
+    db_pool_hold_warn_ms: int = Field(default=30_000, ge=0)
     jwt_secret: str = ""            # 生产必须设置强随机密钥
     jwt_expire_minutes: int = 10080  # 登录有效期(分钟,默认 7 天;勿按秒填——604800 会变成 420 天)
     cookie_encrypt_key: str = ""    # Cookie 加密密钥(Fernet);为空则用 jwt_secret 派生
