@@ -1,3 +1,4 @@
+- [2026-12-17 10:45] CHORE: 区分开发与运行依赖，共用 Python 3.11 版本约束，前端按锁安装并统一镜像构建命令 (Files: .dockerignore, Dockerfile, requirements.txt, requirements-runtime.txt, constraints-py311.txt, frontend/package-lock.json, doc/dev.md, CHANGELOG)
 - [2026-12-17 10:41] FIX: 隔离公众号调度分派测试的普通采集与通知，避免无账号时仍触发百度外连重试 (Files: tests/test_schedule.py, doc/operations.md, CHANGELOG)
 - [2026-12-17 10:35] FIX: 前端构建同时校验入口、锁文件、静态资源和全部产物，拒绝损坏的校验信息及构建期间的源码变更 (Files: scripts/build_frontend.py, tests/test_frontend_build_sync.py, doc/operations.md, CHANGELOG)
 - [2026-12-17 09:49] FIX: SQLite 写事务按需共用采样线程，空闲退出，清理失效连接并限定同库锁诊断 (Files: app/db/database.py, app/db/sqlite_watchdog.py, tests/test_sqlite_sampler.py, doc/architecture.md, CHANGELOG)

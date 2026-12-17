@@ -1,12 +1,12 @@
 # 热点监控平台(多租户 · 前后端分离)
-# 阶段1:构建 Vue3 前端;阶段2:Python 运行时(纯 requests 采集,无需浏览器)
+# 阶段1:构建 Vue3 前端;阶段2:Python 运行时(不安装浏览器)
 
-FROM node:20-slim AS frontend
+FROM node:24-bookworm-slim AS frontend
 WORKDIR /build
 COPY frontend/package*.json ./
-RUN npm install --no-audit --no-fund
+RUN npm ci --include=dev --no-audit --no-fund
 COPY frontend/ ./
-RUN npx vite build --outDir dist
+RUN npm run build -- --outDir dist
 
 FROM python:3.11-slim
 
@@ -15,8 +15,8 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY requirements-runtime.txt constraints-py311.txt ./
+RUN pip install --no-cache-dir -r requirements-runtime.txt -c constraints-py311.txt && pip check
 
 COPY config ./config
 COPY app ./app

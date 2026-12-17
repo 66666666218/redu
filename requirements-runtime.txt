@@ -1,0 +1,44 @@
+# ---- 核心 ----
+requests>=2.31,<3
+# 闲鱼 mtop 传输层:模拟 Chrome TLS/HTTP2 指纹,纯协议下更不易被风控标记(见 doc/dev.md §5.8)
+curl-cffi>=0.16.3
+numpy>=1.26,<2
+APScheduler>=3.10,<4
+pydantic>=2.6,<3
+pydantic-settings>=2.2,<3
+python-dotenv>=1.0
+
+# ---- 监控接口(可选) ----
+fastapi>=0.110
+uvicorn[standard]>=0.29
+# ---- 鉴权 ----
+# 直接用官方 bcrypt,不用 passlib:passlib 1.7.4(2020 年停更)会读 bcrypt.__about__,
+# 该属性在 bcrypt 4.1+ 已移除,导致 bcrypt 5.x 下注册/登录全部 500。
+bcrypt>=4.0,<6
+pyjwt>=2.8
+python-multipart>=0.0.9
+
+# ---- 数据库(MySQL) ----
+sqlalchemy>=2.0
+pymysql>=1.1
+cryptography>=42
+
+# 保留运行时部分按需导入的 Playwright 包；镜像不下载浏览器。
+playwright>=1.42
+qrcode>=7.4  # 闲鱼扫码登录 CLI 的终端二维码渲染
+aiotieba>=4.8  # 贴吧**点赞数**(agree):MediaCrawler 的搜索接口只给回复数,连赞都没有。见 app/services/tieba_metrics.py
+# 小红书**纯协议**的签名库(2026-10-07):算 x-s / x-s-common,直连接口,不再开浏览器。
+# ⚠️ **它在 PyPI 上没有声明许可证**(license: None,法律上默认"保留所有权利")
+#    —— 用户已知情并接受。它哪天停更,照 `doc/小红书纯协议-链路拆解.md` 自己接。
+# 仓库:https://github.com/cloxl/xhshow
+xhshow>=0.2.0
+# 抖音**纯协议**的签名(2026-10-07):`a_bogus` 的算法体逐字移植自 f2(Apache-2.0),
+# 见 `app/services/douyin_sign/NOTICE.md`;它只用 gmssl 一个第三方库(纯 Python 的国密
+# SM3,BSD 许可)。**不装 f2 本身** —— 那是 9MB 的全能下载器,我们只要这 40KB 签名。
+# ⚠️ 搬源码而不 pip 装,是为了**改版时自己修得动**(xhshow 那条链只能等上游,吃过亏)。
+gmssl>=3.2.2,<4
+
+# **繁 → 简**(2026-10-17,用户口径「同一个资源可能有繁体字或者多音字写的」):
+# 资源库匹配的归一化层(`resource_library._to_simplified`)用它。**代码里是可选依赖**
+# (没装就原样返回,不抛)—— 但要让"繁简同名认成一个"真正生效,就得装。
+zhconv>=1.4.3

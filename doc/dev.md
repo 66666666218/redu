@@ -1,7 +1,7 @@
 # 热点追踪与自动化监控系统 — 开发文档
 
-> 版本: v1.0(完善版)　|　最后更新: 2026-08-29
-> 技术栈: Python 3.9+ / requests / NumPy / APScheduler / FastAPI / SQLite(Playwright 仅用于 `scripts/probe_*.py` 抓包探测)
+> 版本: v1.0(完善版)　|　最后更新: 2026-12-17
+> 技术栈: Python 3.11（构建基线） / requests / NumPy / APScheduler / FastAPI / SQLite(Playwright 用于页面回归和部分可选功能)
 
 ---
 
@@ -100,9 +100,9 @@
 
 | 模块 | 技术/工具 | 选型理由 |
 | --- | --- | --- |
-| 开发语言 | Python 3.9+ | 生态丰富,爬虫与数据处理库完善 |
+| 开发语言 | Python 3.11（构建基线） | 生态丰富,爬虫与数据处理库完善 |
 | 网络请求 | requests | 处理常规 API 请求(微博 Ajax、闲鱼 mtop、抖音热点宝) |
-| 自动化浏览器 | Playwright | **仅开发期**:`scripts/probe_*.py` 抓包核验接口是否仍免签名;运行时采集不依赖 |
+| 自动化浏览器 | Playwright | 质量门禁用 Chromium 做页面回归；镜像只保留 Python 包，不安装浏览器 |
 | 数据分析 | NumPy | 线性回归计算斜率,性能高 |
 | 任务调度 | APScheduler | 支持 Cron 表达式,优于内置 `schedule` |
 | 代理 IP | 隧道代理 | 按流量计费、自动轮换,免维护 IP 池 |
@@ -742,7 +742,7 @@ save_run(end, status)
 
 ### 8.1 Docker 容器化
 
-- `Dockerfile`:多阶段——阶段1 构建 Vue3 前端,阶段2 基于 `python:3.11-slim` 安装依赖。采集全部走 HTTP 直连,**不再安装 chromium**(镜像更小、内存占用更低)。
+- `Dockerfile`：Node 24 通过 `npm ci` 按前端锁文件安装，运行项目的 `build` 脚本。Python 3.11 镜像只安装 `requirements-runtime.txt`，不装测试、静态检查工具或 Chromium 浏览器。
 - `docker-compose.yml`:单容器即可运行调度器;可额外暴露 API 端口。
 - 所有外部请求必须走隧道代理,避免服务器 IP 被连坐封禁。
 
@@ -750,8 +750,14 @@ save_run(end, status)
 
 ```bash
 cp .env.example .env     # 填写 Cookie / 代理 / SMTP / 阈值
-pip install -r requirements.txt
+python -m pip install -r requirements.txt -c constraints-py311.txt
+python -m pip check
 ```
+
+`requirements.txt` 是开发入口，包含运行依赖以及 TestClient、测试和检查工具。
+Python 3.11 开发环境和镜像共用 `constraints-py311.txt` 的版本约束，平台差异由环境标记处理。
+换依赖时先修改对应的声明，再用 `uv pip compile requirements.txt --universal --python-version 3.11 --no-annotate -o constraints-py311.txt` 更新；
+只升级某个包可加 `--upgrade-package 包名`。审查约束差异并在全新环境验证。前端锁保留包版本与完整性值，使用 npm 标准源地址，可通过 npm 配置指定镜像。
 
 ### 8.3 运行
 
