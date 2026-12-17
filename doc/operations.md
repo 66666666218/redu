@@ -2,6 +2,14 @@
 
 > 2026-09-09 基于代码路径整理。按「症状 → 原因 → 处理」组织。
 
+## PR 检查与镜像发布（2026-12-17）
+
+- PR 使用 `.github/workflows/quality.yml` 的 `quality-gate`。只读检出，不传递发布凭据。若要阻止未通过的 PR 合并，需在仓库规则中把该项设为必需检查；本地修改工作流不等于已启用分支保护。
+- `main` 推送和手动触发 `build-push-acr` 都在同一工作流中先调用 `quality.yml`。`build` 明确依赖 `quality` 成功。失败、取消或跳过时不要直接补推：核对失败步骤和提交 SHA，修复后重新运行。PR 不触发发布。
+- 依赖安装失败先核对 Python 3.11、Node 24、`constraints-py311.txt` 和 `frontend/package-lock.json`。Linux 机器使用 `python -m playwright install --with-deps chromium` 准备浏览器和系统库。按 `doc/dev.md` §9.1 在隔离环境复现 `python -B -X utf8 scripts/check_quality.py`；门禁不使用真实业务库，也不是全仓测试或生产验收。
+- 只有发布作业的登录步骤引用 `ACR_USERNAME`、`ACR_PASSWORD`。镜像在独立作业从同一版本的源码按锁文件重新构建，不复用 PR 产物。发布后核对镜像 SHA 标签，服务端拉取和切换版本是独立操作。
+- 外部 Actions 固定到提交 SHA，注释标注发布版本；更新时一并检查输入参数与工作流契约。`tests/test_ci_workflows.py` 校验触发方式、依赖关系、门禁命令和权限边界。可额外用 `actionlint` 静态核验两个 YAML。
+
 ## 只读检查查询计划（2026-12-17）
 
 对备份或独立只读库执行。使用数据量有代表性的用户 ID，以下的 `1` 仅为示例。命令没有默认数据库，不读取项目 `.env`，不启动应用或迁移。默认只查询索引元数据并解释 13 条固定 SELECT，覆盖用户仪表盘、四个平台时间窗口、抖音关注历史和三条管理洞察查询。

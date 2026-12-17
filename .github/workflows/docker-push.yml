@@ -1,6 +1,6 @@
 name: build-push-acr
 
-# push 到 main 时,自动构建 Docker 镜像并推送到阿里云 ACR(redu:latest)
+# main 推送或手动发布均须通过同一提交的质量门禁；PR 不进入本工作流。
 # 需在仓库 Settings → Secrets and variables → Actions 配置:
 #   ACR_USERNAME = 你用 docker login 的用户名(如 nick7004151347)
 #   ACR_PASSWORD = 该用户的访问密码
@@ -9,25 +9,36 @@ on:
     branches: [ main ]
   workflow_dispatch: {}
 
+permissions:
+  contents: read
+
 jobs:
+  quality:
+    uses: ./.github/workflows/quality.yml
+
   build:
-    runs-on: ubuntu-latest
+    needs: quality
+    if: ${{ needs.quality.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - name: 检出代码
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: 登录阿里云 ACR
-        uses: docker/login-action@v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: crpi-me8okzjl211xpvun.cn-hangzhou.personal.cr.aliyuncs.com
           username: ${{ secrets.ACR_USERNAME }}
           password: ${{ secrets.ACR_PASSWORD }}
 
       - name: 启用 Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: 构建并推送镜像
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: Dockerfile

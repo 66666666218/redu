@@ -29,9 +29,15 @@
 
 ## 快速开始(开发)
 ```bash
-cp .env.example .env        # 填 JWT_SECRET、DATABASE_URL、SMTP、各 Cookie 等
-pip install -r requirements.txt
-python -m pytest -q
+# Python 3.11 虚拟环境 + Node 24；质量检查不需要 .env 或真实账号
+python -m pip install -r requirements.txt -c constraints-py311.txt
+python -m pip check
+npm ci --prefix frontend --include=dev --no-audit --no-fund
+python -m playwright install chromium
+python -B -X utf8 scripts/check_quality.py
+
+# 仅启动服务时才配置本地环境
+cp .env.example .env        # 填 JWT_SECRET、DATABASE_URL、SMTP 等
 python -m app.main          # 调度模式(采集+预警+定时)
 python -m app.main --api    # API/看板 模式
 ```
@@ -65,7 +71,9 @@ docker compose up -d        # 启动 mysql + redu-api
 4. **角色权限**:`admin`(全部)/`operator`(查/启停/导出,不可删/导入/改配置)可改 `app/admin.py` 的 `PERMS`。
 
 ## GitHub Actions 自动构建 + 推 ACR
-`.github/workflows/docker-push.yml`:`push main` → 构建镜像 → 推 ACR `redu:latest`。
+- PR：`.github/workflows/quality.yml` 运行 `quality-gate`，不登录 ACR、不推镜像。检查范围和本地复现见 `doc/dev.md` §9.1。
+- `main` 推送或手动运行 `.github/workflows/docker-push.yml`：先复用同一提交的质量检查，成功后才登录、构建并推送 ACR 的 `redu:latest` 和提交 SHA 两个标签。推送镜像不代表服务已经部署。
+
 在仓库 `Settings → Secrets → Actions` 配置:
 - `ACR_USERNAME`、`ACR_PASSWORD`(阿里云 ACR 访问凭证)
 
@@ -80,6 +88,6 @@ config/settings.py   配置中心
 app/                 后端(FastAPI:platform=主API, auth/db/admin/services)
 frontend/            Vue3 + Vite 源码(构建后由后端托管)
 scripts/             backup.sh 等
-tests/               单测(290+ 项)
+tests/               单测、接口契约与页面回归（门禁范围见 scripts/quality_tests.py）
 doc/                 dev.md · API.md
 ```
