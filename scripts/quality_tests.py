@@ -20,10 +20,11 @@ _MODULES = (
     "xianyu_market", "schedule_concurrency", "job_heartbeat", "job_liveness", "job_stagger", "job_cron",
     "job_intervals", "job_duration", "job_audit", "heartbeat_writes", "upgrade_checks", "query_plans", "admin_insights",
     "admin_dashboard", "admin_health", "admin_spa", "admin_contract", "frontend_routes", "recruit_channels",
-    "security", "role_scope_single_source",
+    "security", "role_scope_single_source", "chain_runs",
 )
 TARGETS = (
     *(f"tests/test_{name}.py" for name in _MODULES),
+    "tests/test_chain_health.py::Test低频作业连续失败::test_接进了体检报告",
     "tests/test_chain_health.py::test_render_counts_and_names_the_red_ones",
     "tests/test_chain_health.py::test_render_without_red_omits_the_fix_line",
     "tests/test_wechat_monitor.py::test_admin_health_reports_transfer_coverage",
