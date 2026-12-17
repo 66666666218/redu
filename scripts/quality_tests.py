@@ -22,7 +22,7 @@ _MODULES = (
     "admin_dashboard", "admin_health", "admin_spa", "admin_contract", "frontend_routes", "recruit_channels",
     "security", "role_scope_single_source", "chain_runs", "chain_readership", "chain_cli",
     "push_ledger", "ledger_write", "ledger_history", "ledger_dedupe", "douyin_peer_ledger", "wechat_push_ledger",
-    "ledger_digest", "board_digest", "cross_section_report",
+    "ledger_digest", "board_digest", "cross_section_report", "cross_section_note",
 )
 TARGETS = (
     *(f"tests/test_{name}.py" for name in _MODULES),

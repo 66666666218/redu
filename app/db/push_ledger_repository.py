@@ -74,6 +74,17 @@ def item_metric_rows(session: Session, user_id: int, sections: tuple[str, ...],
     return _read(session, stmt.order_by(r.pushed_at, r.id))
 
 
+def other_section_rows(session: Session, user_id: int, excluded: tuple[str, ...],
+                       since: datetime) -> Iterator[Row[Any]]:
+    # 原始展示链尚未归一化，不能只用 pan_id 做 SQL 匹配，否则会漏掉存量行。
+    r = PushLedger
+    stmt = (select(r.section, r.pan_id, r.pan_url)
+            .where(r.user_id == user_id, r.section.not_in(excluded), r.pushed_at >= since,
+                   (r.pan_id != "") | (r.pan_url != ""))
+            .order_by(r.pushed_at, r.id))
+    return _read(session, stmt)
+
+
 def _window(user_id: int, since: datetime, until: datetime, *columns: Any) -> Select:
     r = PushLedger
     return select(*columns).where(r.user_id == user_id, r.pushed_at >= since, r.pushed_at < until)

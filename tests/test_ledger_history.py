@@ -125,3 +125,33 @@ def test_read_failure_is_not_an_empty_history(db: Session) -> None:
     PushLedger.__table__.drop(db.get_bind())
     with pytest.raises(LedgerReadError, match="读取推送台账失败"):
         ledger.drop_recent(db, 1, "a", [{"key": "a"}])
+
+
+def test_cross_section_without_usable_links_skips_the_query(db: Session, queries: list[str]) -> None:
+    items = [{"title": "只含标题"}, {"pan_url": "not-a-link"}, {"link": {"src_pan_url": ""}}]
+    assert ledger.cross_section_seen(db, 1, "a", items) == {}
+    assert queries == []
+
+
+def test_cross_section_excludes_self_and_group_and_orders_by_first_hit(
+    db: Session, queries: list[str],
+) -> None:
+    seed(db, "self", timedelta(hours=2))
+    seed(db, "group", timedelta(hours=3), board="b")
+    seed(db, "other-user", timedelta(hours=3), uid=2, board="c")
+    seed(db, "expired", timedelta(hours=72, seconds=1), board="d")
+    seed(db, "last", timedelta(hours=5), board="e")
+    seed(db, "earlier", timedelta(hours=72), board="f")
+    seed(db, "again", timedelta(hours=6), board="f")
+    seed(db, "unrelated", timedelta(hours=3), board="g", pan="https://example.test/other")
+    seen = ledger.cross_section_seen(db, 1, "a", [{"link": {"my_link": PAN}}], sections=("b",))
+    assert seen == {ledger.pan_key(PAN): ["f", "e"]} and len(queries) == 1
+
+
+def test_annotations_are_replaced_not_accumulated_when_reusing_items() -> None:
+    item = {"src_pan_url": PAN, "pan_url": PAN, "title": "本轮"}
+    seen = {ledger.pan_key(PAN): ["a", "b"]}
+    assert ledger.annotate_cross_section([item], seen) == 1
+    assert item["_cross_sections"] == ["a", "b"]
+    assert ledger.annotate_cross_section([item], {}) == 0
+    assert "_cross_sections" not in item and item["title"] == "本轮"

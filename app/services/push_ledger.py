@@ -52,7 +52,7 @@ from app.services.push_ledger_heat import (
 )
 from app.services.push_ledger_history import load_history
 from app.services.push_ledger_items import (
-    _FLAT_METRIC_KEYS as _FLAT_METRIC_KEYS, _has_src_key as _has_src_key, _key_of as _key_of,
+    _FLAT_METRIC_KEYS as _FLAT_METRIC_KEYS, _has_src_key, _key_of as _key_of,
     _norm_item, _pan_id_of, _pan_of, pan_key,
 )
 from app.utils import get_logger
@@ -176,7 +176,16 @@ def last_pan_hot(session: Session, user_id: int, section: str, hours: float,
     return out
 
 
-def cross_section_seen(session: Session, user_id: int, section: str,
+def _annotation_keys(item: dict) -> tuple[str, ...]:
+    """匹配与标注共用源链、展示链两个身份，普通直链只解析一次。"""
+    display = pan_key(_pan_of(item))
+    source = _pan_id_of(item) if _has_src_key(item) else ""
+    if source and source != display:
+        return (source, display) if display else (source,)
+    return (display,) if display else ()
+
+
+def cross_section_seen(session: Session | None, user_id: int, section: str,
                        items: list[dict], hours: float = 72,
                        sections: tuple[str, ...] | None = None) -> dict[str, list[str]]:
     """★★ **跨板块已推过**(2026-11-25,档3):这份资源在**别的板块**被推过吗 → `{盘链身份: [板块…]}`。
@@ -208,36 +217,20 @@ def cross_section_seen(session: Session, user_id: int, section: str,
     """
     if session is None or not items or hours <= 0:
         return {}
-    from sqlalchemy import select
-
-    from app.db.models import PushLedger
-
-    scope = tuple(sections or (section,))
+    matches: dict[str, list[str]] = {key: [] for it in items if isinstance(it, dict)
+                                    for key in _annotation_keys(it)}
+    if not matches:
+        return {}
+    excluded = tuple(dict.fromkeys((section, *(sections or ()))))
     cutoff = datetime.now() - timedelta(hours=float(hours))
-    rows = session.execute(
-        select(PushLedger.section, PushLedger.pan_id, PushLedger.pan_url)
-        .where(PushLedger.user_id == user_id,
-               PushLedger.section.notin_(scope),
-               PushLedger.pushed_at >= cutoff)
-        .order_by(PushLedger.pushed_at.asc(), PushLedger.id.asc())).all()
-    by_pan: dict[str, list[str]] = {}
-    for sec, pan_id, pan_url in rows:
-        sec = (sec or "").strip()
-        for k in ((pan_id or "").strip(), pan_key(pan_url or "")):
-            if not k or not sec:
-                continue
-            secs = by_pan.setdefault(k, [])
-            if sec not in secs:
-                secs.append(sec)
-    out: dict[str, list[str]] = {}
-    for it in items:
-        if not isinstance(it, dict):
+    for board, pan_id, pan_url in repository.other_section_rows(session, user_id, excluded, cutoff):
+        board = (board or "").strip()
+        if not board:
             continue
-        #: 与本函数查出来的键同一套(源链优先 ∪ 归一后的我方链)
-        for k in (_pan_id_of(it), pan_key(_pan_of(it))):
-            if k and k in by_pan:
-                out[k] = by_pan[k]
-    return out
+        for key in ((pan_id or "").strip(), pan_key(pan_url)):
+            if key in matches and board not in matches[key]:
+                matches[key].append(board)
+    return {key: boards for key, boards in matches.items() if boards}
 
 
 def annotate_cross_section(items: list[dict], seen: dict[str, list[str]]) -> int:
@@ -253,13 +246,15 @@ def annotate_cross_section(items: list[dict], seen: dict[str, list[str]]) -> int
         if not isinstance(it, dict):
             continue
         secs: list[str] = []
-        for k in (_pan_id_of(it), pan_key(_pan_of(it))):
-            for s in seen.get(k, []) if k else []:
+        for k in _annotation_keys(it):
+            for s in seen.get(k, []):
                 if s not in secs:
                     secs.append(s)
         if secs:
             it["_cross_sections"] = secs
             n += 1
+        else:
+            it.pop("_cross_sections", None)
     return n
 
 
