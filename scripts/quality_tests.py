@@ -25,6 +25,10 @@ _MODULES = (
 TARGETS = (
     *(f"tests/test_{name}.py" for name in _MODULES),
     "tests/test_chain_health.py::Test低频作业连续失败::test_接进了体检报告",
+    "tests/test_chain_health.py::test_every_chain_declares_how_to_judge_it",
+    "tests/test_chain_health.py::test_远程侧那条链_本机留着化石记录也不许按本地标准判",
+    "tests/test_chain_health.py::TestPartialFailureIsNotDrowned::test_连续几轮都点名失败要判红",
+    "tests/test_chain_health.py::test_无等号解析规则本身也要有守卫",
     "tests/test_chain_health.py::test_render_counts_and_names_the_red_ones",
     "tests/test_chain_health.py::test_render_without_red_omits_the_fix_line",
     "tests/test_wechat_monitor.py::test_admin_health_reports_transfer_coverage",

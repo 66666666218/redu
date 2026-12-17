@@ -12,7 +12,9 @@ from sqlalchemy.orm import Session
 from app.db import chain_health_repository as repository
 from app.db.models import RunRecord
 from app.services import chain_health as health
+from app.services.chain_output import check_output
 from app.services.chain_streaks import check_streaks
+from config.settings import Settings
 
 
 @pytest.fixture
@@ -119,3 +121,82 @@ def test_streak_mysql_query_joins_details_only_after_grouping() -> None:
     assert "partition by runs.user_id, runs.kind order by runs.id desc" in sql
     assert sql.count("runs.detail") == 1 and sql.index("group by") < sql.index("join runs on")
     assert "covered" not in sql
+
+
+def test_each_local_chain_gets_its_own_last_five_by_id(
+    db: Session, settings: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings.scheduler_role = "all"
+    monkeypatch.setattr(health, "CHAINS", (("甲", "a", "产出", ""), ("乙", "b", "产出", ""),
+                                           ("丙", "c", "产出", ""), ("丁", "d", None, "")))
+    db.add(_run("a", 0, "success", detail="产出=9"))
+    for i in range(5):
+        db.add(_run("a", i, "success", uid=i + 1, detail="产出0 失败0"))
+        db.add(_run("b", i, "success", detail="产出：5" if i == 0 else "格式变化"))
+        db.add(_run("c", i, "partial", detail="产出:3 失败=站点" if i >= 1 else "产出=1"))
+    db.commit()
+    pending = _run("a", 0, "failed")
+    db.add(pending)
+    seen = _statements(db)
+    rows = health.check_chains(db, settings=settings)
+    assert [r["level"] for r in rows] == [health.YELLOW, health.GREEN, health.YELLOW, health.RED]
+    assert "产出=0" in rows[0]["detail"] and "4h 前" in rows[0]["detail"]
+    assert "产出=5" in rows[1]["detail"] and "格式变化" in rows[1]["detail"]
+    assert "产出=3" in rows[2]["detail"] and rows[3]["detail"] == "没有任何运行记录"
+    assert len(seen) == 1 and seen[0].startswith("SELECT")
+    assert pending in db.new and not db.identity_map
+
+
+def test_remote_only_never_requests_a_connection(
+    db: Session, settings: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings.scheduler_role = "wechat"
+    monkeypatch.setattr(health, "CHAINS", (("对端", "independent", None, "对端观测口", "remote"),))
+    seen = _statements(db)
+    row = health.check_chains(db, settings=settings)[0]
+    assert row["level"] == health.YELLOW and "对端观测口" in row["detail"]
+    assert not seen and not db.in_transaction()
+
+
+def test_read_failure_preserves_remote_advice_and_does_not_report_empty_history(
+    db: Session, settings: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings.scheduler_role = "hotspot"
+    monkeypatch.setattr(health, "CHAINS", (("本侧", "a", "指标", "", "remote"), ("对端", "b", None, "观测口")))
+    RunRecord.__table__.drop(db.get_bind())
+    local, other = health.check_chains(db, settings=settings)
+    assert local["level"] == health.YELLOW and "读取失败" in local["detail"] and "SELECT" not in str(local)
+    assert other["level"] == health.YELLOW and "本机(wechat 侧)" in other["detail"] and "观测口" in other["detail"]
+
+
+@pytest.mark.parametrize(("age_seconds", "status", "detail", "level"), [
+    (48 * 3600, "partial", "产出=3", health.GREEN),
+    (48 * 3600 + 1, "partial", "产出=3 失败:站点", health.YELLOW),
+    (48 * 3600 + 1, "failed", "产出=0", health.RED),
+    (0, "success", "产出=0 失败:站点", health.YELLOW),
+    (0, "success", "产出=3 " + "x" * 90 + " 失败:站点", health.RED),
+    (0, "success", "产出=3 失败=0", health.GREEN),
+])
+def test_chain_report_priority_and_full_detail(
+    db: Session, age_seconds: int, status: str, detail: str, level: str,
+) -> None:
+    now = datetime(2026, 12, 17, 12)
+    record = _run("synth", 0, status, detail=detail)
+    record.started_at = now - timedelta(seconds=age_seconds)
+    db.add(record)
+    db.commit()
+    rows = check_output(db, [("合成", "synth", "产出", "")], "all", now)
+    assert rows[0]["level"] == level and rows[0]["detail"].endswith(detail[:70])
+    if len(detail) > 70:
+        assert "站点" not in rows[0]["detail"]
+
+
+def test_recent_runs_deduplicates_kinds_and_does_not_interpolate_data(db: Session) -> None:
+    unusual = "daily'kind"
+    db.add_all(_run(unusual, age, detail=str(age)) for age in range(9))
+    db.commit()
+    history = repository.recent_runs(db, (unusual, unusual, "empty"), limit=2)
+    assert [r.detail for r in history[unusual]] == ["8", "7"] and not history["empty"]
+    sql = str(repository._recent_query([unusual, "empty"], 2).compile(dialect=mysql.dialect())).lower()
+    assert unusual not in sql and sql.count("limit") == 2 and "union all" in sql
+    assert sql.count("runs.detail") == 1 and "runs.run_id" not in sql

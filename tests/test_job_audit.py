@@ -12,7 +12,7 @@ import pytest
 from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.db.models import JobHeartbeat
+from app.db.models import JobHeartbeat, RunRecord
 from app.services import chain_health, job_liveness, scheduler
 from config.settings import Settings
 
@@ -214,7 +214,7 @@ def test_mysql_audit_starts_read_only_transaction_and_closes_on_failure() -> Non
 
 @pytest.mark.parametrize("role", ["wechat", "hotspot", "all"])
 def test_health_reads_only_owned_chains(
-    settings: Settings, role: str, monkeypatch: pytest.MonkeyPatch, db: Session,
+    settings: Settings, role: str, db: Session,
 ) -> None:
     """按实际作业 ID、板块或推送时段归属独立核对报告中的每条链。"""
     from app.services.push_timeline import PUSH_KINDS
@@ -231,10 +231,14 @@ def test_health_reads_only_owned_chains(
         else:
             remote.add(name)
     settings.scheduler_role = role
-    reader = Mock(return_value=[])
-    monkeypatch.setattr(chain_health, "_rows", reader)
+    RunRecord.__table__.create(db.get_bind())
+    # 直接核对发往数据库的参数，不能先把远端历史读回来再丢掉。
+    queries: list[tuple[object, ...]] = []
+    event.listen(db.get_bind(), "before_cursor_execute", lambda conn, cur, sql, args, ctx, many: queries.append(args))
     rows = chain_health.check_chains(db, settings=settings)
-    assert {call.args[1] for call in reader.call_args_list} == local
+    assert len(queries) == 1
+    assert {value for value in queries[0] if isinstance(value, str)} == local
+    assert [row["name"] for row in rows] == [entry[0] for entry in chain_health.CHAINS]
     assert {row["name"] for row in rows if row["level"] == chain_health.YELLOW} == remote
     assert all(row["level"] == chain_health.RED for row in rows if row["name"] not in remote)
 

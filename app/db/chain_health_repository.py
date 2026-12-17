@@ -1,11 +1,11 @@
 """链路体检的只读投影。通过调用者的连接查列，不刷新 ORM 对象或接管事务。"""
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from datetime import datetime
 from typing import NamedTuple
 
-from sqlalchemy import Select, case, func, select
+from sqlalchemy import Select, case, func, literal, select, union_all
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -54,3 +54,38 @@ def failure_streaks(db: Session, since: datetime, covered: Collection[str], *,
             return [FailureStreak(*row) for row in rows]
     except (SQLAlchemyError, TypeError, ValueError) as exc:
         raise ChainReadError("读取低频作业运行记录失败") from exc
+
+
+class RunSnapshot(NamedTuple):
+    started_at: datetime
+    status: str
+    detail: str
+
+
+def _recent_query(kinds: Sequence[str], limit: int) -> Select:
+    """各 kind 独立取最近的 ID，再合并回表，避免对全部历史正文做窗口排序。"""
+    r = RunRecord
+    branches = []
+    for kind in kinds:
+        # 分支内包一层子查询，兼容 SQLite 对 UNION 分支 ORDER BY / LIMIT 的限制。
+        ids = (select(literal(kind).label("requested_kind"), r.id).where(r.kind == kind)
+               .order_by(r.id.desc()).limit(limit).subquery())
+        branches.append(select(ids))
+    recent = union_all(*branches).subquery()
+    return (select(recent.c.requested_kind, r.started_at, r.status, r.detail)
+            .join(recent, recent.c.id == r.id).order_by(r.id.desc()))
+
+
+def recent_runs(db: Session, kinds: Sequence[str], limit: int = 5) -> dict[str, list[RunSnapshot]]:
+    """按业务链统计所有用户的产出，每类独享回看窗口。空清单不占用连接。"""
+    result: dict[str, list[RunSnapshot]] = {kind: [] for kind in kinds}
+    if not result or limit <= 0:
+        return result
+    stmt = _recent_query(tuple(result), limit)
+    try:
+        with db.connection().execute(stmt) as rows:
+            for kind, stamp, status, detail in rows:
+                result[kind].append(RunSnapshot(stamp, status, detail or ""))
+    except (SQLAlchemyError, TypeError, ValueError) as exc:
+        raise ChainReadError("读取业务链运行记录失败") from exc
+    return result
