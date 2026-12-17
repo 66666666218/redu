@@ -47,6 +47,10 @@ def test_file_read_only_and_plans_without_business_data(backup: Path, capsys: py
                                ("articles", "ix_wa_user_created")]:
             plan = data["plans"][f"dashboard.{name}"]
             assert expected in plan["indexes"] and not plan["extra_sort"]
+        for name, expected in [("weibo", "ix_weibo_user_captured"), ("baidu", "ix_baidu_user_captured"),
+                               ("douhot", "ix_douhot_user_created"), ("xianyu", "ix_xianyu_user_date")]:
+            plan = data["plans"][f"trend.{name}"]
+            assert expected in plan["indexes"] and not plan["extra_sort"]
         assert "ix_watch_snap_series" in data["plans"]["watch.douhot"]["indexes"]
         assert backup.read_bytes() == original
 

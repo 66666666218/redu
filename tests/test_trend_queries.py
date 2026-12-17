@@ -76,6 +76,30 @@ def test_window_boundary_order_and_projected_columns(db: Session, reads: list[tu
 
 
 @pytest.mark.parametrize("platform", BOARDS)
+def test_full_window_keeps_insert_order_and_rechecks_backfills(
+    db: Session, reads: list[tuple[str, tuple]], platform: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model, ts, metric, load = BOARDS[platform]
+    since = TODAY - timedelta(days=7)
+    earlier = since - timedelta(microseconds=1)
+    records = [(2, "他人", 10, TODAY), (1, "过期", 1, earlier), (1, "甲", 2, TODAY),
+               (1, "回填旧数据", 3, earlier), (2, "甲", 4, TODAY), (1, "乙", 5, since),
+               (1, "甲", 6, since), (1, "乙", 7, since)]
+    for uid, title, score, at in records:
+        db.add(model(user_id=uid, title=title, **{ts: at, metric: score}))
+    db.commit()
+    cutoff = Mock(return_value=since)
+    monkeypatch.setattr(trend_repository, "_cutoff", cutoff)
+    series = load(db, 1)
+    assert list(series.items()) == [("甲", [(TODAY, 2), (since, 6)]), ("乙", [(since, 5), (since, 7)])]
+    cutoff.assert_called_once_with(7)
+    assert len(reads) == 1 and "min(" in reads[0][0].lower()
+    assert load(db, 3) == {}
+    assert load(db, 1, titles=["甲"]) == {"甲": series["甲"]}
+    assert len(reads) == 3 and "min(" not in reads[-1][0].lower()
+
+
+@pytest.mark.parametrize("platform", BOARDS)
 def test_leaderboard_does_not_load_offscreen_titles(db: Session, reads: list[tuple[str, tuple]],
                                                     platform: str, monkeypatch: pytest.MonkeyPatch) -> None:
     model, ts, metric, _ = BOARDS[platform]
