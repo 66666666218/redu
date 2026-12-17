@@ -1403,7 +1403,22 @@ def collect_sections(db: Session, settings: Settings | None = None) -> list[tupl
             ("作业落实性（预期排期与执行记录）", check_job_liveness(db, settings))]
 
 
-def chain_report_tick(settings=None) -> int:
+def _collect_once(settings: Settings | None = None) -> list[tuple[str, list[HealthRow]]]:
+    """一次体检独享一个会话；渲染和消息发送不占用数据库连接。"""
+    from app.db.database import get_session_local
+
+    db = get_session_local()()
+    try:
+        return collect_sections(db, settings)
+    finally:
+        db.close()
+
+
+class _ReportError(RuntimeError):
+    """只向命令行或调度器暴露失败阶段和异常类型。"""
+
+
+def chain_report_tick(settings: Settings | None = None) -> int:
     """**把链路体检推到管理群**(2026-10-05 用户口径:「没有推送小红书、B站、知乎、贴吧、
     多平台的运行情况啊,管理器里面」)。
 
@@ -1415,43 +1430,40 @@ def chain_report_tick(settings=None) -> int:
     "今天全绿"本身就是运维要知道的信息,而且**只有每天都来,人才会注意到"今天没来"**
     (与 `health_push` 的"该来没来本身就是信号"同一条)。
     """
-    from config.settings import get_settings
-    from app.db import get_session_local
-
-    settings = settings or get_settings()
     from app.services.feishu_client import FeishuClient, webhook_for
-    hook = webhook_for(settings, "admin")
-    if not hook:
-        return 0
-    db = get_session_local()()
+    from config.settings import get_settings
+
+    stage = "读取管理渠道"
     try:
-        # ★ 2026-12-08:把 `settings` 一并传下去 —— `check_chains` 的 remote 标记
-        # 按**本实例角色**求值,不传就会用全局单例(与调用方解析出的那份可能不同)。
-        text = render(collect_sections(db, settings))
-    finally:
-        db.close()
-    ok = FeishuClient(hook, settings.feishu_secret).send(
-        "🔗 链路体检(多平台)\n" + text[:3000])
-    return 1 if ok else 0
+        cfg = settings if settings is not None else get_settings()
+        hook = webhook_for(cfg, "admin")
+        if not hook:
+            return 0
+        stage = "生成报告"
+        text = render(_collect_once(cfg))
+        stage = "发送报告"
+        ok = FeishuClient(hook, cfg.feishu_secret).send("🔗 链路体检(多平台)\n" + text[:3000])
+        return 1 if ok else 0
+    except Exception as exc:  # noqa: BLE001 - 调度器仍能记录失败，不带连接或推送渠道详情
+        raise _ReportError(f"{stage}失败（{type(exc).__name__}）") from None
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI 入口(脚本侧 `scripts/chain_health.py` 只是薄壳)。"""
+    """JSON 优先；推送由定时报告入口负责，不先跑一轮会丢弃结果的检查。"""
     args = argv if argv is not None else sys.argv[1:]
-    from app.db.database import get_session_local
-
-    db = get_session_local()()
     try:
-        sections = collect_sections(db)
-    finally:
-        db.close()
-    if "--json" in args:
-        print(json.dumps({t: rs for t, rs in sections}, ensure_ascii=False, indent=2,
-                         default=str))
-    elif "--push" in args:
-        print("已推送:", chain_report_tick())
-    else:
-        print(render(sections))
+        if "--json" in args:
+            print(json.dumps(dict(_collect_once()), ensure_ascii=False, indent=2, default=str))
+        elif "--push" in args:
+            print("已推送:", chain_report_tick())
+        else:
+            print(render(_collect_once()))
+    except _ReportError as exc:
+        print(f"链路体检未完成：{exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:  # noqa: BLE001 - 命令行不输出异常原文，保持 JSON 输出通道干净
+        print(f"链路体检未完成（{type(exc).__name__}）", file=sys.stderr)
+        return 1
     return 0
 
 
