@@ -418,3 +418,61 @@ def test_账号异常的结论会带上指纹注记() -> None:
         src = io.open(X.__file__, encoding="utf-8").read()
     assert "_fp_note()" in src, "构造 300011 结论时没有拼上指纹注记"
     X.LAST_FP_OK = True
+
+
+# ---------------------------------------------------------------- 收尾文案(2026-12-22)
+# ★ 事故背景:池里唯一账号登录态过期(`need_verify`/`expired`),`pick()` 对它
+#   **永久**不取号 ⇒ 每轮都走到收尾。而收尾文案过去写死「全在冷却中」并抛
+#   `kind="restricted"` ⇒ 连续 8 天把人引到"等冷却"上,真正的动作(去浏览器重登)
+#   一个字都没提。判据必须**跟着池子的分类走**,不能一句话盖所有情形。
+
+def test_池子清一色要人动手时不许说成全在冷却(monkeypatch) -> None:
+    from app.services import xhs_accounts as pool
+
+    class _S:
+        xhs_web_session = ""
+
+    monkeypatch.setattr(pool, "snapshot", lambda s=None: [
+        {"key": "file:/app/data/a.json", "label": "档案 a", "state": pool.STATE_EXPIRED},
+        {"key": "file:/app/data/b.json", "label": "档案 b", "state": pool.STATE_NEED_VERIFY},
+    ])
+    monkeypatch.setattr(pool, "classify", lambda r: pool.CLS_HUMAN)
+
+    labels, all_human = xp._human_only_block(_S(), attempted=False)
+    assert all_human is True
+    assert labels == ["档案 a", "档案 b"]
+
+
+def test_真的试过了就不按人动报错(monkeypatch) -> None:
+    """★ 反例:这一轮**发出去过请求**(attempted)⇒ 失败原因在 `failures` 里,
+    不该被池子分类盖掉 —— 否则会把"网络错误"说成"去重登"。"""
+    from app.services import xhs_accounts as pool
+
+    monkeypatch.setattr(pool, "snapshot", lambda s=None: [
+        {"key": "k", "label": "档案 x", "state": pool.STATE_RESTRICTED},
+    ])
+    monkeypatch.setattr(pool, "classify", lambda r: pool.CLS_HUMAN)
+    assert xp._human_only_block(object(), attempted=True) == ([], False)
+
+
+def test_有人在等冷却就不是清一色人动(monkeypatch) -> None:
+    """池里只要有一条**只需等**(`CLS_WAIT`),就不能说"全部要人动手"：
+    那会让人去重登一个其实只需要等的号。"""
+    from app.services import xhs_accounts as pool
+
+    monkeypatch.setattr(pool, "snapshot", lambda s=None: [
+        {"key": "a", "label": "档案 a", "state": pool.STATE_EXPIRED},
+        {"key": "b", "label": "档案 b", "state": pool.STATE_RATE_LIMITED},
+    ])
+    monkeypatch.setattr(pool, "classify",
+                        lambda r: pool.CLS_HUMAN if r["key"] == "a" else pool.CLS_WAIT)
+    labels, all_human = xp._human_only_block(object(), attempted=False)
+    assert labels == ["档案 a"]
+    assert all_human is False
+
+
+def test_空池不走人动分支(monkeypatch) -> None:
+    from app.services import xhs_accounts as pool
+
+    monkeypatch.setattr(pool, "snapshot", lambda s=None: [])
+    assert xp._human_only_block(object(), attempted=False) == ([], False)

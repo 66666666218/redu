@@ -724,6 +724,29 @@ def _search_with(ck: dict, ssk: bytes, kws: list[str], st, pages: int,
     return rows
 
 
+def _human_only_block(settings, attempted: bool) -> tuple[list[str], bool]:
+    """池子里**是不是清一色"要人动手"**?返回 `(需处理的标签, 是否该按人动报错)`。
+
+    只在**一枚请求都没发出去**时才算数:`attempted=True` 说明这一轮真的试过,
+    失败原因已经在 `failures`/`last_exc` 里说清了,不该被池子分类覆盖掉。
+
+    ⚠️ 为什么单开一个函数(2026-12-22):这段判据过去**写在 `search()` 的收尾**,
+    于是没有任何用例能覆盖 —— 而它正是「连续 8 天报'全在冷却中'」的成因。
+    判据本身只有一条:走 `pool.classify()`(四分类的唯一出处),
+    `CLS_HUMAN` 占满全部登记 ⇒ 这不是"等",是"去重登"。
+    """
+    if attempted:
+        return [], False
+    from app.services import xhs_accounts as pool
+
+    rows = pool.snapshot(settings)
+    if not rows:
+        return [], False
+    human = [r["label"] or r["key"] for r in rows
+             if pool.classify(r) == pool.CLS_HUMAN]
+    return human, len(human) == len(rows)
+
+
 def search(keywords: list[str], settings=None, session=None, user_id: int = 1,
            pages: int = 1) -> list[dict]:
     """按关键词搜小红书 —— **带账号池轮换**。返回 `{uid, name, url, snippet, pan_link, keyword}`。
@@ -865,6 +888,23 @@ def search(keywords: list[str], settings=None, session=None, user_id: int = 1,
             f"或 `tools/xhs_browser_login.py <档案>`(成套 cookie + ssk)",
             kind="need_login", needs_human=True)
     recap = ";".join(f"{l}→{d}" for l, d in failures) or "(没有可试的账号)"
+    #: ★ 2026-12-22:文案必须**跟着池子里实际卡住的类别走**。过去这里一律写
+    #: 「全在冷却中」并抛 `kind="restricted"` —— 而 `pick()` 对 `need_verify`
+    #: 是**永久**不取号的(要人动、无到期自愈),于是每天 25-30 轮都报「等冷却结束」,
+    #: 把「去浏览器重登」这个**唯一有效**的动作埋掉了(xhs_1 死会话 + cdp 档 461
+    #: 期间实测:连续 8 天报"全在冷却中",而池里真正的原因是登录已过期)。
+    #: 判据一律走 `pool.classify()`(四分类只有一个出处),别在这儿另数一遍状态。
+    human, all_human = _human_only_block(st, attempted)
+    if all_human:
+        #: 一轮都没发出去,且全部卡在 `human` 桶 ⇒ 这是**要人动手**,不是"等"。
+        #: 抛 `need_login`(映射成 expired/guest)而不是 `restricted`:
+        #: `restricted` 是"账号被限,等解封";这里账号**没被限**,是凭据过期了。
+        raise XhsProtocolError(
+            f"小红书**没有可直接取号的账号,全部要人动手**:{pool.summary(st)} —— "
+            f"需处理:{', '.join(human[:5])}。"
+            f"**等冷却没有用**(这些状态没有到期自愈)⇒ 去浏览器重新登录一次:"
+            f"`tools/xhs_browser_login.py <档案>`,之后 `tools/xhs_go_live.py` 验证",
+            kind="need_login", needs_human=True)
     raise XhsProtocolError(
         f"小红书账号**全在冷却中**(都是近期失败过的号)。{pool.summary(st)} —— "
         f"本轮各号结果:{recap}。"

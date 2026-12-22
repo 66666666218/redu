@@ -1,3 +1,4 @@
+- [2026-12-22 22:05] FIX: 小红书协议路收尾按账号池分类报错，池里全是需人动时改报登录过期而非「全在冷却中」 (Files: app/services/xhs_protocol_source.py, tests/test_xhs_protocol.py, scripts/quality_tests.py, doc/operations.md, CHANGELOG)
 - [2026-12-22 21:36] FIX: 隧道幂等退出前先补活本机 CONNECT 代理，避免代理崩溃后 ssh 存活而无人拉起 (Files: scripts/win/xhs_tunnel_loop.bat, CHANGELOG)
 - [2026-12-22 19:05] FIX: 家宽出口隧道改为自有 CONNECT 代理并固定 known_hosts，修复请求头整块读取阻塞与空闲超时掐断 (Files: scripts/win/local_connect_proxy.py, scripts/win/known_hosts, scripts/win/xhs_tunnel_loop.bat, doc/operations.md, CHANGELOG)
 - [2026-12-17 19:11] FIX: 跨板块标注始终排除本板块和同群历史，无有效链接时跳过查询并清除过期提示 (Files: app/db/push_ledger_repository.py, app/services/push_ledger.py, tests/test_ledger_history.py, scripts/quality_tests.py, doc/architecture.md, CHANGELOG)

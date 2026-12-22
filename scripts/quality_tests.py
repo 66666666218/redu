@@ -23,6 +23,9 @@ _MODULES = (
     "security", "role_scope_single_source", "chain_runs", "chain_readership", "chain_cli",
     "push_ledger", "ledger_write", "ledger_history", "ledger_dedupe", "douyin_peer_ledger", "wechat_push_ledger",
     "ledger_digest", "board_digest", "cross_section_report", "cross_section_note",
+    #: 2026-12-22 补:小红书协议路的收尾文案曾在 8 天里把「要人重登」说成
+    #: 「全在冷却中」—— 那个分支原本**不在任何必测集里**才会烂成这样。
+    "xhs_protocol",
 )
 TARGETS = (
     *(f"tests/test_{name}.py" for name in _MODULES),

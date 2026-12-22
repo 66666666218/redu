@@ -903,6 +903,14 @@ python scripts/wemp_cred.py --check          # 以后想确认还能不能用
 
 - **成套凭据**:`data/xhs_session_<档案>.json`(cookie + `ssk` 同源导出,
   `tools/xhs_browser_login.py` 生成)。`ssk` 是 `XYS_` 签名 `x6/x7` 的派生源(§21.2)。
+  ⚠️ **2026-12-22 判据修正**:池里全是「要人动手」类状态(`expired`/`guest`/
+  `need_verify`/`restricted`)时,协议路收尾过去**一律**报「账号全在冷却中」并抛
+  `kind=restricted` —— 于是连续 8 天每天 25-30 轮把人引到"等冷却"上,而真因是
+  **登录态过期**(探针实测 `need_login: 登录已过期`,重导同一份会话无效)。
+  现在走 `xhs_protocol_source._human_only_block()`:一枚请求都没发出去、且
+  `pool.classify()` 全为 `CLS_HUMAN` ⇒ 报「全部要人动手」+ 抛 `need_login`。
+  **判读口诀**:报「全在冷却中」才去等;报「全部要人动手」就直接去重登
+  (`tools/xhs_browser_login.py <档案>`)—— 这两句对应**完全不同的动作**,别混。
 - **出口必须是本机家宽**:远程机房 IP 打小红书会被 300011。方案是**反向 SSH 隧道**:
   本机 `ssh -R 127.0.0.1:18080:127.0.0.1:26967` → 远端 `socat` 把
   `172.22.0.1:18081` 转到 `127.0.0.1:18080` → 容器 `.env` 配
