@@ -907,8 +907,8 @@ python scripts/wemp_cred.py --check          # 以后想确认还能不能用
   本机 `ssh -R 127.0.0.1:18080:127.0.0.1:26967` → 远端 `socat` 把
   `172.22.0.1:18081` 转到 `127.0.0.1:18080` → 容器 `.env` 配
   `XHS_PROXY=http://172.22.0.1:18081`。
-  **隧道已持久化(2026-12-09)**:`scripts/win/xhs_tunnel_loop.bat`(ssh 退出即 20 秒后
-  重连,内置远端 socat 缺失时的 `pgrep || setsid socat` 预检)+
+  **隧道已持久化(2026-12-09;2026-12-22 重做出口端)**:`scripts/win/xhs_tunnel_loop.bat`
+  (ssh 退出即 5 秒后重连,内置远端 socat 缺失时的 `pgrep || setsid socat` 预检)+
   `scripts/win/xhs_tunnel_hidden.vbs`;注册走
   `scripts/win/install_xhs_tunnel.bat`(每小时 `RedianXhsTunnel_Watchdog` 用
   `schtasks`、登录自启用启动文件夹 `RedianXhsTunnel_AutoStart.vbs`,均免管理员)。
@@ -919,6 +919,33 @@ python scripts/wemp_cred.py --check          # 以后想确认还能不能用
   (第一版没排除 ⇒ 永远判「已在跑」⇒ 一行日志都没有)。
   ⚠️ **反向隧道死掉时远端 18081 照样 LISTEN**(socat 还活着),云端只会看到
   `Proxy CONNECT aborted` —— 判活要**穿过隧道打一次**,不能只看端口。
+
+  ★★ **2026-12-22 事故:出口端 26967 不属于我们**。`26967` 原本是
+  **Claude 桌面应用的内部端口**,隧道脚本却把它当家庭出口写死。应用重启/更新后端口消失
+  ⇒ 云端抖音/小红书/微博**同时** `RemoteDisconnected`(抖音 `douyin_leads` 每天 19 次失败,
+  最后成功 12-14 00:15;小红书 `demand_watch_xhs` 每天 25-30 次)。两条修法:
+
+  1. **自己拥有出口端口**:`scripts/win/local_connect_proxy.py`(纯标准库,只绑
+     `127.0.0.1`、只接受 `CONNECT`、只允许 80/443,直连出网、不转发普通请求)。
+     隧道脚本在启动时和每次重试前用 `Test-NetConnection 127.0.0.1 -Port 26967` 判活,
+     缺了就 `Start-Process pythonw` 拉起。自检:
+     `curl -x http://127.0.0.1:26967 https://ipv4.ip.sb/ip` 应回本机家宽 IP。
+     ⚠️ 第一版有**真 bug**:`StreamRequestHandler.rfile.read(4096)` 在 `BufferedReader`
+     上会**阻塞到读满 4096 字节**,而 CONNECT 请求只有几百字节 ⇒ 每个请求都挂到超时
+     (现象:端口 LISTENING、进程活着,但 curl 一律 `Connection timed out`)。
+     必须**逐行读**(`readline`);另外请求头读完、隧道建立后要把两端 socket 的
+     timeout 复位为 `None`,否则空闲 12/30 秒就被自己掐断。
+  2. **`known_hosts` 固定到仓库**:`scripts/win/known_hosts`(`scripts/win/known_hosts`
+     里只有 VPS 的 ed25519 主机键),所有 ssh 调用显式 `-o UserKnownHostsFile=... -o
+     StrictHostKeyChecking=yes`。原因:计划任务经 `wscript → cmd` 启动时 `HOME` 可能为空,
+     ssh 会去一个**没有该主机条目**的路径找 known_hosts ⇒ 从 12-14 14:36 起
+     **连续 18050 次 `Host key verification failed`**。放在仓库里的文件不依赖用户 profile。
+
+  **验收口径**(改完必须逐层打穿,任一层 200 都不代表链路好):
+  `VPS 上 curl -x http://172.22.0.1:18081 https://ipv4.ip.sb/ip` ⇒ 家宽 IP;
+  `docker exec redu-api python -c "...urlopen(...)"`(容器**没有 curl**)⇒ 同一 IP。
+  2026-12-22 实测:抖音协议一个词 14 条、无 `verify_check`;`douyin.com` /
+  `edith.xiaohongshu.com` / `m.weibo.cn` 从容器经隧道全部 200。
 - **镜像不要是旧的**:旧镜像里 `_search_with` 的签名档位把 `XYW_` 排在 ssk 前面 ⇒
   有 ssk 也永远走 XYW_ ⇒ 必 300011(§21.2 的第五族)。发版后才对。
 
