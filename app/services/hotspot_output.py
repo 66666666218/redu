@@ -114,8 +114,17 @@ def _evidence_tally(hotspots: list[dict]) -> str:
 
     形如:`📊 证据触发:百度榜2 微博榜5 资源库3 跨平台1 品类权重0`。
     ⚠️ **恒为 0 的那几档要显眼** —— 那是"接了但没生效"的信号,不是"今天恰好没有"。
+
+    ★★ **2026-12-22 拆成两种 0**(远程实测 98/106 轮写着「百度榜0 微博榜0 资源库0」,
+    读起来像链路全断,其实一直分不清两个完全不同的情形):
+      · **无输入** = 这一档的**数据源没给东西**(没抓到新上榜 / 没有结算样本)⇒ 查数据源;
+      · **有输入未命中** = 数据源有货、口径没匹配上 ⇒ 查匹配口径或阈值,**不是**去修链路。
+    输入量由各档函数自己回填(`newcomer_inputs` / `library_checked` / `cross_inputs` /
+    `category_weight_inputs`);老调用方不传这些键时退回原来那句「没数据或阈值太高」。
     """
     cnt = {"百度榜": 0, "微博榜": 0, "资源库": 0, "跨平台同现": 0, "品类权重": 0}
+    seen = dict.fromkeys(cnt, 0)                     #: 该档**拿到的输入量**
+    known = dict.fromkeys(cnt, False)                #: 调用方有没有报输入量
     for h in hotspots:
         if h.get("baidu"):
             cnt["百度榜"] += 1
@@ -127,10 +136,37 @@ def _evidence_tally(hotspots: list[dict]) -> str:
             cnt["跨平台同现"] += 1
         if abs(float(h.get("category_weight") or 1.0) - 1.0) > 1e-9:
             cnt["品类权重"] += 1
+        newcomers = h.get("newcomer_inputs") or {}
+        for tier, key in (("百度榜", "百度榜"), ("微博榜", "微博榜")):
+            if key in newcomers:
+                known[tier] = True
+                seen[tier] = max(seen[tier], int(newcomers[key] or 0))
+        if "library_checked" in h:
+            known["资源库"] = True
+            seen["资源库"] += 1 if h.get("library_checked") else 0
+        if "cross_inputs" in h:
+            known["跨平台同现"] = True
+            #: 输入是**可比的(平台,标题)对数**。阈值是「同一词出现在 ≥2 个平台」 ⇒
+            #: 少于 2 对时天然不可能命中,报"有输入未命中"会把没数据说成口径问题。
+            pairs_n = int(h.get("cross_inputs") or 0)
+            seen["跨平台同现"] = max(seen["跨平台同现"], 2 if pairs_n >= 2 else 0)
+        if "category_weight_inputs" in h:
+            known["品类权重"] = True
+            seen["品类权重"] = max(seen["品类权重"], int(h.get("category_weight_inputs") or 0))
     parts = [f"{k}{v}" for k, v in cnt.items()]
     dead = [k for k, v in cnt.items() if v == 0]
-    tail = (f" ⚠️未触发:{'、'.join(dead)}(没数据或阈值太高,值得看一眼)"
-            if len(dead) == len(cnt) else "")
+    blank = [k for k in dead if known[k] and seen[k] == 0]
+    missed = [k for k in dead if known[k] and seen[k] > 0]
+    unknown = [k for k in dead if not known[k]]
+    notes: list[str] = []
+    if blank:
+        notes.append(f"⚠️无输入:{'、'.join(blank)}(数据源没给东西,去查那一条链)")
+    if missed:
+        notes.append(f"⚠️有输入未命中:{'、'.join(missed)}(有数据但没匹配上,查口径/阈值/样本覆盖,别当链路断了)")
+    # 老口径:一档都没触发且**谁都没报输入量**时,保留原来那句(调用方还没接输入计数)
+    if unknown and not blank and not missed and len(dead) == len(cnt):
+        notes.append(f"⚠️未触发:{'、'.join(unknown)}(没数据或阈值太高,值得看一眼)")
+    tail = (" " + " ".join(notes)) if notes else ""
     return f"📊 证据触发({len(hotspots)} 条热点):" + " ".join(parts) + tail
 
 

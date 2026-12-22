@@ -14,6 +14,9 @@ _MODULES = (
     "db_migrate", "schema_migrations", "db_tx", "db_write_tx_watchdog",
     "dashboard_queries", "watch_history", "watch_reports", "trend_queries", "platform", "repository",
     "keyword_agent", "baidu_cross", "early_agent", "agent_learning", "agent_learning_settlement_label",
+    #: 2026-12-22 补:选题 Agent 的全部回归(`_evidence_tally` 的口径、资源侧候选占位、
+    #: 证据档位加权)都在这个文件里 —— 它**此前不在任何必测集**,分支烂了没人拦。
+    "hotspot_agent",
     "feishu", "push_results", "push_timeline", "timeline_claim", "push_task_history", "maintenance",
     "migrations_unique", "commit_replay", "api_doc_routes", "frontend_api_contract", "frontend_build_sync",
     "sql_order_mysql", "undefined_names", "job_catalog", "schedule", "trend_analyzer", "timeline_config",

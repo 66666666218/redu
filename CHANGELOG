@@ -1,3 +1,4 @@
+- [2026-12-22 22:28] FIX: 热点选题资源侧候选自带我方链时直接计入资源库证据并免于检索名额截断，证据触发行按输入量区分「无输入」与「有输入未命中」 (Files: app/services/hotspot_agent.py, app/services/hotspot_output.py, app/services/chain_catalog.py, tests/test_hotspot_agent.py, scripts/quality_tests.py, doc/architecture.md, CHANGELOG)
 - [2026-12-22 22:05] FIX: 小红书协议路收尾按账号池分类报错，池里全是需人动时改报登录过期而非「全在冷却中」 (Files: app/services/xhs_protocol_source.py, tests/test_xhs_protocol.py, scripts/quality_tests.py, doc/operations.md, CHANGELOG)
 - [2026-12-22 21:36] FIX: 隧道幂等退出前先补活本机 CONNECT 代理，避免代理崩溃后 ssh 存活而无人拉起 (Files: scripts/win/xhs_tunnel_loop.bat, CHANGELOG)
 - [2026-12-22 19:05] FIX: 家宽出口隧道改为自有 CONNECT 代理并固定 known_hosts，修复请求头整块读取阻塞与空闲超时掐断 (Files: scripts/win/local_connect_proxy.py, scripts/win/known_hosts, scripts/win/xhs_tunnel_loop.bat, doc/operations.md, CHANGELOG)

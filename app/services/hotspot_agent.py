@@ -354,10 +354,15 @@ def _resonance(db: Session, user_id: int, hotspots: list[dict],
     证据分级(v5, 2026-09-29):对网盘拉新(搜索→转存行为)而言,百度榜≈真实搜索
     意图 > 微博榜≈社会话题(可被运营) > 抖音热度≈内容消费。共振加权按证据
     可信度分级:百度 ×1.5 / 微博 ×1.2(此前统一 ×1.3 过粗)。
+
+    ⚠️ **额外回填两个输入量**(2026-12-22):`newcomer_inputs`(本档实际拿到几条新上榜)
+    —— 体检行要能分开「这档**没数据**」与「**有数据但一条没匹配上**」,否则
+    恒为 0 读起来永远像"链路坏了"(实测远程 98/106 轮正是这两种混在一起)。
     """
     weibo = _platform_newcomers(db, user_id, WeiboHotItem, hours, fresh_hours)
     baidu = _platform_newcomers(db, user_id, BaiduHotItem, hours, fresh_hours)
     for h in hotspots:
+        h["newcomer_inputs"] = {"微博榜": len(weibo), "百度榜": len(baidu)}
         # ⚠️ **抖音线索不是"热词",必须在这里分流**(2026-10-10)。不分流的后果是**静默失效**:
         # 下面两行会把 `platforms` **整个覆盖**成 `douyin(+weibo/baidu)`,把 `effective_growth`
         # 覆盖成 `growth × boost` —— 而线索的 `growth` 是 **0**(我们没有它的涨幅%),
@@ -405,30 +410,45 @@ def _library_evidence(db: Session, user_id: int, hotspots: list[dict],
 
     ⚠️ **拿不到不算负面** —— 匹配不上就是 `None`(倍数 1.0),**不惩罚**:
     "库里没有"可能是"我们还没搬",不是"这事不行"。
+
+    ⚠️ **`library_checked`(2026-12-22)**:这条热点**到底问过库没有**。体检行靠它
+    分开「资源库这档没数据」与「有数据但一条没匹配上」—— 两者在计数字上都是 0。
     """
     from app.services.resource_library import search_resources
 
-    for h in hotspots[:cap]:
+    for i, h in enumerate(hotspots):
         kw = str(h.get("keyword") or "").strip()
-        hit = None
-        if len(kw) >= 2:                     # 两字以下不检索(与 search_resources 同口径)
+        # ⚠️⚠️ **资源侧候选自带 `our_link`,必须直接算作本档证据**(2026-12-22 修)。
+        # 不加这段的后果是**这一档对它们恒为 None**,而它们**恰恰是最该命中的那批**:
+        # `_candidate_pool` 把资源库候选拼在平台热榜**之后**,于是它们落在 `[:cap]` 之外;
+        # 就算进了名额,`search_resources` 拿**已经在库里的名字**去检索也只会得到同样一条 ——
+        # 白跑一次查询换一个"看起来没数据"的 0。
+        # 这档是**零查询成本**的(链就在候选上),所以不受 `cap` 截断 —— 资源侧候选在
+        # shortlist 里**优先占位**,截断掉它们等于把最强的一档证据掐断。
+        if h.get("our_link"):
+            hit: dict | None = {"my_link": str(h.get("our_link") or ""),
+                                "titles": [str(kw)] if kw else [], "pan_url": "",
+                                "source": "资源侧候选"}
+        elif i < cap and len(kw) >= 2:       # 两字以下不检索(与 search_resources 同口径)
             try:
                 hits = search_resources(db, user_id, kw, days=days, limit=1)
             except Exception:  # noqa: BLE001 - 检索失败不该拖垮选题
                 logger.exception("资源库证据检索失败 kw=%s", kw)
                 hits = []
             hit = hits[0] if hits else None
+        else:
+            # ⚠️ 一屏内别刷太多检索:热点通常十来条,但 burst 路径可能更多
+            h.setdefault("library", None)
+            h.setdefault("library_boost", 1.0)
+            continue
         h["library"] = hit
+        h["library_checked"] = True
         boost = 1.0
         if hit:
             boost = LIBRARY_BOOST_WITH_LINK if hit.get("my_link") else LIBRARY_BOOST_NO_LINK
         h["library_boost"] = boost
         if boost != 1.0:
             h["effective_growth"] = float(h.get("effective_growth") or h.get("growth") or 0) * boost
-        # ⚠️ 一屏内别刷太多检索:热点通常十来条,但 burst 路径可能更多
-    for h in hotspots[cap:]:
-        h.setdefault("library", None)
-        h.setdefault("library_boost", 1.0)
 
 
 # **跨平台资源同现**的加权(2026-10-05)。比榜单共振**更硬的一档**:
@@ -466,7 +486,11 @@ def _cross_platform_evidence(db: Session, user_id: int, hotspots: list[dict],
                   .where(WechatPanLink.user_id == user_id,
                          WechatArticle.created_at >= since)).all()]
     pairs = [(pl, ti) for pl, ti in pairs if pl and ti]
+    #: 体检行要分「没数据」与「有数据没匹配」:这里报**可比的(平台,标题)对数** ——
+    #: 命中条件是同一个词出现在 ≥2 个平台,所以 1 对天然打不中,必须按对数报才不误导。
+    inputs = len(pairs)
     for h in hotspots:
+        h["cross_inputs"] = inputs
         kw = str(h.get("keyword") or "").strip()
         if len(kw) < 2:
             h.setdefault("platforms_found", [])
@@ -540,6 +564,8 @@ def _opportunity(db: Session, user_id: int, hotspots: list[dict],
 
     _cw = multipliers(db, user_id)
     for h in hotspots:
+        #: 体检行用:达样本量的品类数。0 = **这档根本没有可用样本**(不是阈值问题)。
+        h["category_weight_inputs"] = len(_cw)
         h["competition"] = _competition_factor(supply, h["keyword"])
         _fit = h.get("fit")
         _fit_score = _fit.score if _fit is not None else 1.0  # burst 路径无 fit,不惩罚

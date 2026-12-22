@@ -863,6 +863,40 @@ def test_library_evidence_boosts_and_tags(session, monkeypatch) -> None:
     assert hotspots[3]["library"] is None and hotspots[3]["library_boost"] == 1.0
 
 
+def test_library_evidence_counts_resource_candidates_own_link(session, monkeypatch) -> None:
+    """★★ 2026-12-22 修的真 bug:资源侧候选**自己就带着 `our_link`**,却被算成"库里没有"。
+
+    根因两层:① `_candidate_pool` 把资源库候选拼在平台热榜之后 ⇒ 它们通常落在
+    `_library_evidence` 的 `[:cap]` 之外;② 就算进了名额,拿**已在库里的名字**去
+    `search_resources` 也只是白查一次。两条都让「资源库」这档对它们**恒为 None**,
+    而它们恰恰是最该命中"库里已有链"的那批 —— 体检行于是一直写「资源库0」。
+    """
+    from app.services import hotspot_agent as ha
+    from app.services import resource_library
+
+    def fake_search(*a, **k):
+        #: 只记一笔:候选自带 our_link 时**不该走这里**
+        calls.append(a[2] if len(a) > 2 else k.get("query"))
+        return []
+    calls: list[str] = []
+    monkeypatch.setattr(resource_library, "search_resources", fake_search)
+
+    hotspots = [{"keyword": f"榜单词{i}", "growth": 10, "effective_growth": 10} for i in range(30)]
+    hotspots.append({"keyword": "嫁金钗", "growth": 0, "platforms": "library",
+                     "from_library": True, "our_link": "https://pan.quark.cn/s/LIB"})
+    ha._library_evidence(session, 1, hotspots)       #: 第 31 条,**在 cap 之外**
+
+    hit = hotspots[-1]
+    assert hit["library"] and hit["library"]["my_link"] == "https://pan.quark.cn/s/LIB"
+    assert hit["library_boost"] == ha.LIBRARY_BOOST_WITH_LINK
+    assert "库内已有链" in ha._library_tag(hit)
+    assert hit["library_checked"] is True
+    # 被 cap 挡住的普通词(第 26 条起)**没查过** —— 体检行要能看出是"没查",不是"查了没有"
+    assert hotspots[0]["library_checked"] is True
+    assert hotspots[26]["library"] is None and "library_checked" not in hotspots[26]
+    assert "嫁金钗" not in calls, f"自带 our_link 的候选不该再去查库:{calls}"
+
+
 def test_library_evidence_survives_search_failure(session, monkeypatch) -> None:
     """★ 检索炸了**不该拖垮选题** —— 这一档是"锦上添花",不是主路径。"""
     from app.services import hotspot_agent as ha
@@ -1012,6 +1046,34 @@ def test_evidence_tally_calls_out_never_fired_tiers() -> None:
     assert "值得看一眼" in t2
 
 
+def test_evidence_tally_separates_no_input_from_no_match() -> None:
+    """★★ 2026-12-22:两种 0 必须分开说 —— 远程 98/106 轮写着「百度榜0 微博榜0 资源库0」,
+
+    读起来像链路全断,其实一直分不清「**数据源没给东西**」和「**有数据没匹配上**」。
+    前者要查那条链,后者要查口径/阈值,处理动作完全相反。
+    """
+    from app.services import hotspot_agent as ha
+
+    # ① 各档都报了输入量,但都是 0 ⇒ 全是「无输入」(资源库这档连一条都没查过)
+    blank = [{"keyword": "a", "newcomer_inputs": {"微博榜": 0, "百度榜": 0},
+              "library_checked": False, "cross_inputs": 0, "category_weight_inputs": 0}]
+    t = ha._evidence_tally(blank)
+    assert "⚠️无输入" in t and "百度榜" in t and "资源库" in t
+    assert "有输入未命中" not in t, "数据源本来就没货,不许说成口径问题"
+
+    # ② 输入有货、一条没命中 ⇒ 是「有输入未命中」
+    missed = [{"keyword": "a", "newcomer_inputs": {"微博榜": 150, "百度榜": 73},
+               "library_checked": True, "cross_inputs": 40, "category_weight_inputs": 2}]
+    t2 = ha._evidence_tally(missed)
+    assert "⚠️有输入未命中" in t2 and "微博榜" in t2
+    assert "无输入" not in t2, "数据源有货,不许说成没接上"
+    assert "别当链路断了" in t2
+
+    # ③ 跨平台那档的输入是**对数**:只给 1 对时天然打不中,不能算「有输入未命中」
+    one_pair = [{"keyword": "a", "cross_inputs": 1}]
+    assert "有输入未命中" not in ha._evidence_tally(one_pair)
+
+
 def test_evidence_tag_is_wired_into_both_entry_types(session, monkeypatch, agent_env) -> None:
     """核对实际通知中的建议编号、分项证据及本轮统计。"""
     _snap(session, "摄影构图", 160)
@@ -1042,6 +1104,12 @@ def test_agent_records_a_run_so_health_can_see_it(session, monkeypatch, agent_en
     run = session.scalars(select(RunRecord).where(RunRecord.kind == "hotspot_agent")).one()
     assert run.user_id == 1 and run.status == "success"
     assert "证据触发" in run.detail and "百度榜1" in run.detail
+    # ★ 2026-12-22:体检行同时要写出各档的**输入量**,否则「资源库0」永远读不出
+    # 是"没查"还是"查了没有"。这一轮:微博榜/跨平台/品类权重**确实没数据**,
+    # 而资源库**查过了**只是没命中 ⇒ 它不该出现在「无输入」名单里。
+    assert "⚠️无输入" in run.detail and "微博榜" in run.detail
+    blank_line = run.detail.split("⚠️无输入", 1)[1].split("(")[0]
+    assert "资源库" not in blank_line, f"查过了却报成没数据:{run.detail}"
 
 
 # ------------------------------------------------ LLM 返回被截断时的抢救(2026-10-05)
