@@ -33,6 +33,14 @@ if not exist data\remote_sync_key (
   exit /b 1
 )
 
+rem LOCAL PROXY: our own CONNECT proxy on 26967 (see the header). Started BEFORE the
+rem idempotency check on purpose: when the watchdog fires hourly and a loop is already
+rem alive, this is the ONLY code that can heal a dead proxy. ssh survives a proxy crash
+rem (it reconnects lazily), so "loop alive" does NOT imply "port 26967 alive".
+rem It is idempotent -- a second copy exits on "address in use".
+rem Keep it ASCII: no non-ASCII in the powershell payload below.
+powershell -NoProfile -NonInteractive -Command "$c = Test-NetConnection -ComputerName 127.0.0.1 -Port 26967 -InformationLevel Quiet -WarningAction SilentlyContinue; if (-not $c) { Start-Process -WindowStyle Hidden -FilePath 'C:\Python314\pythonw.exe' -ArgumentList 'D:\code\redian\scripts\win\local_connect_proxy.py','--port','26967' -WorkingDirectory 'D:\code\redian' }" >> data\xhs_tunnel.log 2>&1
+
 rem $me = the cmd.exe that is running THIS bat (parent of this powershell).
 rem Without the -ne $me exclusion the check matches ITSELF and every run exits
 rem before starting ssh (measured: no log line, no process, remote port dead).
@@ -51,18 +59,13 @@ set "SSH=C:\Program Files\Git\usr\bin\ssh.exe"
 rem known_hosts: pin it. Under the scheduled task (wscript -> cmd) HOME can be unset, and
 rem ssh then falls back to a path that has no entry for the VPS -> "Host key verification
 rem failed" on every retry (measured: 18050 consecutive failures from 2026-12-14 14:36,
-rem which is exactly when the cloud tunnel went dark). The file lives in data\ so it
-rem travels with the repo and never depends on the user profile.
+rem which is exactly when the cloud tunnel went dark). The file lives in scripts\win\
+rem so it travels with the repo and never depends on the user profile.
 set "KH=D:\code\redian\scripts\win\known_hosts"
 if not exist "%KH%" (
   echo [%date% %time%] tunnel: %KH% missing, abort >> data\xhs_tunnel.log
   exit /b 1
 )
-
-rem LOCAL PROXY: our own CONNECT proxy on 26967 (see the header). Start it if the port is
-rem closed. It is idempotent -- a second copy exits on "address in use".
-rem Keep it ASCII: no non-ASCII in the powershell payload below.
-powershell -NoProfile -NonInteractive -Command "$c = Test-NetConnection -ComputerName 127.0.0.1 -Port 26967 -InformationLevel Quiet -WarningAction SilentlyContinue; if (-not $c) { Start-Process -WindowStyle Hidden -FilePath 'C:\Python314\pythonw.exe' -ArgumentList 'D:\code\redian\scripts\win\local_connect_proxy.py','--port','26967' -WorkingDirectory 'D:\code\redian' }" >> data\xhs_tunnel.log 2>&1
 
 rem Remote preflight: socat is not persistent either (it was started by hand).
 rem Re-create it if missing. pgrep pattern matches the listener line only.
