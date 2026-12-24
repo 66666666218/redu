@@ -29,6 +29,10 @@ _MODULES = (
     #: 2026-12-22 补:小红书协议路的收尾文案曾在 8 天里把「要人重登」说成
     #: 「全在冷却中」—— 那个分支原本**不在任何必测集里**才会烂成这样。
     "xhs_protocol",
+    #: 2026-12-24 补:`xhs_tunnel_loop.bat` 的看门狗两天没生效(云端每轮 ProxyError)。
+    #: 两个根因都是"检查让检查失效"(pgrep 自匹配、预检在幂等退出之后),
+    #: 再加 Windows 上重定向失败会整条命令跳过 —— 全靠源码断言钉住。
+    "tunnel_loop_guard",
 )
 TARGETS = (
     *(f"tests/test_{name}.py" for name in _MODULES),

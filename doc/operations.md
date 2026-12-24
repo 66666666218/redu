@@ -915,8 +915,10 @@ python scripts/wemp_cred.py --check          # 以后想确认还能不能用
   本机 `ssh -R 127.0.0.1:18080:127.0.0.1:26967` → 远端 `socat` 把
   `172.22.0.1:18081` 转到 `127.0.0.1:18080` → 容器 `.env` 配
   `XHS_PROXY=http://172.22.0.1:18081`。
-  **隧道已持久化(2026-12-09;2026-12-22 重做出口端)**:`scripts/win/xhs_tunnel_loop.bat`
-  (ssh 退出即 5 秒后重连,内置远端 socat 缺失时的 `pgrep || setsid socat` 预检)+
+  **隧道已持久化(2026-12-09;2026-12-22 重做出口端;2026-12-24 修桥)**:
+  `scripts/win/xhs_tunnel_loop.bat`
+  (ssh 退出即 5 秒后重连;远端桥用 `ss` 判活、缺失就 `systemctl start
+  redu-tunnel-bridge.service`,**每轮都跑且排在幂等退出之前**)+
   `scripts/win/xhs_tunnel_hidden.vbs`;注册走
   `scripts/win/install_xhs_tunnel.bat`(每小时 `RedianXhsTunnel_Watchdog` 用
   `schtasks`、登录自启用启动文件夹 `RedianXhsTunnel_AutoStart.vbs`,均免管理员)。
@@ -954,6 +956,33 @@ python scripts/wemp_cred.py --check          # 以后想确认还能不能用
   `docker exec redu-api python -c "...urlopen(...)"`(容器**没有 curl**)⇒ 同一 IP。
   2026-12-22 实测:抖音协议一个词 14 条、无 `verify_check`;`douyin.com` /
   `edith.xiaohongshu.com` / `m.weibo.cn` 从容器经隧道全部 200。
+
+  ★★ **2026-12-24 事故:出口桥"检查让检查失效",两天没生效**。
+  现象:`data/_remote_net_probe.py` 三层读数里**直连全通、隧道全 `timed out`**;
+  云端 `douyin_leads` / `resource_presence`(weibo) 每轮 `ProxyError`,而走直连的
+  `weibo` 作业 50+ 条/轮一直正常。**四处叠加**,每一处单独看都"没问题":
+
+  1. **`pgrep -f 'TCP-LISTEN:18081'` 自匹配**:预检命令**自己的命令行就含那个模式**,
+     `pgrep` 匹配到执行它的 `bash` 自己(实测 `rc=0`),于是**永远**以为 socat 活着,
+     从不启动它。与幂等判据匹配到自己的 cmd 是同一族坑(见上文)。
+     **判活改用 `ss -lntH | grep '172.22.0.1:18081'`**(查监听,不查进程名)。
+  2. **预检写在幂等退出之后**:隧道常驻时看门狗每小时立刻 `exit /b 0`,预检一次也不跑。
+     现在**桥预检 + 本机代理探活都在幂等判据之前**,每小时的看门狗都能修。
+  3. **Windows 重定向失败会整条命令跳过**:`data\xhs_tunnel.log` 被常驻 loop 独占
+     (单写者),看门狗里那条 `>> data\xhs_tunnel.log` 打不开 ⇒ **cmd 直接不执行那条命令**,
+     不报错、不留痕。看门狗的写点一律改到 `data\xhs_tunnel_bridge.log`。
+  4. **VPS 上 socat 早已不是手工进程**:改为 systemd unit
+     `/etc/systemd/system/redu-tunnel-bridge.service`(`Restart=always`,
+     `ExecStartPre` 等 `172.22.0.1` 出现——它在 docker 起后才存在)。bat 里的
+     `setsid socat` 只作为无 systemd 时的兜底。
+  5. **ufw 默认 DROP**:`172.22.0.0/16 → tcp/18081` 没有放行规则 ⇒ 容器 SYN 被丢
+     (`/var/log/ufw.log` 里 `SRC=172.22.0.3 DPT=18081`),而**宿主机上 curl 自己是通的**
+     —— 只看宿主机就会误判。已加规则(与 `29341 quark signer` 同一口径)。
+     ⚠️ 容器到宿主端口**每次新增都要同时加 ufw**,别只看 `ss` 有没有 LISTEN。
+
+  **判活的三层口径(都要过)**:`ss` 有 LISTEN → 宿主机 `curl -x` 出**家宽 IP** →
+  容器内经 CONNECT 打 `douyin/weibo/xhs` 出 200。源码守卫见
+  `tests/test_tunnel_loop_guard.py`(纯 ASCII、禁用 pgrep、预检顺序、日志分家)。
 - **镜像不要是旧的**:旧镜像里 `_search_with` 的签名档位把 `XYW_` 排在 ssk 前面 ⇒
   有 ssk 也永远走 XYW_ ⇒ 必 300011(§21.2 的第五族)。发版后才对。
 
