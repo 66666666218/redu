@@ -44,6 +44,8 @@ REAL_PREFIX = "04"
 MUST_COOKIES = ("a1", "web_session", "webId")
 #: `localStorage` 里 ssk 的键(见 `xhs_xys.LS_KEY`)
 LS_SSK = "webSsk"
+#: `localStorage["webSsk"]` 是个 **按 appId 分槽的 JSON**,不是裸 base64(见 `_read_ssk`)
+SSK_APP_ID = "xhs-pc-web"
 
 HOME = "https://www.xiaohongshu.com/explore"
 LOGIN_URL = "https://www.xiaohongshu.com/login"
@@ -100,10 +102,40 @@ def _read_cookies(ctx) -> dict[str, str]:
 
 
 def _read_ssk(page) -> str:
-    """读 `localStorage["webSsk"]`。拿不到回空串(调用方要明确提示缺它)。"""
+    """读 `localStorage["webSsk"]` **里 `xhs-pc-web` 那个 base64 值**。拿不到回空串。
+
+    ⚠️⚠️ **`localStorage["webSsk"]` 不是一段 base64,而是一坨 JSON**(2026-12-25 实测):
+    它的形状是 `{"xhs-pc-web":"VjcKrLB05Vognftyy5fM88szCJULlTpX0V/lawWfXTE="}` ——
+    站点自己按 **appId(=`xhs-pc-web`)** 分槽存。
+
+    而下游 `xhs_xys.save_ssk/load_ssk` 的契约是「**base64 字符串**」,它会直接
+    `base64.b64decode(...)`。把整串 JSON 交给它 ⇒ 解出 **32 字节乱码**(JSON 前缀
+    `{"xhs-pc-` 恰好凑出 32 字节) ⇒ 看起来"长度够了",实际:
+
+      · `build_enc_ssk` 取 `ssk[SSK_HEAD:]`(第 32 字节起 = **空**)
+      · `sha1(ssk‖nonce)` 用的是**乱码**的哈希
+
+    ⇒ `x6/x7` 与服务端那份对不上 ⇒ **`300011 当前账号存在异常`**。
+    这个症状与"号真被标记"**一模一样**,极难归因 —— 而 `tools/xhs_export_cookie.py`
+    早就是**先按 appId 取出**再存的(两条路口径不一致就是这里)。
+    """
     try:
-        return str(page.evaluate(f"() => localStorage.getItem('{LS_SSK}') || ''") or "")
-    except Exception:  # noqa: BLE001
+        raw = str(page.evaluate(f"() => localStorage.getItem('{LS_SSK}') || ''") or "")
+        if not raw:
+            return ""
+        if not raw.lstrip().startswith("{"):     #: 已经是纯 base64(老档案/他处写入)
+            return raw.strip()
+        import json as _json
+
+        got = _json.loads(raw)
+        if isinstance(got, dict):
+            for key in (SSK_APP_ID, *got.keys()):     #: 先按 appId,再兜底取第一个非空值
+                val = got.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+            return ""
+        return str(got or "").strip()
+    except Exception:  # noqa: BLE001 - 读不到就回空,由调用方提示"缺 ssk"
         return ""
 
 

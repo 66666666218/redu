@@ -672,3 +672,56 @@ class TestAccountLevelState:
         self._cookies(monkeypatch, {})
         assert A.account_state_map(_STwo()) == {}
         assert A.pick(_STwo()) is not None
+
+
+class TestSentinelStateIsNotASession:
+    """★★ `xhs_session_*.json` 这个通配会**吞进哨兵的状态文件**(2026-12-25 实测踩到)。
+
+    `tools/xhs_session_sentinel.py` 把状态机落在
+    `data/xhs_session_sentinel_state.json`,里面只有
+    `{"state": ..., "since": ..., "last_check": ...}` —— **一个 cookie 都没有**。
+
+    它照样匹配 `xhs_session_*.json`,于是池里多出一个 **0 cookie 的假候选**
+    (label「档案 sentinel_state」),而 `pick()` 会**选中它**并把它报成 `guest`:
+
+        「cookie 0 项;关键项:[];web_session 前缀 ??;指纹:⚠️ 没有指纹」
+
+    ⇒ 真凭据因此在池里**排在后面、整轮根本没被用过**,而报告只显示"池里没号"。
+    这条坑的判据必须落在**内容形态**(会话档一定有 `cookies` 键),不能靠文件名。
+    """
+
+    def _mk(self, name: str, body: str):
+        """在**隔离的 `_root()`**(autouse fixture 已打到 tmp_path)下造一个 json。"""
+        d = A._root() / "data"
+        d.mkdir(parents=True, exist_ok=True)
+        fp = d / f"xhs_session_{name}.json"
+        fp.write_text(body, encoding="utf-8")
+        return fp
+
+    def test_哨兵状态文件不进池(self, session, monkeypatch) -> None:
+        _wire(monkeypatch, session)
+        #: ★ 形状照抄哨兵的真实落盘:**没有 `cookies` 键**
+        self._mk("sentinel_state",
+                 '{"state": "ok", "since": 1, "last_check": 2}')
+        names = {r.label for r in A.discover(_S())}
+        assert "档案 sentinel_state" not in names, (
+            "哨兵的状态 JSON 被当成会话档登记进池了 —— pick() 会挑中这个 0 cookie 的假候选")
+
+    def test_畸形_JSON_也不进池(self, session, monkeypatch) -> None:
+        """读不懂的文件**不该**让 discover 崩,也不该被登记。"""
+        _wire(monkeypatch, session)
+        self._mk("zzz_junk_test", "{ not valid json")
+        assert all("zzz_junk_test" not in r.label for r in A.discover(_S()))
+
+    def test_真会话档仍然进池(self, session, monkeypatch) -> None:
+        """守卫不能把真凭据也挡掉(否则"修好了池子空了"是另一种事故)。"""
+        _wire(monkeypatch, session)
+        self._mk("good", '{"cookies": {"web_session": "04abc"}, "ssk": ""}')
+        refs = [r for r in A.discover(_S()) if r.kind == "session_file"]
+        assert refs, "一个会话档都没登记上 —— 过滤条件过宽了"
+        for r in refs:
+            import json as _json
+            from pathlib import Path as _P
+
+            blob = _json.loads(_P(r.path).read_text(encoding="utf-8"))
+            assert "cookies" in blob, f"{r.label} 被当成会话档但里面没有 cookies"

@@ -33,6 +33,11 @@ _MODULES = (
     #: 两个根因都是"检查让检查失效"(pgrep 自匹配、预检在幂等退出之后),
     #: 再加 Windows 上重定向失败会整条命令跳过 —— 全靠源码断言钉住。
     "tunnel_loop_guard",
+    #: 2026-12-25 补:小红书"登进去了却取不到数"整整 14 天,根因全在凭据的**形状**上 ——
+    #: ① `localStorage["webSsk"]` 是 `{"xhs-pc-web": "<b64>"}` 的 JSON,不是裸 base64;
+    #: ② `xhs_session_*.json` 通配把哨兵的状态文件也当成会话档(0 cookie 的假候选)。
+    #: 两者都**静默**,症状还都长得像"号被风控"—— 只有源码级断言拦得住。
+    "xhs_browser_login", "xhs_accounts",
 )
 TARGETS = (
     *(f"tests/test_{name}.py" for name in _MODULES),

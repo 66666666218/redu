@@ -903,6 +903,23 @@ python scripts/wemp_cred.py --check          # 以后想确认还能不能用
 
 - **成套凭据**:`data/xhs_session_<档案>.json`(cookie + `ssk` 同源导出,
   `tools/xhs_browser_login.py` 生成)。`ssk` 是 `XYS_` 签名 `x6/x7` 的派生源(§21.2)。
+  ⚠️⚠️ **2026-12-25 `ssk` 形状坑(静默 14 天)**:`localStorage["webSsk"]` 存的是
+  **`{"xhs-pc-web":"<44 字符 base64>"}`,不是裸 base64**。下游 `xhs_xys.save_ssk/load_ssk`
+  直接 `base64.b64decode(...)`,整串喂进去会解出 **38 字节乱码**(JSON 前缀恰好凑数,
+  **没有任何长度校验会报错**),`build_enc_ssk` 于是拿乱码算 `x6/x7` ⇒ 站点回
+  **`300011 账号存在异常`**。症状与「号真被风控」**一模一样** —— 别急着换号/重登。
+  判别:`xhs_xys.load_ssk` 出来是 **32 字节且首 12 字节与 `b64decode(取值)` 一致**才算对。
+  修在 `xhs_browser_login._read_ssk`(按 appId 取值,裸 base64 也兼容)。
+
+  ⚠️ **第二个静默坑:`xhs_session_*.json` 通配会吞进哨兵的状态文件**。哨兵的
+  `data/xhs_session_sentinel_state.json` 只有 `state/since/last_check`(0 cookie),
+  却被 `discover()` 当成会话档登记,`pick()` 还会选中它报 `guest` ⇒ 真凭据在池里
+  排后面、整轮没被用过。修法:`discover()` 只认**含 `cookies` 键**的 JSON。
+
+  ⚠️ **第三种「自伤」:刚铸的会话 + 脚本形状请求会被销会话**。登录后**不要**立刻跑
+  doctor / go_live 的页面内 `fetch`(它们会回 300011);先跑
+  `tools/xhs_pass_verify.py <档案>`(**真页面搜索页**,出 `section.note-item` 才算活),
+  再用 `tools/xhs_protocol_probe.py`(生产代码路径)验收。
   ⚠️ **2026-12-22 判据修正**:池里全是「要人动手」类状态(`expired`/`guest`/
   `need_verify`/`restricted`)时,协议路收尾过去**一律**报「账号全在冷却中」并抛
   `kind=restricted` —— 于是连续 8 天每天 25-30 轮把人引到"等冷却"上,而真因是

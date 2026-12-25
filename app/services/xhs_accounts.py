@@ -279,6 +279,24 @@ def discover(settings=None) -> list[AccountRef]:
 
     #: ① 成套凭据文件(浏览器登录导出的,最靠谱) —— 优先
     for fp in sorted((_root() / "data").glob("xhs_session_*.json")):
+        #: ★★ **同名通配会吞进别的 JSON**(2026-12-25 实测踩到):`xhs_session_sentinel_state.json`
+        #: 是哨兵的**状态机落盘**(只有 `state/last_check/since`),"不是凭据"。它照样
+        #: 匹配 `xhs_session_*.json`,于是池里多出一个 **0 cookie 的假候选**,`pick()` 还会
+        #: 选中它并把它报成 `guest`(探针读数:「cookie 0 项;关键项:[];web_session 前缀 ??」)
+        #: —— 真凭据因此在池里**排在后面、根本没被用过**。
+        #: ⇒ 判据只看**内容形态**:会话档一定有 `cookies` 这个键。
+        try:
+            import json as _json
+
+            with open(fp, encoding="utf-8") as _fh:
+                _blob = _json.load(_fh)
+            if not isinstance(_blob, dict) or "cookies" not in _blob:
+                logger.debug("跳过非会话档 %s(键:%s)", fp.name,
+                             sorted(_blob) if isinstance(_blob, dict) else type(_blob).__name__)
+                continue
+        except Exception:  # noqa: BLE001 - 读不了就不登记(畸形的档不该进池)
+            logger.debug("跳过读不懂的会话档 %s", fp.name, exc_info=True)
+            continue
         prof = fp.stem.replace("xhs_session_", "")
         _add(AccountRef(key=f"file:{fp.resolve()}", label=f"档案 {prof}",
                         kind="session_file", profile=f"data/{prof}", path=str(fp)))

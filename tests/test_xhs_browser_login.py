@@ -260,3 +260,53 @@ class Test登录浏览器不自报自动化:
         """不许在登录路里出现第二份 stealth 定义(两条路各飘各的正是本仓反复吃的亏)。"""
         src = self._src()
         assert "Object.defineProperty" not in src, "stealth 脚本只能有一份(在 xhs_page_source)"
+
+
+class TestSskLocalStorageShape:
+    """★ **`localStorage["webSsk"]` 是按 appId 分槽的 JSON**,不是裸 base64(2026-12-25)。
+
+    站点真实形状:`{"xhs-pc-web":"VjcK....="}`(61 字符)。而下游 `xhs_xys.save_ssk/load_ssk`
+    的契约是「**base64 字符串**」,它会直接 `base64.b64decode(...)`。
+
+    把整串 JSON 交给它 ⇒ 解出 **38 字节**"看似更长、实则全错"的字节
+    (JSON 前缀 `{"xhs-pc-` 恰好凑出非空结果,所以**没有任何一条校验会报错**),
+    `build_enc_ssk` 于是拿乱码去算 `x6/x7` ⇒ 服务端回 **`300011 账号存在异常`**。
+
+    ⚠️ 这个症状与"号真被风控"**一模一样** —— 归因时极容易跑去换号/重登(本仓
+    2026-12-25 就这么误判过一次),所以两种形状都必须钉住。
+    """
+
+    def _page(self, raw: str):
+        class _P:
+            def __init__(self) -> None:
+                self.raw = raw
+
+            def evaluate(self, js: str, *a):
+                return self.raw
+        return _P()
+
+    def test_从_json_里按_appId_取值(self) -> None:
+        raw = '{"xhs-pc-web":"+Z2IAzILEdU7Mw9pE51KMIcm6iBpOMGGe71ccT7k9GQ="}'
+        got = L._read_ssk(self._page(raw))
+        assert got == "+Z2IAzILEdU7Mw9pE51KMIcm6iBpOMGGe71ccT7k9GQ="
+        assert len(got) == 44, "取出来应是**44 字符的裸 base64**,不是整串 JSON"
+
+    def test_整串_JSON_直接解码会得到错字节(self) -> None:
+        """把这条"为什么必须取值"写成可执行断言 —— 免得下次有人"简化"成直接解码。"""
+        import base64
+        import json as _json
+
+        raw = '{"xhs-pc-web":"+Z2IAzILEdU7Mw9pE51KMIcm6iBpOMGGe71ccT7k9GQ="}'
+        whole = base64.b64decode(raw)
+        right = base64.b64decode(_json.loads(raw)["xhs-pc-web"])
+        assert whole != right, "整串与取值后的解码结果必须不同(否则这条守卫已失效)"
+        assert len(right) == 32, "站点那份 ssk 是 32 字节"
+        assert len(whole) != len(right), "整串会解出不同长度 —— 光靠长度检查拦不住"
+
+    def test_裸_base64_原样返回(self) -> None:
+        """老档案/他处写入可能是裸 base64,不能因为它不是 JSON 就丢掉。"""
+        assert L._read_ssk(self._page("rkiV8+4u4qXzpaMy")) == "rkiV8+4u4qXzpaMy"
+
+    def test_拿不到就回空(self) -> None:
+        assert L._read_ssk(self._page("")) == ""
+        assert L._read_ssk(self._page("{}")) == ""
